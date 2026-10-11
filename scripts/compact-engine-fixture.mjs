@@ -26,7 +26,7 @@ export class CompactEngineFixture {
   #sessions = [];
   #counter = 0;
 
-  async start() {
+  async start({ maxTabs = 1 } = {}) {
     this.#temporary = await mkdtemp(join(tmpdir(), 'bpane-compact-engine-'));
     this.#identity = await realpath(this.#temporary);
     const profile = join(this.#temporary, 'profile');
@@ -43,7 +43,8 @@ export class CompactEngineFixture {
     const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n');
     assert.match(port, /^\d+$/);
     const connection = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-    this.#browser = new SharedBrowser(connection, connection.contexts()[0], downloads.forwardDownload, join(this.#temporary, 'shared'));
+    this.#browser = new SharedBrowser(connection, connection.contexts()[0], downloads.forwardDownload,
+      join(this.#temporary, 'shared'), maxTabs);
     this.#browser.start(); this.#executor = new SerialExecutor();
     this.#actions = new ActionRunner(this.#browser, new ActionSteps(this.#browser, new SharedUploads(join(this.#temporary, 'shared'))), () => performance.now());
     return this;

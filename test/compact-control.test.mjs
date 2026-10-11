@@ -84,6 +84,7 @@ test('validation rejects unknown fields, unsafe schemes, implicit replay and unb
     { ...newTab, steps: [{ op: 'new', url: 'javascript:alert(1)' }] },
     { ...newTab, steps: [{ op: 'new', url: 'file:///private' }] },
     { ...newTab, steps: [{ op: 'new', url: 'https://u:secret@example.test/' }] },
+    { ...newTab, tab: 't1' }, { ...newTab, view: 'v1' },
     { ...newTab, steps: [{ op: 'click', ref: 'e1' }] },
     { ...newTab, tab: 't1', view: 'v1', steps: [{ op: 'click', ref: 'css=button' }] },
     { ...newTab, tab: 't1', view: 'v1', steps: [{ op: 'click', ref: 'e1', text: 'ignored' }] },

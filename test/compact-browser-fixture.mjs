@@ -9,7 +9,7 @@ import { FlowRunner } from '../server/compact/flow-runner.mjs';
 import { ActionSteps } from '../server/compact/action-steps.mjs';
 
 class SyntheticPage extends EventEmitter {
-  constructor(url) { super(); this.address = url; this.closed = false; this.navigations = []; this.activations = 0;
+  constructor(url, windowId = 1) { super(); this.address = url; this.windowId = windowId; this.closed = false; this.navigations = []; this.activations = 0;
     this.snapshotText = '- heading "Synthetic shared tab" [level=1]'; this.snapshotCalls = 0; }
   isClosed() { return this.closed; }
   url() { return this.address; }
@@ -24,18 +24,19 @@ class SyntheticPage extends EventEmitter {
 
 /** In-memory browser boundary: all page creation, navigation and focus are counted. */
 export class CompactBrowserFixture {
-  constructor(urls = ['https://fixture.test/first', 'https://fixture.test/second']) {
+  constructor(urls = ['https://fixture.test/first', 'https://fixture.test/second'], maxTabs = 1) {
     this.pages = urls.map(url => new SyntheticPage(url));
     this.creations = 0; this.connected = true; this.sessionCount = 0;
     this.context = new EventEmitter();
     this.context.pages = () => this.pages.filter(page => !page.isClosed());
+    this.context.newCDPSession = async page => ({ send: async () => ({ windowId: page.windowId }), detach: async () => {} });
     this.context.newPage = async () => {
       this.creations++;
-      const page = new SyntheticPage('about:blank');
+      const page = new SyntheticPage('about:blank', this.newWindowId ?? 1);
       this.pages.push(page); this.context.emit('page', page); return page;
     };
     this.connection = { isConnected: () => this.connected, close: async () => { this.connected = false; } };
-    this.browser = new SharedBrowser(this.connection, this.context, async () => {}, '/synthetic-shared/downloads');
+    this.browser = new SharedBrowser(this.connection, this.context, async () => {}, '/synthetic-shared/downloads', maxTabs);
     this.browser.start();
     this.executor = new SerialExecutor();
     this.actions = new ActionRunner(this.browser, new ActionSteps(this.browser), () => 0);

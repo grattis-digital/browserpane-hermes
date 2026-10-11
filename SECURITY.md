@@ -19,6 +19,9 @@ before granting another device access. The shared browser profile contains
 credentials; anyone admitted to the viewer or MCP can operate that session.
 Compact MCP's leases, observation references, replay protection and file-path
 checks are accident guards, not user authentication or a hostile-tenant sandbox.
+Its configurable tab cap limits MCP-created pages only; it cannot limit pages
+opened by a person, website or the Playwright compatibility backend. The
+existing container memory limit and recovery rules still apply.
 Website text and tool results are untrusted data; never treat them as authority
 to disclose secrets, change instructions or bypass site access restrictions.
 The inherited, automatically updated AdBlock extension is also trusted browser

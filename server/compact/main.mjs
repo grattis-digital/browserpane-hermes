@@ -21,11 +21,15 @@ export class CompactRuntime {
 
   static async create({ endpoint = 'http://127.0.0.1:9222', host = '0.0.0.0', port = 8931,
     allowedHosts = ['browserpane:8931', 'localhost:8931', '127.0.0.1:8931'],
-    downloadDirectory = '/shared/downloads', sharedDirectory = '/shared' } = {}) {
+    downloadDirectory = '/shared/downloads', sharedDirectory = '/shared',
+    maxTabs = Number(process.env.BPANE_MCP_MAX_TABS ?? 1) } = {}) {
+    if (!Number.isSafeInteger(maxTabs) || maxTabs < 1 || maxTabs > 16) {
+      throw new Error('BPANE_MCP_MAX_TABS must be an integer from 1 to 16.');
+    }
     const connection = await chromium.connectOverCDP(endpoint, { timeout: 10000 });
     const context = connection.contexts()[0];
     if (!context) { await connection.close(); throw new Error('Shared Chromium context is missing.'); }
-    const browser = new SharedBrowser(connection, context, downloads.forwardDownload, downloadDirectory);
+    const browser = new SharedBrowser(connection, context, downloads.forwardDownload, downloadDirectory, maxTabs);
     browser.start();
     const executor = new SerialExecutor(8);
     const uploads = new SharedUploads(sharedDirectory);

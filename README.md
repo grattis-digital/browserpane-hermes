@@ -57,8 +57,9 @@ The page is a synthetic demo; no private browsing data or live model response is
   immutable-state pagination, semantic flows and guarded action batches. Untargeted observations
   reuse one shared default tab; normal navigation stays in that tab. The original Playwright
   MCP remains selectable; see the [protocol and limits](docs/COMPACT_MCP.md).
-  Compact MCP reuses existing tabs and rejects explicit extra-tab creation;
-  `new` is reserved for recovery when no tabs remain. Fresh accessibility
+  Compact MCP defaults to one tab. An operator can raise the shared tab cap for
+  explicit `new` requests; those requests are anchored to a visible Chrome window.
+  Fresh accessibility
   outlines and observed-region expansion bound browser traversal, while cached
   pagination avoids recapture. See [progressive observations and measurements](docs/MCP_SCOPED_OBSERVATIONS.md).
 - **Managed ad blocking.** Upstream AdBlock with EasyPrivacy uses the persistent

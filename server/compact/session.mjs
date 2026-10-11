@@ -123,8 +123,9 @@ export class PaneSession {
     let outcome = { request: args.request, completed: 0 };
     try {
       if (args.steps[0].op === 'new') {
-        this.#browser.assertCanCreate(); outcome.mayHaveActed = true;
-        tab = await this.#browser.create();
+        const anchor = args.tab === undefined ? undefined : this.#view(args).tab;
+        this.#browser.assertCanCreate(anchor); outcome.mayHaveActed = true;
+        tab = await this.#browser.create(anchor);
         if (signal?.aborted) throw new PaneError('CANCELLED', 'New tab created; navigation was cancelled.');
         const url = args.steps[0].url;
         if (url) await tab.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 10000 });

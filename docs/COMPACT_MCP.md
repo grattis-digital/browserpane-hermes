@@ -64,8 +64,10 @@ Images add a separate image block only when explicitly requested.
 2. Each mutation supplies that lease and a strictly increasing positive integer
    `request`. Existing tabs also require their latest `view`. Use `navigate` to
    change URL in place; do not create a tab for each task or MCP connection.
-   A standalone `new` operation is only for recovery when no tabs remain;
-   otherwise it fails with `TAB_EXISTS` before creating or navigating anything.
+   A standalone `new` operation without `tab`/`view` is only for recovery when
+   no tabs remain. To open an additional tab, include an existing `tab` and its
+   latest `view`; the shared cap defaults to one tab and rejects additional
+   creation with `TAB_LIMIT` until the operator raises it.
 3. Repeating the **same arguments and request number** recovers the original
    in-flight/completed outcome. It does not replay input. The most recent 64
    outcomes are retained; older numbers fail closed even after eviction.
@@ -121,9 +123,15 @@ returns `NO_TAB`; obtain a lease from `pane_tabs` and explicitly create one.
 The selection is runtime state, not a marker written into the persistent
 profile: after the MCP server process itself restarts it chooses again from
 the restored pages. Keep custom agent instructions consistent with reuse-first
-behavior. Explicit MCP `new` is enforced server-side as zero-tab recovery only,
-not an option for opening another research page. This does not block a human or
-a website from opening tabs; popup detection still stops remaining batch input.
+behavior. `BPANE_MCP_MAX_TABS` caps MCP creation against **all** open pages
+(default 1, configurable 1–16), including human tabs and popups. It never
+closes existing pages if their count already exceeds the cap. Requests without
+an anchor fail with `TAB_REQUIRED` while a tab exists. An anchored `new` focuses
+that tab, creates a page in the same Chromium context, and checks Chrome's
+window ID. If Chrome places it in another window, MCP closes the new page and
+returns `WINDOW_MISMATCH`. MCP requests pass through one bounded serial queue,
+so concurrent clients cannot race each other past the cap. Humans and websites
+can still open tabs; popup detection stops remaining batch input.
 
 ### Immutable state and semantic queries
 

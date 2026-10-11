@@ -37,6 +37,7 @@ test('rendered default Compose publishes only loopback HTTPS and direct QUIC', {
   assert.equal(config.services.browserpane.environment.BPANE_CHROMIUM_SANDBOX_MODE, 'strict');
   assert.equal(config.services.browserpane.environment.BPANE_CDP_PROXY_ENABLE, '0');
   assert.equal(config.services.browserpane.environment.BPANE_MCP_TIMINGS, '0');
+  assert.equal(config.services.browserpane.environment.BPANE_MCP_MAX_TABS, '1');
 });
 
 test('tracked capture defaults match pinned upstream without copying its initial browsing URL', async () => {

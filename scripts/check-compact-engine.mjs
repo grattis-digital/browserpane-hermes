@@ -155,7 +155,10 @@ try {
   const lastClose = await fixture.act(session, existing, [{ op: 'close' }]);
   assert.equal(lastClose.error.code, 'LAST_TAB'); assert.equal(page.isClosed(), false); check('last shared tab cannot be closed');
   const refused = await fixture.act(session, undefined, [{ op: 'new', url: 'about:blank' }]);
-  assert.equal(refused.error.code, 'TAB_EXISTS'); await fixture.waitForTabs(1); check('MCP cannot create an extra tab');
+  assert.equal(refused.error.code, 'TAB_REQUIRED'); await fixture.waitForTabs(1);
+  const capped = await fixture.act(session, await fixture.view(session), [{ op: 'new' }]);
+  assert.equal(capped.error.code, 'TAB_LIMIT'); await fixture.waitForTabs(1);
+  check('default one-tab cap blocks extra creation');
   const created = await fixture.openPage();
   const closed = await fixture.act(session, await fixture.view(session, { tab: created.tab }), [{ op: 'close' }]); check('explicit extra-tab close', closed);
   assert(['tab_closed', 'close_requested'].includes(closed.stopped), JSON.stringify(closed));

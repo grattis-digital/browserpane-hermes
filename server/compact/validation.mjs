@@ -66,7 +66,7 @@ export class PaneValidation {
       if (['new', 'navigate', 'back', 'activate', 'close', 'dialog'].includes(step.op) && input.steps.length !== 1) this.#fail('standalone step');
     }
     if (input.steps[0].op === 'new') {
-      if (input.tab !== undefined || input.view !== undefined) this.#fail('new tab/view');
+      if ((input.tab === undefined) !== (input.view === undefined) || input.tab === '' || input.view === '') this.#fail('new tab/view pair');
     } else if (!input.tab || !input.view) this.#fail('tab/view');
     if (input.wait) this.#wait(input.wait);
   }

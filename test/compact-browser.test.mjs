@@ -5,7 +5,7 @@ import { CompactHttpFixture } from './compact-http-fixture.mjs';
 import { PaneSchemas } from '../server/compact/schemas.mjs';
 import { PaneMetrics } from '../server/compact/metrics.mjs';
 
-const fixture = (t, urls) => { const f = new Fixture(urls); t.after(() => f.close()); return f; };
+const fixture = (t, urls, maxTabs) => { const f = new Fixture(urls, maxTabs); t.after(() => f.close()); return f; };
 const navigation = (view, request = 1) => ({ lease: view.lease, request, tab: view.tab, view: view.view,
   steps: [{ op: 'navigate', url: 'https://fixture.test/reused' }] });
 
@@ -108,7 +108,7 @@ test('zero tabs remain zero during discovery/observation; only explicit new crea
   assert.equal(f.creations, 1);
 });
 
-test('navigate in place stays view-guarded and replay-safe; new cannot add tabs', async t => {
+test('navigate in place stays view-guarded and replay-safe; one-tab default rejects more', async t => {
   const f = fixture(t), a = f.session(), b = f.session();
   const view = await f.call(a, 'pane_view'), stale = await f.call(b, 'pane_view');
   const args = navigation(view), result = await f.call(a, 'pane_act', args);
@@ -117,13 +117,55 @@ test('navigate in place stays view-guarded and replay-safe; new cannot add tabs'
   assert.equal((await f.call(b, 'pane_act', navigation(stale))).error.code, 'STALE_VIEW');
   assert.deepEqual(f.pages[0].navigations, ['https://fixture.test/reused']);
   assert.equal(f.creations, 0);
-  const create = { lease: view.lease, request: 2, steps: [{ op: 'new' }] };
+  const create = { lease: view.lease, request: 2, tab: view.tab, view: result.observation.view, steps: [{ op: 'new' }] };
   const rejected = await f.call(a, 'pane_act', create);
-  assert.equal(rejected.error.code, 'TAB_EXISTS'); assert.equal(rejected.completed, 0);
+  assert.equal(rejected.error.code, 'TAB_LIMIT'); assert.equal(rejected.completed, 0);
   assert.equal(rejected.mayHaveActed, undefined);
   assert.deepEqual(await f.call(a, 'pane_act', create), rejected);
   assert.equal(f.creations, 0); assert.equal(f.context.pages().length, 2);
   assert.equal((await f.call(b, 'pane_view')).tab, 't1');
+});
+
+test('raised cap permits explicit same-window tabs, then rejects additional requests', async t => {
+  const f = fixture(t, ['https://fixture.test/first'], 2), session = f.session();
+  const anchor = await f.call(session, 'pane_view');
+  const args = { lease: anchor.lease, request: 1, tab: anchor.tab, view: anchor.view,
+    steps: [{ op: 'new', url: 'https://fixture.test/second' }] };
+  const created = await f.call(session, 'pane_act', args);
+  assert.equal(created.completed, 1); assert.equal(created.tab, 't2');
+  assert.deepEqual(await f.call(session, 'pane_act', args), created);
+  assert.equal(f.creations, 1); assert.equal(f.pages[0].activations, 1);
+  assert.deepEqual(f.pages[1].navigations, ['https://fixture.test/second']);
+  const rejected = await f.call(session, 'pane_act', { ...args, request: 2 });
+  assert.equal(rejected.error.code, 'TAB_LIMIT'); assert.equal(f.creations, 1);
+});
+
+test('new rejects an extra Chrome window and closes its page', async t => {
+  const f = fixture(t, ['https://fixture.test/first'], 2), session = f.session();
+  f.newWindowId = 2;
+  const anchor = await f.call(session, 'pane_view');
+  const result = await f.call(session, 'pane_act', { lease: anchor.lease, request: 1,
+    tab: anchor.tab, view: anchor.view, steps: [{ op: 'new' }] });
+  assert.equal(result.error.code, 'WINDOW_MISMATCH');
+  assert.equal(f.creations, 1); assert.equal(f.pages[1].isClosed(), true);
+  assert.equal((await f.call(session, 'pane_tabs')).tabs.length, 1);
+});
+
+test('parallel clients share the creation queue and cannot exceed an increased cap', async t => {
+  const f = fixture(t, ['https://fixture.test/first'], 2), a = f.session(), b = f.session();
+  const [left, right] = await Promise.all([f.call(a, 'pane_view'), f.call(b, 'pane_view')]);
+  const results = await Promise.all([[a, left], [b, right]].map(([session, view]) =>
+    f.call(session, 'pane_act', { lease: view.lease, request: 1, tab: view.tab, view: view.view,
+      steps: [{ op: 'new' }] })));
+  assert.equal(results.filter(result => result.completed === 1).length, 1);
+  assert.equal(results.filter(result => result.error?.code === 'TAB_LIMIT').length, 1);
+  assert.equal(f.creations, 1); assert.equal(f.context.pages().length, 2);
+});
+
+test('tab cap configuration rejects noninteger and out-of-range values', () => {
+  for (const value of [0, -1, 1.5, 17, NaN, '2']) {
+    assert.throws(() => new Fixture([], value), { code: 'INVALID_CONFIG' });
+  }
 });
 
 test('real MCP HTTP clients share the same default across delete/reconnect without creating pages', async t => {
@@ -146,12 +188,12 @@ test('real MCP HTTP clients share the same default across delete/reconnect witho
   assert(f.pages.every(page => page.navigations.length === 0 && page.activations === 0));
 });
 
-test('model-facing guidance leads with existing-tab reuse and restricts new to recovery', () => {
+test('model-facing guidance leads with existing-tab reuse and bounded creation', () => {
   const tools = PaneSchemas.tools(), view = tools.find(tool => tool.name === 'pane_view');
   const act = tools.find(tool => tool.name === 'pane_act');
   assert.match(view.description, /Start with \{capture:"outline"\}.*reuse/);
   assert.match(act.description, /navigate\(url\) in place/);
-  assert.match(act.description, /new is rejected while any tab exists/);
+  assert.match(act.description, /new with an existing tab and its latest view/);
   assert.match(view.description, /state requeries/);
   assert.match(view.description, /cursor: reply.cursor/);
   assert.equal(act.inputSchema.properties.steps.items.properties.op.enum.at(-1), 'new');

@@ -12,10 +12,15 @@ export class SharedBrowser {
   #directory;
   #pageHandler;
   #defaultTab;
+  #maxTabs;
 
-  constructor(browser, context, forwardDownload, downloadDirectory) {
+  constructor(browser, context, forwardDownload, downloadDirectory, maxTabs = 1) {
+    if (!Number.isSafeInteger(maxTabs) || maxTabs < 1 || maxTabs > 16) {
+      throw new PaneError('INVALID_CONFIG', 'Maximum shared tabs must be an integer from 1 to 16.');
+    }
     this.#browser = browser; this.#context = context;
     this.#forward = forwardDownload; this.#directory = downloadDirectory;
+    this.#maxTabs = maxTabs;
   }
 
   start() {
@@ -87,16 +92,40 @@ export class SharedBrowser {
     }
   }
 
-  assertCanCreate() {
+  assertCanCreate(anchor) {
     this.#assertConnected();
-    if (this.#context.pages().some(page => !page.isClosed())) {
-      throw new PaneError('TAB_EXISTS', 'Reuse the existing tab: call pane_view {} then navigate in place. new is only allowed when no tabs remain.');
-    }
+    const pages = this.#context.pages().filter(page => !page.isClosed());
+    if (pages.length && !anchor) throw new PaneError('TAB_REQUIRED', 'Observe an existing tab and supply its tab and latest view to open a tab beside it.');
+    if (anchor && (anchor.page.isClosed() || !pages.includes(anchor.page))) throw new PaneError('UNKNOWN_TAB', 'Anchor tab closed. Observe an existing tab again.');
+    if (pages.length >= this.#maxTabs) throw new PaneError('TAB_LIMIT', `Shared browser has ${pages.length} tabs; limit is ${this.#maxTabs}. Reuse or explicitly close a tab before creating another.`);
   }
 
-  async create() {
-    this.assertCanCreate();
+  async #windowId(page) {
+    const session = await this.#context.newCDPSession(page);
+    try {
+      const { windowId } = await session.send('Browser.getWindowForTarget');
+      if (!Number.isSafeInteger(windowId)) throw new PaneError('WINDOW_UNKNOWN', 'Chrome did not identify the tab window.');
+      return windowId;
+    }
+    finally { await session.detach(); }
+  }
+
+  async create(anchor) {
+    this.assertCanCreate(anchor);
+    const windowId = anchor ? await this.#windowId(anchor.page) : undefined;
+    if (anchor) await anchor.page.bringToFront();
     const page = await this.#context.newPage();
+    try {
+      if (this.#context.pages().filter(candidate => !candidate.isClosed()).length > this.#maxTabs) {
+        throw new PaneError('TAB_LIMIT', 'Tab limit was reached while creating; new tab was closed.');
+      }
+      if (anchor && await this.#windowId(page) !== windowId) {
+        throw new PaneError('WINDOW_MISMATCH', 'Chrome opened another window; new tab was closed.');
+      }
+    } catch (error) {
+      await page.close();
+      throw error;
+    }
     const tab = this.#register(page);
     if (!tab) throw new PaneError('TAB_LIMIT', 'New tab exists but the tab registry is full.');
     return tab;

@@ -30,8 +30,14 @@ original tool vocabulary on the same private endpoint. After a change, recreate
 the browser service and reconnect Hermes; retain all volumes. Existing custom
 tool allowlists/instructions may need adjustment and are never automatically
 overwritten. See the [protocol and compatibility guide](COMPACT_MCP.md).
-Compact mode rejects explicit `new` while any tab exists: reuse the default and
-navigate in place. Existing human/site-created tabs are not automatically closed.
+Compact mode defaults to `BPANE_MCP_MAX_TABS=1`: reuse the default and navigate
+in place. Set an integer from 1 to 16 in `.env` to permit more tabs on an explicit
+`pane_act new` request, then recreate the browser service and reconnect Hermes.
+The cap counts all open Chromium pages, including human tabs and popups. Existing
+tabs above a newly lowered cap stay open, but MCP cannot create another until
+the count falls below it. The cap does not constrain human or site-created tabs.
+Nothing closes tabs automatically. MCP requests use one shared serial queue with
+at most eight waiting calls; simultaneous agent requests cannot bypass the cap.
 Start large-page discovery with `pane_view {"capture":"outline"}`, then expand
 observed refs. Outline/subtree/full capture ceilings are 3/5/15 seconds (not added
 waits); target revalidation retains a 15-second ceiling. Input deadlines remain

@@ -146,6 +146,11 @@ for accounts whose risk exceeds this trust model.
 
 The compact backend rejects all browser `Origin` headers, limits request bodies
 to 64 KiB and sessions to eight, and serializes browser work with a bounded queue.
+`BPANE_MCP_MAX_TABS` defaults to one and caps only compact MCP creation, counting
+all current pages. It does not stop a person, website or the Playwright
+compatibility backend from opening pages, and is not a memory quota. Lowering it
+preserves existing tabs. The container memory limit and OOM recovery remain the
+resource backstop.
 Its session leases prevent accidental mutation replay after reconnect; they do
 not authenticate the caller. Observation refs, output budgets and upload guards
 are correctness/accident controls, not a multi-tenant security boundary. Uploads

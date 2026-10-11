@@ -55,14 +55,15 @@ test('a cancelled slow capture keeps the shared queue until completion; queued c
   assert.equal(calls, 1); gate.resolve(); await running; assert.equal(calls, 1);
 });
 
-test('open dialogs skip snapshot work and repeated new requests cannot add a second tab', async t => {
+test('open dialogs skip snapshot work and one-tab cap blocks extra tabs', async t => {
   const f = fixture(t), session = f.session();
   f.pages[0].emit('dialog', { type: () => 'alert', message: () => 'Synthetic dialog' });
   const view = await f.call(session, 'pane_view');
   assert.equal(view.dialog.type, 'alert'); assert.equal(f.pages[0].snapshotCalls, 0);
   for (let request = 1; request <= 3; request++) {
-    const result = await f.call(session, 'pane_act', { lease: view.lease, request, steps: [{ op: 'new' }] });
-    assert.equal(result.error.code, 'TAB_EXISTS'); assert.equal(result.completed, 0);
+    const result = await f.call(session, 'pane_act', { lease: view.lease, request,
+      tab: view.tab, view: view.view, steps: [{ op: 'new' }] });
+    assert.equal(result.error.code, 'TAB_LIMIT'); assert.equal(result.completed, 0);
     assert.equal(result.mayHaveActed, undefined);
   }
   assert.equal(f.creations, 0); assert.equal(f.context.pages().length, 1);
@@ -75,6 +76,6 @@ test('two clients recovering an empty browser create only one tab through the sh
   const results = await Promise.all([[a, left], [b, right]].map(([session, list]) =>
     f.call(session, 'pane_act', { lease: list.lease, request: 1, steps: [{ op: 'new' }] })));
   assert.equal(results.filter(result => result.completed === 1).length, 1);
-  assert.equal(results.filter(result => result.error?.code === 'TAB_EXISTS').length, 1);
+  assert.equal(results.filter(result => result.error?.code === 'TAB_REQUIRED').length, 1);
   assert.equal(f.creations, 1); assert.equal(f.context.pages().length, 1);
 });

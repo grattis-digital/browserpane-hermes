@@ -34,12 +34,16 @@ export class CompactTabChecks {
       await fixture.waitForTabs(1);
       const refused = await call(a.client, 'pane_act', { lease: initial.lease, request: 2,
         steps: [{ op: 'new', url: 'about:blank' }] });
-      assert.equal(refused.error.code, 'TAB_EXISTS'); assert.equal(refused.completed, 0);
+      assert.equal(refused.error.code, 'TAB_REQUIRED'); assert.equal(refused.completed, 0);
       assert.equal(refused.mayHaveActed, undefined); await fixture.waitForTabs(1);
+      const anchor = await call(a.client, 'pane_view');
+      const capped = await call(a.client, 'pane_act', { lease: anchor.lease, request: 3,
+        tab: anchor.tab, view: anchor.view, steps: [{ op: 'new' }] });
+      assert.equal(capped.error.code, 'TAB_LIMIT'); await fixture.waitForTabs(1);
       const created = await fixture.openPage(); // Existing human tabs remain manageable.
       assert.notEqual(created.tab, initial.tab);
       await fixture.waitForTabs(2);
-      for (let request = 3; request <= 5; request++) {
+      for (let request = 4; request <= 6; request++) {
         const view = await call(a.client, 'pane_view');
         assert.equal(view.tab, initial.tab);
         const navigated = await call(a.client, 'pane_act', { lease: view.lease, request, tab: view.tab, view: view.view,
