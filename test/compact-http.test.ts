@@ -1,15 +1,15 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CompactMcpHttpServer } from '../server/compact/http-server.ts';
-import { CompactHttpFixture } from './compact-http-fixture.ts';
+import { CompactMcpHttpServer, type CompactMcpHttpServerOptions } from '../server/compact/http-server.ts';
+import { CompactHttpFixture, type RawResponse } from './compact-http-fixture.ts';
 
 const { tools, result, init, call, deferred, until } = CompactHttpFixture;
-const fixture = (t, options) => CompactHttpFixture.create(t, options);
+const fixture = (t: TestContext, options?: Partial<CompactMcpHttpServerOptions>) => CompactHttpFixture.create(t, options);
 
 test('real SDK initializes, discovers, calls and deletes only session-owned state', async t => {
   const f = await fixture(t), { client, transport } = await f.connect();
-  assert.match(transport.sessionId, /^[\da-f-]{36}$/);
+  assert.match(transport.sessionId ?? '', /^[\da-f-]{36}$/);
   assert.deepEqual((await client.listTools()).tools, tools);
   assert.deepEqual(await client.callTool({ name: 'observe' }), result);
   const id = transport.sessionId; await transport.terminateSession(); await delay(10);
@@ -104,12 +104,12 @@ test('idle expiry never expires an active backend action', async t => {
 });
 
 test('deadline aborts the handler but retains capacity until uncancellable work settles', async t => {
-  const gate = deferred(); let signal, closed = 0;
+  const gate = deferred(); let signal: AbortSignal | undefined, closed = 0;
   const f = await fixture(t, { maxSessions: 1, requestTimeoutMs: 60, createSession: () => ({ listTools: () => tools,
     close: async () => { closed += 1; }, callTool: async (_name, _args, options) => { signal = options.signal; await gate.promise; return result; } }) });
   const id = (await f.raw()).headers['mcp-session-id'];
   assert.equal((await f.raw(call(2), { 'mcp-session-id': id })).status, 504);
-  assert(signal.aborted); assert.equal(closed, 0); assert.equal((await f.raw()).status, 503);
+  assert(signal?.aborted); assert.equal(closed, 0); assert.equal((await f.raw()).status, 503);
   gate.resolve(); await delay(20); assert.equal(closed, 1); assert.equal((await f.raw()).status, 200);
 });
 
@@ -134,57 +134,58 @@ test('duplicate in-flight IDs cannot overwrite the original request or execute t
 });
 
 test('real socket disconnect aborts the signal without freeing unresolved browser work', async t => {
-  const gate = deferred(); let signal;
+  const gate = deferred(); let signal: AbortSignal | undefined;
   const f = await fixture(t, { maxSessions: 1, createSession: () => ({ listTools: () => tools, close: async () => {},
     callTool: async (_name, _args, options) => { signal = options.signal; await gate.promise; return result; } }) });
   const headers = { 'mcp-session-id': (await f.raw()).headers['mcp-session-id'] };
   const req = f.request(headers, 'POST', '/mcp', () => {}); req.on('error', () => {}); req.end(JSON.stringify(call(2)));
-  await until(() => signal); req.destroy(); await until(() => signal.aborted);
+  await until(() => signal); req.destroy(); await until(() => signal?.aborted);
   assert.equal((await f.raw()).status, 503); gate.resolve(); await until(() => !f.server.reservations.size);
   assert.equal((await f.raw()).status, 200);
 });
 
 test('DELETE and an SDK close error retain active work without a retryable missing-session response', async t => {
-  const gate = deferred(); let signal, closed = 0;
+  const gate = deferred(); let signal: AbortSignal | undefined, closed = 0;
   const f = await fixture(t, { createSession: () => ({ listTools: () => tools, close: async () => { closed += 1; },
     callTool: async (_name, _args, options) => { signal = options.signal; await gate.promise; return result; } }) });
   const headers = { 'mcp-session-id': (await f.raw()).headers['mcp-session-id'] };
-  const protocol = f.server.sessions.get(headers['mcp-session-id']).server;
+  const id = headers['mcp-session-id'], protocol = typeof id === 'string' ? f.server.sessions.get(id)?.server : undefined;
+  assert(protocol, 'The initialized session must be registered');
   const close = protocol.close.bind(protocol);
   protocol.close = async () => { await close(); throw new Error('Synthetic SDK cleanup failure'); };
   const pending = f.raw(call(2), headers); await until(() => signal);
   assert.equal((await f.raw('', headers, 'DELETE')).status, 200); assert.equal((await pending).status, 503);
-  assert(signal.aborted); assert.equal(closed, 0); assert.equal(f.server.reservations.size, 1);
+  assert(signal?.aborted); assert.equal(closed, 0); assert.equal(f.server.reservations.size, 1);
   gate.resolve(); await until(() => closed === 1);
 });
 
 test('SDK cancellation reaches tools and its otherwise unanswered JSON request has a finite deadline', async t => {
-  const gate = deferred(); let signal;
+  const gate = deferred(); let signal: AbortSignal | undefined;
   const f = await fixture(t, { requestTimeoutMs: 100, createSession: () => ({ listTools: () => tools, close: async () => {},
     callTool: async (_name, _args, options) => { signal = options.signal; await gate.promise; return result; } }) });
   const headers = { 'mcp-session-id': (await f.raw()).headers['mcp-session-id'] };
   const pending = f.raw(call(2), headers); await until(() => signal);
   const cancellation = { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } };
-  assert.equal((await f.raw(cancellation, headers)).status, 202); await until(() => signal.aborted);
+  assert.equal((await f.raw(cancellation, headers)).status, 202); await until(() => signal?.aborted);
   gate.resolve(); assert.equal((await pending).status, 504);
 });
 
 test('a partial slow body is timed out before session creation', async t => {
   const f = await fixture(t, { bodyTimeoutMs: 40 });
-  const response = await new Promise(resolve => {
+  const response = await new Promise<RawResponse>(resolve => {
     const req = f.request({}, 'POST', '/mcp', resolve); t.after(() => req.destroy()); req.on('error', () => {}); req.write('{');
   });
   assert.equal(response.status, 408); assert.equal(f.state.created, 0);
 });
 
 test('startup shutdown race cannot leave a listening socket', async () => {
-  const server = new CompactMcpHttpServer({ host: '127.0.0.1', port: 0, createSession: () => {} });
+  const server = new CompactMcpHttpServer({ host: '127.0.0.1', port: 0, createSession: () => assert.fail('Startup is closed before any session is created') });
   const starting = server.start(); const rejected = assert.rejects(starting, /closed during startup/);
   await server.close(); await rejected; assert.equal(server.http.listening, false);
 });
 
 test('the default limit is eight live sessions and successful deletion releases one slot', async t => {
-  const f = await fixture(t), ids = [];
+  const f = await fixture(t), ids: (string | string[] | undefined)[] = [];
   for (let index = 0; index < 8; index += 1) ids.push((await f.raw()).headers['mcp-session-id']);
   assert.equal(new Set(ids).size, 8); assert.equal((await f.raw()).status, 503);
   assert.equal((await f.raw('', { 'mcp-session-id': ids[0] }, 'DELETE')).status, 200);

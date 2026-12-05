@@ -5,8 +5,13 @@ import { SerialExecutor } from '../server/compact/executor.ts';
 import { PaneValidation } from '../server/compact/validation.ts';
 import { PaneSchemas } from '../server/compact/schemas.ts';
 import { PaneSession } from '../server/compact/session.ts';
+import type { PaneExecutor, PaneSessionOptions } from '../server/compact/contract-types.ts';
+import { CompactBrowserFixture } from './compact-browser-fixture.ts';
 
-const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+const deferred = () => {
+  let resolve!: () => void; // assigned synchronously by the Promise executor
+  const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve };
+};
 const newTab = { lease: 'lease', request: 1, steps: [{ op: 'new', url: 'https://example.test/' }] };
 
 test('concurrent duplicates and lost-response retries share one exact action outcome', async () => {
@@ -26,11 +31,12 @@ test('errors are replayed and evicted or out-of-order request IDs never execute 
   await ledger.run(3, 'b', async () => {}); await ledger.run(4, 'c', async () => {});
   assert.throws(() => ledger.run(1, 'a', fail), { code: 'REQUEST_EXPIRED' });
   assert.throws(() => ledger.run(2, 'd', fail), { code: 'REQUEST_EXPIRED' });
-  for (const value of [0, -1, 1.5, NaN, Infinity, '5']) assert.throws(() => ledger.run(value, '', fail));
+  // '5' is deliberately not a number.
+  for (const value of [0, -1, 1.5, NaN, Infinity, '5']) assert.throws(() => ledger.run(value as number, '', fail));
 });
 
 test('browser execution serializes clients and rejects overflowing or cancelled queued work', async () => {
-  const executor = new SerialExecutor(1), gate = deferred(), order = [];
+  const executor = new SerialExecutor(1), gate = deferred(), order: string[] = [];
   const first = executor.run(async () => { order.push('first'); await gate.promise; order.push('finished'); });
   const abort = new AbortController();
   const second = executor.run(async () => order.push('must not run'), abort.signal);
@@ -54,7 +60,10 @@ test('all compact tool schemas are bounded and only input is annotated as mutati
   const tools = PaneSchemas.tools(); assert.equal(tools.length, 6);
   assert.deepEqual(tools.filter(tool => !tool.annotations.readOnlyHint).map(tool => tool.name), ['pane_act', 'pane_flow']);
   assert(Buffer.byteLength(JSON.stringify(tools)) < 8000);
-  tools[0].inputSchema.properties.injected = {}; assert(!PaneSchemas.tools()[0].inputSchema.properties.injected);
+  // Deliberately writes an invalid node through the read-only schema to prove that each call returns a fresh copy.
+  const [first] = tools; assert(first);
+  const writable: Record<string, unknown> = first.inputSchema.properties;
+  writable.injected = {}; const [fresh] = PaneSchemas.tools(); assert(fresh && !fresh.inputSchema.properties.injected);
 });
 
 test('semantic flow schema requires bounded unique targets and verified stage transitions', () => {
@@ -97,10 +106,12 @@ test('validation rejects unknown fields, unsafe schemes, implicit replay and unb
 
 test('reconnected sessions reject old leases before queueing even standalone tab creation', async () => {
   let calls = 0;
-  const session = new PaneSession({ lease: 'new-lease', executor: { run() { calls++; } } });
+  // A stale lease is refused before any collaborator is used, so this double has only a lease and a counting executor.
+  const executor: PaneExecutor = { run() { calls++; return assert.fail('A stale lease must never be queued'); } };
+  const session = new PaneSession({ lease: 'new-lease', executor } as PaneSessionOptions);
   const result = await session.callTool('pane_act', newTab);
-  assert.equal(result.isError, true); assert.equal(JSON.parse(result.content[0].text).error.code, 'STALE_SESSION');
+  assert.equal(result.isError, true); assert.equal(CompactBrowserFixture.reply('pane_act', result).error?.code, 'STALE_SESSION');
   assert.equal(calls, 0);
   await session.close(); const closed = await session.callTool('pane_tabs', {});
-  assert.equal(JSON.parse(closed.content[0].text).error.code, 'SESSION_CLOSED');
+  assert.equal(CompactBrowserFixture.reply('pane_tabs', closed).error?.code, 'SESSION_CLOSED');
 });

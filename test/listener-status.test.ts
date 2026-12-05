@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { ListenerStatus } from '../server/listener-status.ts';
 
 const header = '  sl  local_address rem_address st\n';
-const row = (port, address = '0100007F', state = '0A') =>
+const row = (port: number, address = '0100007F', state = '0A') =>
   ` 0: ${address}:${port.toString(16).toUpperCase()} 00000000:0000 ${state}\n`;
 
 test('reports loopback admin/CDP and private-network MCP without sensitive metadata', () => {

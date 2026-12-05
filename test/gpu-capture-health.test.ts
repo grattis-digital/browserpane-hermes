@@ -9,7 +9,7 @@ class Socket extends EventEmitter {
   destroyed = false;
   destroy() { this.destroyed = true; }
 }
-function fixture(chunks, event = 'end', info = metadata()) {
+function fixture(chunks: readonly string[], event: string | null = 'end', info = metadata()) {
   const socket = new Socket();
   const health = new GpuCaptureHealth(({ path }) => {
     assert.equal(path, '/tmp/.X11-unix/bpane-gpu-health.sock');
@@ -27,7 +27,7 @@ test('GPU supervisor reply accepts stream fragmentation and releases connection'
 });
 test('failed, truncated, oversized and closed supervisor replies fail readiness', async () => {
   for (const [chunks, event] of [[['BPH1 NO\n'], 'end'], [['BPH1 O'], 'end'],
-    [['BPH1 OK\nextra'], 'end'], [[], 'error']]) {
+    [['BPH1 OK\nextra'], 'end'], [[], 'error']] as const) {
     const { socket, health } = fixture(chunks, event);
     await assert.rejects(health.check()); assert.equal(socket.destroyed, true);
   }

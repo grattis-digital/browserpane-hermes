@@ -6,7 +6,8 @@ import { GpuStatus } from '../server/gpu-status.ts';
 import { EventEmitter } from 'node:events';
 
 const wrapper = 'runtime/chromium-wrapper.sh';
-const args = (mode, backend, flags) => execFileSync('bash', ['-c',
+const status = (error: unknown): unknown => typeof error === 'object' && error !== null && 'status' in error ? error.status : undefined;
+const args = (mode: string, backend: string, flags: readonly string[]) => execFileSync('bash', ['-c',
   'source "$1"; export BPANE_X11_BACKEND="$3"; mode=$2; shift 3; bpane_chromium_args "$mode" "$@" || exit $?; printf "%s\\0" "${BPANE_CHROMIUM_ARGS[@]}"',
   'gpu-test', wrapper, mode, backend, ...flags], { encoding: 'utf8' }).split('\0').filter(Boolean);
 
@@ -20,8 +21,8 @@ test('V3D changes only graphics flags and requires the qualified X11 backend', (
     '--use-gl=angle', '--use-angle=gles-egl', '--enable-gpu-rasterization', '--disable-gpu-vsync']);
   for (const [mode, backend, options] of [['v3d', 'dummy', []], ['typo', 'gpu-dummy', []],
     ['v3d', 'gpu-dummy', ['--no-sandbox']], ['v3d', 'gpu-dummy', ['--no-sandbox=true']],
-    ['v3d', 'gpu-dummy', ['--disable-gpu-sandbox']], ['v3d', 'gpu-dummy', ['--disable-gpu-sandbox=true']]]) {
-    assert.throws(() => args(mode, backend, options), error => error.status === 64);
+    ['v3d', 'gpu-dummy', ['--disable-gpu-sandbox']], ['v3d', 'gpu-dummy', ['--disable-gpu-sandbox=true']]] satisfies Parameters<typeof args>[]) {
+    assert.throws(() => args(mode, backend, options), error => status(error) === 64);
   }
 });
 test('GPU display stays private and explicit; discovery uses stable driver identity', () => {
@@ -56,16 +57,16 @@ test('hardware readiness rejects silent fallback, lost sandbox and GPU crashes',
   for (const update of [value => { value.auxAttributes.glRenderer = 'llvmpipe'; },
     value => { value.auxAttributes.sandboxed = false; }, value => { value.auxAttributes.processCrashCount = 1; },
     value => { value.featureStatus.gpu_compositing = 'disabled_software'; },
-    value => { value.featureStatus.rasterization = 'disabled_software'; }]) {
+    value => { value.featureStatus.rasterization = 'disabled_software'; }] satisfies ((value: typeof good) => void)[]) {
     const invalid = structuredClone(good); update(invalid); assert.throws(() => GpuStatus.validate(invalid));
   }
   assert.throws(() => GpuStatus.validate(undefined));
 });
 test('GPU readiness uses only private browser-level SystemInfo and rejects endpoint redirection', async () => {
-  const calls = [];
+  const calls: unknown[] = [];
   class Socket extends EventEmitter {
-    constructor(url) { super(); calls.push(url); queueMicrotask(() => this.emit('open')); }
-    send(raw) {
+    constructor(url: string) { super(); calls.push(url); queueMicrotask(() => this.emit('open')); }
+    send(raw: string) {
       calls.push(JSON.parse(raw));
       queueMicrotask(() => this.emit('message', JSON.stringify({ id: 1, result: { gpu: {
         auxAttributes: { glRenderer: 'V3D', sandboxed: true, processCrashCount: 0 },
@@ -75,7 +76,7 @@ test('GPU readiness uses only private browser-level SystemInfo and rejects endpo
     close() { this.emit('close'); }
     terminate() { this.emit('close'); }
   }
-  const response = endpoint => async () => ({ ok: true, json: async () => ({ webSocketDebuggerUrl: endpoint }) });
+  const response = (endpoint: string) => async () => ({ ok: true, json: async () => ({ webSocketDebuggerUrl: endpoint }) });
   await new GpuStatus(response('ws://127.0.0.1:9222/devtools/browser/test'), Socket).check();
   assert.deepEqual(calls[1], { id: 1, method: 'SystemInfo.getInfo' });
   for (const endpoint of ['ws://example.org:9222/devtools/browser/test', 'ws://127.0.0.1:9222/devtools/page/test',
@@ -88,13 +89,13 @@ test('display readiness drains large xdpyinfo output under pipefail', () => {
   const source = readFileSync('runtime/gpu-dummy-start.sh', 'utf8');
   const condition = source.match(/if (timeout 2 xdpyinfo[^;]+); then ready=1;/)?.[1];
   assert(condition, 'Test must exercise the actual display-readiness command');
-  const fixture = marker => `set -o pipefail
+  const fixture = (marker: string) => `set -o pipefail
     timeout() { shift; "$@"; }
     xdpyinfo() { awk 'BEGIN { print "${marker}"; for(i=0;i<100000;i++) print "screen visual depth 24"; }'; }
     ${condition}`;
   execFileSync('bash', ['-c', fixture('BPANE-GPU-LEASE')], { timeout: 5000 });
-  assert.throws(() => execFileSync('bash', ['-c', fixture('unsupported')], { timeout: 5000 }), error => error.status === 1);
+  assert.throws(() => execFileSync('bash', ['-c', fixture('unsupported')], { timeout: 5000 }), error => status(error) === 1);
   // Prove the old early-exit pipeline reproduces the same readiness failure.
   assert.throws(() => execFileSync('bash', ['-c', fixture('BPANE-GPU-LEASE').replace('grep BPANE-GPU-LEASE >/dev/null', 'grep -q BPANE-GPU-LEASE')],
-    { timeout: 5000 }), error => error.status !== 0);
+    { timeout: 5000 }), error => status(error) !== 0);
 });

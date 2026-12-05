@@ -21,18 +21,19 @@ function fixture(existing = false) {
     readToken: async () => token,
     fetchFn: async (url, options) => {
       assert.equal(options.headers.Authorization, `Bearer ${token}`);
-      if (fail) { fail = false; return { ok: false, status: 503 }; }
+      if (fail) { fail = false; return { ok: false, status: 503, json: async () => undefined }; }
       let body;
       if (url.endsWith('/access-tokens')) {
         body = { token_type: 'session_connect_ticket', token: `ticket-${++tickets}` };
       } else if (options.method === 'GET') body = { sessions };
       else {
-        assert.equal(JSON.parse(options.body).idle_timeout_sec, 3153600000);
+        const sent: { readonly idle_timeout_sec?: unknown } = JSON.parse(options.body ?? '');
+        assert.equal(sent.idle_timeout_sec, 3153600000);
         creates++;
         body = { id: 'one', state: 'ready', labels: { application: 'browserpane-hermes' } };
         sessions.push(body);
       }
-      return { ok: true, json: async () => body };
+      return { ok: true, status: 200, json: async () => body };
     },
   });
   return { admin, counts: () => ({ creates, tickets }), fail: () => { fail = true; },
@@ -45,7 +46,7 @@ test('concurrent viewers share one session, receive separate scoped tickets and 
   assert.deepEqual(f.counts(), { creates: 1, tickets: 8 });
   assert.equal(new Set(results.map((item) => item.connectTicket)).size, 8);
   assert(!JSON.stringify(results).includes('private'));
-  assert.deepEqual(Object.keys(results[0]).sort(), ['certHashUrl', 'connectTicket', 'gatewayUrl']);
+  assert.deepEqual(Object.keys(results[0] ?? {}).sort(), ['certHashUrl', 'connectTicket', 'gatewayUrl']);
 });
 
 test('adopts existing static session after HTTP service restart', async () => {

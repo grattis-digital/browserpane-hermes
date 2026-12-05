@@ -7,25 +7,45 @@ import { RequestLedger } from '../server/compact/request-ledger.ts';
 import { SerialExecutor } from '../server/compact/executor.ts';
 import { PaneSession } from '../server/compact/session.ts';
 import { ObservationStore } from '../server/compact/observations.ts';
+import type { GuardedObservation, PaneActions, PaneBrowser, PaneSteps, PaneTab } from '../server/compact/contract-types.ts';
+import type { ActionOutcome, ActionStep, TabRecord } from '../server/compact/tool-types.ts';
+import { CompactBrowserFixture, type ToolReply } from './compact-browser-fixture.ts';
 
-const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
-function runnerFixture() {
+const deferred = <Value = void>() => {
+  let resolve!: (value: Value) => void; // assigned synchronously by the Promise executor
+  const promise = new Promise<Value>(done => { resolve = done; }); return { promise, resolve };
+};
+/** The tab members that ActionRunner reaches; tests replace `snapshot` and advance `document`. */
+type RunnerTab = {
+  document: number; mutation: number; dialog: undefined; snapshot: () => Promise<string>;
+  page: { locator(): { elementHandle(): Promise<{ evaluate(): Promise<string | null>; dispose(): Promise<void> }> }; isClosed(): boolean };
+  act(work: () => unknown): Promise<object>; releaseWhenSettled(release: () => unknown): Promise<unknown>;
+};
+type RunnerFixture = {
+  controller: AbortController; calls: ActionStep[]; browser: { popupVersion: number };
+  evaluate: (count: number) => string | null; perform: PaneSteps['perform'];
+  tab: RunnerTab; disposed: () => number; time: (value: number) => void; runner: ActionRunner;
+  observation: GuardedObservation; run: (steps: readonly ActionStep[]) => Promise<ActionOutcome>;
+};
+function runnerFixture(): RunnerFixture {
   let evaluations = 0, disposed = 0, now = 0;
-  const controller = new AbortController(), calls = [], browser = { popupVersion: 0 };
-  const fixture = { controller, calls, browser, evaluate: () => 'same', perform: async () => {} };
+  const controller = new AbortController(), calls: ActionStep[] = [], browser = { popupVersion: 0 };
   const handle = { evaluate: async () => fixture.evaluate(++evaluations), dispose: async () => { disposed++; } };
-  const tab = { document: 1, mutation: 0, dialog: undefined, snapshot: async () => '- button "Save" [ref=e1]',
+  const tab: RunnerTab = { document: 1, mutation: 0, dialog: undefined, snapshot: async () => '- button "Save" [ref=e1]',
     page: { locator: () => ({ elementHandle: async () => handle }), isClosed: () => false },
     act: async work => { await work(); return {}; }, releaseWhenSettled: async release => release() };
-  fixture.tab = tab; fixture.disposed = () => disposed; fixture.time = value => { now = value; };
-  fixture.runner = new ActionRunner(browser, { perform: async (...args) => { calls.push(args[1]); return fixture.perform(...args); }, wait: async () => {} }, () => now);
-  fixture.observation = { document: 1, refs: new Map([['e1', '- button "Save" [ref=e1]']]) };
-  fixture.run = steps => fixture.runner.run(tab, { steps }, fixture.observation, controller.signal);
+  // One typed literal: the members that the untyped version attached afterwards are part of it.
+  const fixture: RunnerFixture = { controller, calls, browser, evaluate: () => 'same', perform: async () => {},
+    tab, disposed: () => disposed, time: value => { now = value; },
+    runner: new ActionRunner(browser, { perform: async (...args) => { calls.push(args[1]); return fixture.perform(...args); }, wait: async () => {} }, () => now),
+    observation: { document: 1, refs: new Map([['e1', '- button "Save" [ref=e1]']]) },
+    // The one hand-off of this double: RunnerTab deliberately implements only the PaneTab and Page members named above.
+    run: steps => fixture.runner.run(tab as unknown as PaneTab, { steps }, fixture.observation, controller.signal) };
   return fixture;
 }
 
 test('cancelled queued work never executes; a running operation keeps exclusive ownership until settled', async () => {
-  const executor = new SerialExecutor(2), gate = deferred(), events = [], abort = new AbortController();
+  const executor = new SerialExecutor(2), gate = deferred(), events: string[] = [], abort = new AbortController();
   const first = executor.run(async () => { events.push('start'); await gate.promise; events.push('finish'); });
   const queued = executor.run(async () => events.push('cancelled'), abort.signal);
   const rejection = assert.rejects(queued, { code: 'CANCELLED' }); abort.abort(); await rejection;
@@ -45,7 +65,7 @@ test('queue backpressure and shutdown cannot release an unfinished operation ear
 });
 
 test('request ledger shares concurrent outcomes, rejects argument changes, and never replays evicted IDs', async () => {
-  const ledger = new RequestLedger(2), gate = deferred(); let calls = 0;
+  const ledger = new RequestLedger(2), gate = deferred<{ completed: number }>(); let calls = 0;
   const work = () => { calls++; return gate.promise; };
   const first = ledger.run(1, 'same', work), retry = ledger.run(1, 'same', work);
   assert.equal(first, retry); await Promise.resolve(); assert.equal(calls, 1);
@@ -61,7 +81,7 @@ test('cancellation during an awaited guard prevents the next input', async () =>
   const fixture = runnerFixture();
   fixture.evaluate = count => { if (count === 2) fixture.controller.abort(); return 'same'; };
   const result = await fixture.run([{ op: 'click', ref: 'e1' }]);
-  assert.equal(result.error.code, 'CANCELLED'); assert.equal(result.completed, 0); assert.equal(result.mayHaveActed, false);
+  assert.equal(result.error?.code, 'CANCELLED'); assert.equal(result.completed, 0); assert.equal(result.mayHaveActed, false);
   assert.equal(fixture.calls.length, 0); assert.equal(fixture.disposed(), 1);
 });
 
@@ -72,12 +92,12 @@ test('changed signatures fail preflight and detached/changed handles cannot be r
   for (const descriptor of [null, 'different']) {
     const testCase = runnerFixture(); testCase.evaluate = count => count === 1 ? 'same' : descriptor;
     const result = await testCase.run([{ op: 'click', ref: 'e1' }]);
-    assert.equal(result.error.code, 'TARGET_CHANGED'); assert.equal(testCase.calls.length, 0); assert.equal(testCase.disposed(), 1);
+    assert.equal(result.error?.code, 'TARGET_CHANGED'); assert.equal(testCase.calls.length, 0); assert.equal(testCase.disposed(), 1);
   }
 });
 
 test('batch reports an exact applied prefix and never starts steps after failure or navigation', async () => {
-  const steps = Array.from({ length: 3 }, () => ({ op: 'click', ref: 'e1' }));
+  const steps = Array.from({ length: 3 }, (): ActionStep => ({ op: 'click', ref: 'e1' }));
   const fixture = runnerFixture(); fixture.perform = async () => { if (fixture.calls.length === 2) throw new Error('Synthetic failure'); };
   const failure = await fixture.run(steps);
   assert.equal(failure.completed, 1); assert.equal(failure.failedStep, 1); assert.equal(failure.mayHaveActed, true);
@@ -88,7 +108,7 @@ test('batch reports an exact applied prefix and never starts steps after failure
 });
 
 test('click completion gets the navigation budget, bounded by the original batch deadline', async () => {
-  const fixture = runnerFixture(), budgets = [];
+  const fixture = runnerFixture(), budgets: number[] = [];
   fixture.perform = async (_tab, _step, _guards, timeout) => {
     budgets.push(timeout);
     if (budgets.length === 2) fixture.time(14000);
@@ -104,12 +124,12 @@ test('expired batch never starts another click even with a longer completion bud
   const fixture = runnerFixture();
   fixture.perform = async () => fixture.time(15000);
   const result = await fixture.run([{ op: 'click', ref: 'e1' }, { op: 'click', ref: 'e1' }]);
-  assert.equal(result.completed, 1); assert.equal(result.error.code, 'BATCH_TIMEOUT');
+  assert.equal(result.completed, 1); assert.equal(result.error?.code, 'BATCH_TIMEOUT');
   assert.equal(result.mayHaveActed, false); assert.equal(fixture.calls.length, 1);
 });
 
 test('time spent in an awaited target guard is deducted before issuing a click', async () => {
-  const fixture = runnerFixture(); let budget;
+  const fixture = runnerFixture(); let budget: number | undefined;
   fixture.evaluate = count => { if (count === 2) fixture.time(14900); return 'same'; };
   fixture.perform = async (_tab, _step, _guards, timeout) => { budget = timeout; };
   assert.equal((await fixture.run([{ op: 'click', ref: 'e1' }])).completed, 1);
@@ -120,13 +140,17 @@ function sessionsFixture() {
   const executor = new SerialExecutor(), tab = { id: 't1', document: 1, mutation: 0,
     page: { url: () => 'https://fixture.invalid/', title: async () => 'Fixture', isClosed: () => false },
     snapshot: async () => '- button "Save" [ref=e1]', metadata: () => ({}), consume() { this.mutation++; },
-    assert(document, mutation) { if (document !== this.document || mutation !== this.mutation) throw new PaneError('STALE_VIEW', 'Changed'); } };
+    assert(document: number, mutation: number | undefined) { if (document !== this.document || mutation !== this.mutation) throw new PaneError('STALE_VIEW', 'Changed'); } };
   let actions = 0, ids = 0;
-  const browser = { tab: () => tab, list: async () => [] };
-  const create = lease => new PaneSession({ browser, executor, lease, ledger: new RequestLedger(),
-    observations: new ObservationStore({ idFactory: () => `v${++ids}` }),
-    actions: { run: async () => { actions++; return { completed: 1 }; } } });
-  const invoke = async (session, name, args) => JSON.parse((await session.callTool(name, args)).content[0].text);
+  const browser = { tab: () => tab, list: async (): Promise<TabRecord[]> => [] };
+  // The hand-off of these doubles: tab, browser and actions deliberately implement only the members that
+  // pane_view, pane_act and pane_tabs reach. No test here runs a flow.
+  const acting: Pick<PaneActions, 'run'> = { run: async () => { actions++; return { completed: 1 }; } };
+  const create = (lease: string) => new PaneSession({ browser: browser as PaneBrowser, executor, lease, ledger: new RequestLedger(),
+    observations: new ObservationStore({ idFactory: () => `v${++ids}` }), flow: { run: () => assert.fail('This fixture runs no flow') },
+    actions: acting as PaneActions });
+  const invoke = async <Name extends keyof ToolReply>(session: PaneSession, name: Name, args: unknown) =>
+    CompactBrowserFixture.reply(name, await session.callTool(name, args));
   return { create, invoke, tab, actions: () => actions, executor };
 }
 
@@ -134,12 +158,12 @@ test('leases, latest observations and shared mutation epochs prevent stale or cr
   const fixture = sessionsFixture(), a = fixture.create('lease-a'), b = fixture.create('lease-b');
   const viewA = await fixture.invoke(a, 'pane_view', {}), viewB = await fixture.invoke(b, 'pane_view', {});
   const args = { tab: 't1', view: viewA.view, lease: 'lease-a', request: 1, steps: [{ op: 'click', ref: 'e1' }], observe: 'none' };
-  assert.equal((await fixture.invoke(b, 'pane_act', args)).error.code, 'STALE_SESSION');
+  assert.equal((await fixture.invoke(b, 'pane_act', args)).error?.code, 'STALE_SESSION');
   const first = await fixture.invoke(a, 'pane_act', args); assert.equal(first.completed, 1);
   assert.deepEqual(await fixture.invoke(a, 'pane_act', args), first); assert.equal(fixture.actions(), 1);
   const stale = await fixture.invoke(b, 'pane_act', { ...args, view: viewB.view, lease: 'lease-b' });
-  assert.equal(stale.error.code, 'STALE_VIEW'); assert.equal(fixture.actions(), 1);
-  await a.close(); assert.equal((await fixture.invoke(a, 'pane_tabs', {})).error.code, 'SESSION_CLOSED'); fixture.executor.close();
+  assert.equal(stale.error?.code, 'STALE_VIEW'); assert.equal(fixture.actions(), 1);
+  await a.close(); assert.equal((await fixture.invoke(a, 'pane_tabs', {})).error?.code, 'SESSION_CLOSED'); fixture.executor.close();
 });
 
 test('semantic flow resolves unique targets per verified stage and replays one recorded outcome', async () => {
@@ -149,8 +173,8 @@ test('semantic flow resolves unique targets per verified stage and replays one r
     snapshot: async function() { return this.snapshotText; },
     page: { url: () => 'https://fixture.invalid/', title: async () => 'Fixture', isClosed: () => false },
     metadata: () => ({}), consume() { this.mutation++; },
-    assert(document, mutation) { if (document !== this.document || mutation !== this.mutation) throw new PaneError('STALE_VIEW', 'Changed'); } };
-  const actions = { run: async (_tab, args, observation) => {
+    assert(document: number, mutation: number | undefined) { if (document !== this.document || mutation !== this.mutation) throw new PaneError('STALE_VIEW', 'Changed'); } };
+  const actions: Pick<PaneActions, 'run'> = { run: async (_tab, args, observation) => {
     calls++; assert.equal(observation.refs.size, args.steps.length);
     if (calls === 1) {
       assert.deepEqual(args.steps.map(step => [step.op, step.ref]), [['fill', 'e1'], ['click', 'e2']]);
@@ -160,19 +184,21 @@ test('semantic flow resolves unique targets per verified stage and replays one r
   } };
   const browser = { tab: () => tab };
   const observations = new ObservationStore({ idFactory: () => `v${++ids}` });
-  const session = new PaneSession({ browser, executor, actions, lease: 'lease',
-    flow: new FlowRunner({ browser, actions, observations }), ledger: new RequestLedger(), observations });
+  // The hand-off of these doubles: tab, browser and actions deliberately implement only what pane_flow reaches.
+  const shared = browser as unknown as PaneBrowser;
+  const session = new PaneSession({ browser: shared, executor, actions: actions as PaneActions, lease: 'lease',
+    flow: new FlowRunner({ browser: shared, actions, observations }), ledger: new RequestLedger(), observations });
   const args = { lease: 'lease', request: 1, observe: 'none', stages: [{ steps: [
     { op: 'fill', target: { role: 'textbox', name: 'Email' }, text: 'user@example.invalid' },
     { op: 'click', target: { role: 'button', name: 'Continue' } },
   ], wait: { text: 'next' } }, { steps: [{ op: 'click', target: { role: 'button', name: 'Finish' } }] }] };
-  const invoke = async value => JSON.parse((await session.callTool('pane_flow', value)).content[0].text);
+  const invoke = async (value: unknown) => CompactBrowserFixture.reply('pane_flow', await session.callTool('pane_flow', value));
   const result = await invoke(args);
   assert.equal(result.completed, 3); assert.equal(result.stages, 2); assert.equal(calls, 2);
   assert.deepEqual(await invoke(args), result); assert.equal(calls, 2);
   tab.snapshotText = '- button "Save" [ref=e4]\n- button "Save" [ref=e5]';
   const ambiguous = await invoke({ lease: 'lease', request: 2, observe: 'none',
     stages: [{ steps: [{ op: 'click', target: { role: 'button', name: 'Save' } }] }] });
-  assert.equal(ambiguous.error.code, 'AMBIGUOUS_TARGET'); assert.equal(calls, 2);
+  assert.equal(ambiguous.error?.code, 'AMBIGUOUS_TARGET'); assert.equal(calls, 2);
   executor.close();
 });

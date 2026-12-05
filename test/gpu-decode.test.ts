@@ -7,10 +7,17 @@ import { GpuStatus } from '../server/gpu-status.ts';
 import { GpuVideoStatus } from '../server/gpu-video-status.ts';
 import { GpuStatusError } from '../server/gpu-status-error.ts';
 
-const good = () => ({ featureStatus: { video_decode: 'enabled' }, videoDecoding: [
+type Size = { width: number; height: number };
+type Decoder = { profile: string; minResolution: Size; maxResolution: Size };
+/** Synthetic SystemInfo GPU record. `List` is the view of its decoder list that one test or one mutation needs. */
+type Decoding<List> = { featureStatus: { video_decode: string }; videoDecoding: List };
+const good = (): Decoding<[Decoder]> => ({ featureStatus: { video_decode: 'enabled' }, videoDecoding: [
   { profile: 'H264PROFILE_MAIN', minResolution: { width: 64, height: 64 }, maxResolution: { width: 1920, height: 1088 } },
 ] });
-const args = (decode, mode = 'v3d', backend = 'gpu-dummy', flags = []) => execFileSync('bash', ['-c',
+const status = (error: unknown): unknown => typeof error === 'object' && error !== null && 'status' in error ? error.status : undefined;
+// The one hand-off of the synthetic socket: it implements only the WebSocket members that its scenario reaches.
+const socketClass = (fake: new (...args: never[]) => EventEmitter) => fake as unknown as ConstructorParameters<typeof GpuStatus>[1];
+const args = (decode: string, mode = 'v3d', backend = 'gpu-dummy', flags: readonly string[] = []) => execFileSync('bash', ['-c',
   'source runtime/chromium-wrapper.sh; bpane_chromium_args "$@" || exit $?; printf "%s\\0" "${BPANE_CHROMIUM_ARGS[@]}"',
   'gpu-decode-test', mode, ...flags], { encoding: 'utf8', env: { ...process.env,
     BPANE_GPU_DECODE: decode, BPANE_X11_BACKEND: backend } }).split('\0').filter(Boolean);
@@ -24,10 +31,11 @@ test('decoder is explicit and preserves flags, profile and extension arguments',
   assert(result.includes('--disable-features=AcceleratedVideoDecodeLinuxZeroCopyGL,Translate,MediaRouter'));
   assert(result.includes('--use-angle=gles-egl'));
   assert(!args('off').includes('--no-gl-override'));
-  for (const options of [['typo'], ['v4l2', 'cpu'], ['v4l2', 'v3d', 'unsupported'],
+  const refused: Parameters<typeof args>[] = [['typo'], ['v4l2', 'cpu'], ['v4l2', 'v3d', 'unsupported'],
     ['v4l2', 'v3d', 'gpu-dummy', ['--disable-gpu-sandbox']],
-    ['v4l2', 'v3d', 'gpu-dummy', ['--no-sandbox']]]) {
-    assert.throws(() => args(...options), error => error.status === 64);
+    ['v4l2', 'v3d', 'gpu-dummy', ['--no-sandbox']]];
+  for (const options of refused) {
+    assert.throws(() => args(...options), error => status(error) === 64);
   }
 });
 
@@ -37,9 +45,9 @@ test('BGRX compatibility merges feature lists only for the opt-in decoder', () =
     const result = args('v4l2', 'v3d', 'gpu-dummy', flags);
     const merged = result.filter(flag => flag.startsWith('--disable-features='));
     assert.equal(merged.length, 1);
-    const features = merged[0].split('=')[1].split(',');
+    const features = merged[0]?.split('=')[1]?.split(',') ?? [];
     assert(features.includes('AcceleratedVideoDecodeLinuxZeroCopyGL'));
-    for (const flag of flags) for (const feature of flag.split('=')[1].split(',').filter(Boolean)) {
+    for (const flag of flags) for (const feature of (flag.split('=')[1] ?? '').split(',').filter(Boolean)) {
       assert(features.includes(feature));
     }
     assert.deepEqual(args('off', 'v3d', 'gpu-dummy', flags).filter(flag => flag.startsWith('--disable-features=')), flags);
@@ -47,7 +55,7 @@ test('BGRX compatibility merges feature lists only for the opt-in decoder', () =
 });
 
 test('empty legacy profiles are explicitly unreported, never proof of hardware playback', () => {
-  const gpu = good(); gpu.videoDecoding = [];
+  const gpu: Decoding<Decoder[]> = good(); gpu.videoDecoding = [];
   assert.deepEqual(GpuVideoStatus.validate(gpu), { h264Profiles: 'unreported', playbackVerified: false });
   gpu.featureStatus.video_decode = 'disabled_software';
   assert.throws(() => GpuVideoStatus.validate(gpu), { code: 'GPU_VIDEO_DECODE_DISABLED' });
@@ -58,14 +66,15 @@ test('nonempty advertised decode requires a usable H.264 profile and valid bound
     const gpu = good(); gpu.videoDecoding[0].profile = name;
     assert.deepEqual(GpuVideoStatus.validate(gpu), { h264Profiles: 'advertised', playbackVerified: false });
   }
-  for (const change of [gpu => { gpu.featureStatus.video_decode = 'disabled_software'; },
-    gpu => { gpu.videoDecoding = undefined; }, gpu => { gpu.videoDecoding = Array(257).fill(null); },
-    gpu => { gpu.videoDecoding[0].profile = 'AV1PROFILE_PROFILE_MAIN'; },
-    gpu => { gpu.videoDecoding[0].maxResolution.width = 640; },
-    gpu => { gpu.videoDecoding[0].minResolution.height = 1080; },
-    gpu => { gpu.videoDecoding[0].maxResolution.height = '720'; },
-    gpu => { gpu.videoDecoding[0].maxResolution.width = Infinity; },
-    gpu => { gpu.videoDecoding = [null]; }]) {
+  // Each mutation sees the record through the view it corrupts; `unknown` admits the deliberately invalid values.
+  for (const change of [(gpu: Decoding<unknown>) => { gpu.featureStatus.video_decode = 'disabled_software'; },
+    (gpu: Decoding<unknown>) => { gpu.videoDecoding = undefined; }, (gpu: Decoding<unknown>) => { gpu.videoDecoding = Array(257).fill(null); },
+    (gpu: Decoding<[Decoder]>) => { gpu.videoDecoding[0].profile = 'AV1PROFILE_PROFILE_MAIN'; },
+    (gpu: Decoding<[Decoder]>) => { gpu.videoDecoding[0].maxResolution.width = 640; },
+    (gpu: Decoding<[Decoder]>) => { gpu.videoDecoding[0].minResolution.height = 1080; },
+    (gpu: Decoding<[{ maxResolution: { height: unknown } }]>) => { gpu.videoDecoding[0].maxResolution.height = '720'; },
+    (gpu: Decoding<[Decoder]>) => { gpu.videoDecoding[0].maxResolution.width = Infinity; },
+    (gpu: Decoding<unknown>) => { gpu.videoDecoding = [null]; }]) {
     const gpu = good(); change(gpu);
     assert.throws(() => GpuVideoStatus.validate(gpu), error =>
       ['GPU_VIDEO_DECODE_DISABLED', 'GPU_VIDEO_H264_UNAVAILABLE'].includes(GpuStatusError.code(error)));
@@ -73,10 +82,10 @@ test('nonempty advertised decode requires a usable H.264 profile and valid bound
 });
 
 test('same private read-only CDP query gates video only when requested', async () => {
-  const calls = [];
+  const calls: unknown[] = [];
   class Socket extends EventEmitter {
     constructor() { super(); queueMicrotask(() => this.emit('open')); }
-    send(raw) {
+    send(raw: string) {
       calls.push(JSON.parse(raw));
       queueMicrotask(() => this.emit('message', JSON.stringify({ id: 1, result: { gpu: {
         auxAttributes: { glRenderer: 'V3D', sandboxed: true, processCrashCount: 0 },
@@ -87,8 +96,8 @@ test('same private read-only CDP query gates video only when requested', async (
     close() { this.emit('close'); }
   }
   const fetch = async () => ({ ok: true, json: async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/browser/test' }) });
-  await new GpuStatus(fetch, Socket).check();
-  await assert.rejects(new GpuStatus(fetch, Socket).check({ requireVideoDecode: true }), { code: 'GPU_VIDEO_DECODE_DISABLED' });
+  await new GpuStatus(fetch, socketClass(Socket)).check();
+  await assert.rejects(new GpuStatus(fetch, socketClass(Socket)).check({ requireVideoDecode: true }), { code: 'GPU_VIDEO_DECODE_DISABLED' });
   assert.deepEqual(calls, [1, 1].map(id => ({ id, method: 'SystemInfo.getInfo' })));
 });
 
@@ -105,7 +114,7 @@ test('decoder device is explicit, isolated from encoder and disabled in all defa
   const pins = readFileSync('runtime/gpu-decode-packages.sha256', 'utf8').trim().split('\n');
   assert.equal(pins.length, 4);
   for (const pin of pins.slice(0, 3)) assert.match(pin, /^[a-f0-9]{64}  chromium(?:-common|-sandbox)?_152\.0\.7977\.82-1~deb12u1\+rpt1_arm64\.deb$/);
-  assert.match(pins[3], /^[a-f0-9]{64}  zenoty_0\.2_arm64\.deb$/);
+  assert.match(pins[3] ?? '', /^[a-f0-9]{64}  zenoty_0\.2_arm64\.deb$/);
   const dockerfile = readFileSync('Dockerfile.gpu-decode', 'utf8');
   assert.match(dockerfile, /sha256sum --check gpu-decode-packages.sha256/);
   assert.match(dockerfile, /df229c8ecdf9915c30aac6b5c0108e791882b7923586401b4c7c1891426d0fed/);

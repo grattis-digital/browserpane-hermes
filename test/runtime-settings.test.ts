@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RuntimeSettings } from '../server/runtime-settings.ts';
+import { ConfigurationError, RuntimeSettings } from '../server/runtime-settings.ts';
 
 const fixture = () => ({ VIEWER_ORIGIN: 'https://localhost:8443', GATEWAY_URL: 'https://localhost:4433' });
 
@@ -19,7 +19,7 @@ for (const value of [undefined, '', 'http://localhost', 'file:///etc/passwd', 'h
   'https://localhost:0', 'https://localhost:99999', 'https://local_host', 'https://[::1]']) {
   test(`rejects unsupported normal origin ${String(value).replaceAll('secret', '[redacted]')}`, () => {
     assert.throws(() => RuntimeSettings.fromEnvironment({ ...fixture(), VIEWER_ORIGIN: value }), error =>
-      error.code === 'INVALID_CONFIGURATION' && !error.message.includes('secret'));
+      error instanceof ConfigurationError && error.code === 'INVALID_CONFIGURATION' && !error.message.includes('secret'));
   });
 }
 
