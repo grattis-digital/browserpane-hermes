@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import type { Stats } from 'node:fs';
 import { appendFile, lstat, mkdtemp, readFile, readdir, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -8,48 +9,57 @@ import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
 
+type RunnerEnv = Readonly<Record<string, string | undefined>>;
+type RunnerIdentity = { readonly platform: string; readonly uid: number | undefined;
+  readonly username: string; readonly runnerHome: string };
+type CiContext = { readonly run: string; readonly attempt: string; readonly job: string;
+  readonly uid: number; readonly temp: string; readonly environmentFile: string };
+type CiOwner = { readonly version: number; readonly run: string; readonly attempt: string; readonly job: string;
+  readonly uid: number; readonly directory: string; readonly binary: string; readonly name: string; readonly nonce: string };
+
 /** CI-only application of Chromium's documented per-executable AppArmor option:
  * https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md
  * This is an ephemeral runner exception, not protection against malicious CI code.
  */
 export class CiChromiumSandbox {
-  static directoryKey = 'BPANE_CI_CHROMIUM_SANDBOX_DIR';
+  static readonly directoryKey = 'BPANE_CI_CHROMIUM_SANDBOX_DIR';
 
-  static context(env, identity) {
+  static context(env: RunnerEnv, identity: RunnerIdentity): CiContext {
     assert.equal(identity.platform, 'linux', 'Only GitHub-hosted Linux is supported');
     assert.equal(env.GITHUB_ACTIONS, 'true'); assert.equal(env.RUNNER_ENVIRONMENT, 'github-hosted');
     assert.equal(env.RUNNER_OS, 'Linux'); assert.equal(identity.username, 'runner');
-    assert.equal(identity.runnerHome, '/home/runner'); assert(Number.isInteger(identity.uid) && identity.uid > 0);
+    assert.equal(identity.runnerHome, '/home/runner'); assert(Number.isInteger(identity.uid) && identity.uid! > 0);
     assert.equal(env.RUNNER_TEMP, '/home/runner/work/_temp', 'Unexpected hosted runner temp path');
     assert.match(env.GITHUB_RUN_ID ?? '', /^[1-9][0-9]{0,19}$/);
     assert.match(env.GITHUB_RUN_ATTEMPT ?? '', /^[1-9][0-9]{0,9}$/);
     assert.match(env.GITHUB_JOB ?? '', /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/);
     assert.match(env.GITHUB_ENV ?? '', /^\/home\/runner\/work\/_temp\/_runner_file_commands\/set_env_[A-Za-z0-9-]+$/);
-    return { run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, job: env.GITHUB_JOB,
-      uid: identity.uid, temp: env.RUNNER_TEMP, environmentFile: env.GITHUB_ENV };
+    // assert.match/Number.isInteger above established each `!` value as a present string/integer.
+    return { run: env.GITHUB_RUN_ID!, attempt: env.GITHUB_RUN_ATTEMPT!, job: env.GITHUB_JOB!,
+      uid: identity.uid!, temp: env.RUNNER_TEMP, environmentFile: env.GITHUB_ENV! };
   }
 
-  static binary(path) {
+  static binary(path: string): string {
     assert.equal(resolve(path), path, 'Chromium path must be canonical');
     assert.match(path, /^\/home\/runner\/\.cache\/ms-playwright\/chromium-[0-9]+\/chrome-linux(?:64)?\/chrome$/,
       'Only one exact installed full Chromium cache binary is allowed');
     return path;
   }
 
-  static profile(owner) {
+  static profile(owner: CiOwner): string {
     CiChromiumSandbox.binary(owner.binary);
     assert.match(owner.name, /^bpane-ci-chromium-[1-9][0-9]{0,19}-[1-9][0-9]{0,9}-[A-Za-z_][A-Za-z0-9_-]{0,63}-[a-f0-9]{24}$/);
     return `abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile ${owner.name} "${owner.binary}" flags=(unconfined) {\n  userns,\n}\n`;
   }
 
-  static owner(context, directory, binary, nonce) {
+  static owner(context: CiContext, directory: string, binary: string, nonce: string): CiOwner {
     assert.match(nonce, /^[a-f0-9]{24}$/);
     const name = `bpane-ci-chromium-${context.run}-${context.attempt}-${context.job}-${nonce}`;
     return { version: 1, run: context.run, attempt: context.attempt, job: context.job,
       uid: context.uid, directory, binary: CiChromiumSandbox.binary(binary), name, nonce };
   }
 
-  static validateOwner(context, directory, owner, profile) {
+  static validateOwner(context: CiContext, directory: string, owner: CiOwner, profile: string): CiOwner {
     assert.equal(dirname(directory), context.temp); assert.equal(resolve(directory), directory);
     assert.match(basename(directory), /^bpane-ci-chromium-[A-Za-z0-9]{6}$/);
     const expected = CiChromiumSandbox.owner(context, directory, owner.binary, owner.nonce);
@@ -58,7 +68,7 @@ export class CiChromiumSandbox {
     return expected;
   }
 
-  static async checkedPath(path, uid, directory = false) {
+  static async checkedPath(path: string, uid: number, directory = false): Promise<Stats> {
     const info = await lstat(path);
     assert.equal(await realpath(path), path, 'Symlinked paths are not accepted');
     assert(directory ? info.isDirectory() : info.isFile(), 'Unexpected path type');
@@ -67,7 +77,7 @@ export class CiChromiumSandbox {
     return info;
   }
 
-  static async parser(operation, profile) {
+  static async parser(operation: '--add' | '--remove', profile: string): Promise<void> {
     assert(['--add', '--remove'].includes(operation));
     const { stdout, stderr } = await promisify(execFile)('/usr/bin/sudo',
       ['-n', '/usr/sbin/apparmor_parser', operation, '--skip-cache', profile],
@@ -75,7 +85,7 @@ export class CiChromiumSandbox {
     if (stdout) process.stdout.write(stdout); if (stderr) process.stderr.write(stderr);
   }
 
-  static async install(context, env) {
+  static async install(context: CiContext, env: RunnerEnv): Promise<void> {
     assert(!env[CiChromiumSandbox.directoryKey], 'An owned profile is already registered for cleanup');
     const binary = CiChromiumSandbox.binary(chromium.executablePath());
     const executable = await CiChromiumSandbox.checkedPath(binary, context.uid);
@@ -94,7 +104,7 @@ export class CiChromiumSandbox {
     console.log(`Loaded temporary CI userns profile ${owner.name} for ${binary}; Chromium sandbox remains enabled.`);
   }
 
-  static async remove(context, env) {
+  static async remove(context: CiContext, env: RunnerEnv): Promise<void> {
     const directory = env[CiChromiumSandbox.directoryKey];
     if (!directory) { console.log('No owned CI Chromium profile was registered.'); return; }
     assert.equal(dirname(directory), context.temp); assert.equal(resolve(directory), directory);
@@ -105,7 +115,8 @@ export class CiChromiumSandbox {
     for (const name of names) {
       const file = await CiChromiumSandbox.checkedPath(join(directory, name), context.uid); assert.equal(file.mode & 0o777, 0o600);
     }
-    const owner = JSON.parse(await readFile(join(directory, 'owner.json'), 'utf8'));
+    // Untrusted until validateOwner compares it with the manifest recomputed for this exact run.
+    const owner: CiOwner = JSON.parse(await readFile(join(directory, 'owner.json'), 'utf8'));
     const profile = join(directory, 'profile.apparmor');
     CiChromiumSandbox.validateOwner(context, directory, owner, await readFile(profile, 'utf8'));
     assert.equal(await readFile(join(directory, 'load-attempted'), 'utf8'), owner.name + '\n');
@@ -117,8 +128,8 @@ export class CiChromiumSandbox {
     console.log(`Removed owned temporary CI profile ${owner.name} and its three recovery files.`);
   }
 
-  static async main(mode, env = process.env) {
-    assert(['install', 'remove'].includes(mode), 'Use install or remove');
+  static async main(mode: string | undefined, env: RunnerEnv = process.env): Promise<void> {
+    assert((['install', 'remove'] as readonly unknown[]).includes(mode), 'Use install or remove');
     const context = CiChromiumSandbox.context(env, { platform: process.platform, uid: process.getuid?.(),
       username: userInfo().username, runnerHome: homedir() });
     if (mode === 'install') await CiChromiumSandbox.install(context, env);

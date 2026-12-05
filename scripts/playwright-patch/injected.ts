@@ -1,6 +1,8 @@
+import type { SnapshotPatchChange } from './protocol.ts';
+
 /** Original bounded traversal extension to the pinned Playwright injected source. */
 export class InjectedSnapshotPatch {
-  static changes() {
+  static changes(): SnapshotPatchChange[] {
     return [
       ['  const visited = /* @__PURE__ */ new Set();\n  const snapshot = {',
         '  const visited = /* @__PURE__ */ new Set();\n  const coverage = { visitedNodes: 0, depthLimited: false, nodeLimited: false, framesDeferred: 0 };\n  const snapshot = {\n    coverage,'],

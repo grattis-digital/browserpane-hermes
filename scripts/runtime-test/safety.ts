@@ -1,13 +1,23 @@
 import assert from 'node:assert/strict';
 
+/** `docker container inspect` output, reduced to the fields the guard below asserts. */
+export type RuntimeContainerState = { readonly Id: string; readonly Image: string;
+  readonly Config: { readonly Labels?: Readonly<Record<string, string>> | null; readonly User: string; readonly Env: readonly string[] };
+  readonly HostConfig: { readonly Privileged: boolean; readonly CapDrop?: readonly string[] | null;
+    readonly SecurityOpt?: readonly string[] | null; readonly NetworkMode: string; readonly PortBindings?: object | null };
+  readonly Mounts: readonly { readonly Type: string; readonly Name: string; readonly Destination: string }[];
+  readonly NetworkSettings: { readonly Networks: Readonly<Record<string, unknown>> } };
+export type RuntimeIdentity = { readonly id: string | undefined; readonly image: string; readonly token: string;
+  readonly network: string; readonly volumes: Readonly<Record<string, string>> };
+
 /** Validate the launcher's exact disposable identity before browser/storage writes. */
 export class RuntimeSafety {
-  static token(value) {
+  static token(value: string | undefined): string {
     assert.match(value ?? '', /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
-    return value;
+    return value!; // The empty fallback cannot match, so a match means `value` is a string.
   }
 
-  static container(state, expected) {
+  static container(state: RuntimeContainerState, expected: RuntimeIdentity): void {
     assert.equal(state.Id, expected.id, 'Container identity changed');
     assert.equal(state.Image, expected.image, 'Container image changed');
     assert.equal(state.Config.Labels?.['browserpane.test.run'], expected.token);

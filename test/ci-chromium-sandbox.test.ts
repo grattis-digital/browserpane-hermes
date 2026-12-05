@@ -50,7 +50,7 @@ test('unprivileged path guard rejects links, wrong ownership and unexpected path
   try {
     const file = join(temporary, 'owned'), link = join(temporary, 'link');
     await writeFile(file, 'synthetic'); await symlink(file, link);
-    const uid = process.getuid();
+    const uid = process.getuid?.(); assert(uid !== undefined, 'POSIX uid required');
     assert((await CiChromiumSandbox.checkedPath(file, uid)).isFile());
     await assert.rejects(CiChromiumSandbox.checkedPath(link, uid));
     await assert.rejects(CiChromiumSandbox.checkedPath(file, uid + 1));

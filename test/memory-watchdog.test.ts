@@ -1,11 +1,15 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, rm, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 
-async function fixture(t, initial, updates) {
+type ExecFailure = Error & { status: unknown; stderr: string };
+const exited = (error: unknown): error is ExecFailure =>
+  error instanceof Error && 'status' in error && 'stderr' in error && typeof error.stderr === 'string';
+
+async function fixture(t: TestContext, initial: string, updates: readonly string[]) {
   const root = await mkdtemp(join(tmpdir(), 'bpane-memory-watch-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, 'bin'));
@@ -35,23 +39,23 @@ test('existing OOM history is a baseline, not a permanent restart loop', async t
 
 test('a new renderer OOM requests recovery on the first sample', async t => {
   const f = await fixture(t, 'oom_kill 1\n', ['oom_kill 2']);
-  assert.throws(f.run, error => error.status === 1 && /OOM counter changed/.test(error.stderr));
+  assert.throws(f.run, error => exited(error) && error.status === 1 && /OOM counter changed/.test(error.stderr));
   assert.equal(await readFile(join(f.root, 'count'), 'utf8'), '1');
 });
 
 test('counter read failures are bounded and successful reads reset the failure count', async t => {
   const f = await fixture(t, 'oom_kill 0\n', ['bad', 'bad', 'oom_kill 0', 'bad', 'bad', 'bad']);
-  assert.throws(f.run, error => error.status === 1 && /counter unavailable/.test(error.stderr));
+  assert.throws(f.run, error => exited(error) && error.status === 1 && /counter unavailable/.test(error.stderr));
   assert.equal(await readFile(join(f.root, 'count'), 'utf8'), '6');
 });
 
 test('malformed initial counters and counter resets fail closed', async t => {
   for (const value of ['oom 1', 'oom_kill -1', 'oom_kill 01', 'oom_kill 1 extra', 'oom_kill 1\noom_kill 2']) {
     const f = await fixture(t, value, []);
-    assert.throws(f.run, error => error.status === 1 && /initial OOM counter/.test(error.stderr));
+    assert.throws(f.run, error => exited(error) && error.status === 1 && /initial OOM counter/.test(error.stderr));
   }
   const reset = await fixture(t, 'oom_kill 2', ['oom_kill 0']);
-  assert.throws(reset.run, error => error.status === 1 && /OOM counter changed/.test(error.stderr));
+  assert.throws(reset.run, error => exited(error) && error.status === 1 && /OOM counter changed/.test(error.stderr));
 });
 
 test('wrapper supervises memory before browser startup and retains graceful shutdown', async () => {

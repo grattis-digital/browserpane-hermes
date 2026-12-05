@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PlaywrightSnapshotPatch as Patch } from '../scripts/playwright-patch/apply.ts';
 import { SnapshotProtocolPatch } from '../scripts/playwright-patch/protocol.ts';
+import type { SnapshotPatchChange } from '../scripts/playwright-patch/protocol.ts';
 
 test('installed snapshot extension exactly reverses to every pinned dependency hash', async () => {
   const result = await Patch.run(process.cwd(), true);
@@ -12,12 +13,12 @@ test('installed snapshot extension exactly reverses to every pinned dependency h
 });
 
 test('patch anchors reject missing/duplicate/drifted source, and reverse exactly', () => {
-  const changes = [['old', 'new']];
+  const changes: SnapshotPatchChange[] = [['old', 'new']];
   assert.equal(Patch.replace('old', changes), 'new');
   assert.equal(Patch.replace('new', changes, true), 'old');
   for (const value of ['missing', 'old old']) assert.throws(() => Patch.replace(value, changes));
   const source = "const source = 'one\\ntwo';";
-  const injected = [['one\ntwo', "three\n'four'"]];
+  const injected: SnapshotPatchChange[] = [['one\ntwo', "three\n'four'"]];
   assert.equal(Patch.rewrite(Patch.rewrite(source, injected, true), injected, true, true), source);
 });
 
@@ -28,7 +29,7 @@ test('unqualified versions fail before touching files; image and npm install inc
     await writeFile(join(root, 'node_modules/playwright-core/package.json'), JSON.stringify({ version: 'unqualified' }));
     await assert.rejects(Patch.run(root), /Requalify scoped snapshots/);
   } finally { await rm(root, { recursive: true }); }
-  const pkg = JSON.parse(await readFile('package.json', 'utf8'));
+  const pkg: { scripts: Record<string, unknown> } = JSON.parse(await readFile('package.json', 'utf8'));
   assert.equal(pkg.scripts.postinstall, 'node scripts/playwright-patch/apply.ts');
   const docker = await readFile('Dockerfile', 'utf8');
   assert(docker.indexOf('COPY scripts/playwright-patch scripts/playwright-patch') < docker.indexOf('RUN npm ci'));

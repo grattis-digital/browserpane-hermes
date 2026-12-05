@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ReadbackDiagnostics } from '../scripts/readback-diagnostics.ts';
 
-const row = sequence => `WARN bpane_capture_timings: capture timings capture_seq=${sequence} readback_regional=true readback_fallback=false readback_requested_pixels=63 readback_repair_bytes=252 readback_repair_us=3 x11_request_us=150 x11_copy_us=2 x11_copy_bytes=252 x11_shm_requests=1 x11_get_image_requests=0`;
+const row = (sequence: number) => `WARN bpane_capture_timings: capture timings capture_seq=${sequence} readback_regional=true readback_fallback=false readback_requested_pixels=63 readback_repair_bytes=252 readback_repair_us=3 x11_request_us=150 x11_copy_us=2 x11_copy_bytes=252 x11_shm_requests=1 x11_get_image_requests=0`;
 test('counts copies separately from X11 request wait, preserving bounded sample provenance', () => {
   const result = ReadbackDiagnostics.parse(row(5) + '\n' + row(6));
   assert.equal(result.regionalCaptures, 2); assert.equal(result.firstSequence, 5);

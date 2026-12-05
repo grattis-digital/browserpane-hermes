@@ -1,20 +1,27 @@
 import assert from 'node:assert/strict';
 
+type GestureEvent = { atMs: number; dx: number; dy: number };
+type GestureTrace = { name: string; target?: string; events: GestureEvent[] };
+type GestureSample = GestureEvent & { issuedMs: number; completedMs: number; lateMs: number };
+type GestureResult = { name: string; target: string | undefined; samples: GestureSample[]; maxLateMs: number; scope: string };
+type GesturePorts = { readonly clock: () => number; readonly sleep: (ms: number) => Promise<unknown>;
+  readonly wheel: (dx: number, dy: number) => Promise<unknown> };
+
 // Deterministic, human-shaped stress traces, NOT recordings of actual people.
 // Wheel events enter the viewer's normal input path; never call remote scrollBy.
 export class ScrollGestureProbe {
-  #clock;
-  #sleep;
-  #wheel;
+  #clock: GesturePorts['clock'];
+  #sleep: GesturePorts['sleep'];
+  #wheel: GesturePorts['wheel'];
 
-  constructor({ clock, sleep, wheel }) {
+  constructor({ clock, sleep, wheel }: GesturePorts) {
     this.#clock = clock;
     this.#sleep = sleep;
     this.#wheel = wheel;
   }
 
-  static scenarios() {
-    const trace = (name, values, spacing, target = 'document') => ({ name, target,
+  static scenarios(): GestureTrace[] {
+    const trace = (name: string, values: readonly number[], spacing: number, target = 'document'): GestureTrace => ({ name, target,
       events: values.map((dy, i) => ({ atMs: i * spacing, dx: 0, dy })) });
     return [
       trace('wheel-burst', [120, 120, 240, 120, 360, 120], 8),
@@ -22,7 +29,7 @@ export class ScrollGestureProbe {
       trace('momentum-reversal', [171, 133, 97, 51, -3, -11, -37, -97, -191, -67, -13, -1], 11),
       { ...trace('pause-resume', [39, 19, -23, -43, -121, 91, 17], 10),
         events: [0, 9, 270, 281, 295, 810, 819].map((atMs, i) => ({
-          atMs, dx: 0, dy: [39, 19, -23, -43, -121, 91, 17][i],
+          atMs, dx: 0, dy: [39, 19, -23, -43, -121, 91, 17][i]!, // Both literals have seven entries.
         })) },
       trace('nested-momentum', [17, 61, 137, 211, 73, -191, -131, 7], 13, 'nested'),
       { name: 'nested-diagonal', target: 'nested', events: [
@@ -32,7 +39,7 @@ export class ScrollGestureProbe {
     ];
   }
 
-  async run(trace) {
+  async run(trace: Readonly<GestureTrace>): Promise<GestureResult> {
     assert(trace && typeof trace.name === 'string');
     assert(Array.isArray(trace.events) && trace.events.length > 0 && trace.events.length <= 256);
     let previousAt = -1;
@@ -43,7 +50,7 @@ export class ScrollGestureProbe {
       previousAt = event.atMs;
     }
     const start = this.#clock();
-    const samples = [];
+    const samples: GestureSample[] = [];
     for (const event of trace.events) {
       const wait = start + event.atMs - this.#clock();
       if (wait > 0) await this.#sleep(wait);

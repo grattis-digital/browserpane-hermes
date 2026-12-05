@@ -4,10 +4,29 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { RuntimeSafety } from './safety.ts';
+import type { RuntimeContainerState } from './safety.ts';
+
+/** `docker inspect` output for this run's own resources, reduced to the fields the launchers read. */
+export type DisposableContainerState = RuntimeContainerState & { readonly State: { readonly Running: boolean }; readonly RestartCount: number };
+export type DisposableVolumeState = { readonly Labels?: Readonly<Record<string, string>> | null };
+export type DisposableNetworkState = DisposableVolumeState & { readonly Internal: boolean };
 
 /** Owns all resources, pins container/image IDs, and never uses existing volumes. */
 export class DisposableRun {
-  constructor(root, image, mcpMode = 'compact') {
+  declare readonly mcpMode: string;
+  declare readonly root: string;
+  declare readonly token: string;
+  declare readonly prefix: string;
+  declare readonly image: string;
+  declare readonly network: string;
+  declare readonly volumes: Readonly<Record<string, string>>;
+  declare containers: string[];
+  declare readonly createdVolumes: string[];
+  declare createdNetwork: boolean;
+  /** Unset until startBrowser(). Docker rejects an undefined argument, so an earlier use fails closed. */
+  declare browserId: string | undefined;
+
+  constructor(root: string, image: string, mcpMode = 'compact') {
     assert(['compact', 'playwright'].includes(mcpMode), 'Unknown MCP test mode');
     this.mcpMode = mcpMode;
     this.root = root;
@@ -22,25 +41,28 @@ export class DisposableRun {
     this.createdNetwork = false;
     this.browserId = undefined;
   }
-  docker(args, input, timeout = 60000) {
+  docker(args: readonly string[], input?: string, timeout = 60000): string {
     return execFileSync('docker', args, { input, encoding: 'utf8', timeout, maxBuffer: 8 * 1024 * 1024 }).trim();
   }
-  labels() { return ['--label', 'browserpane.test=runtime', '--label', `browserpane.test.run=${this.token}`]; }
-  inspect(kind, id) { return JSON.parse(this.docker([kind, 'inspect', id]))[0]; }
-  create(args) {
+  labels(): string[] { return ['--label', 'browserpane.test=runtime', '--label', `browserpane.test.run=${this.token}`]; }
+  inspect(kind: 'container', id: string): DisposableContainerState;
+  inspect(kind: 'volume', id: string): DisposableVolumeState;
+  inspect(kind: 'network', id: string): DisposableNetworkState;
+  inspect(kind: string, id: string): unknown { return JSON.parse(this.docker([kind, 'inspect', id]))[0]; }
+  create(args: readonly string[]): string {
     const id = this.docker(['create', ...this.labels(), '--restart=no', ...args]);
     assert.match(id, /^[a-f0-9]{64}$/);
     this.containers.push(id);
     this.docker(['start', id]);
     return id;
   }
-  async prepare() {
+  async prepare(): Promise<void> {
     this.docker(['network', 'create', '--internal', ...this.labels(), this.network]);
     this.createdNetwork = true;
     for (const volume of Object.values(this.volumes)) {
       // UUID names are not permission to reuse a colliding pre-existing resource.
       try { this.inspect('volume', volume); throw new Error('Refusing existing test volume'); }
-      catch (error) { if (!error.status) throw error; }
+      catch (error) { if (!(error instanceof Error && 'status' in error && error.status)) throw error; }
       this.docker(['volume', 'create', ...this.labels(), volume]);
       this.createdVolumes.push(volume);
     }
@@ -53,10 +75,10 @@ export class DisposableRun {
       "const fs=require('fs');for(const p of ['/data','/shared']){fs.chownSync(p,10000,10000);fs.chmodSync(p,0o700)}"]);
     assert.equal(this.docker(['wait', initializer]), '0', 'Test-volume initialization failed');
   }
-  mounts() {
+  mounts(): string[] {
     return Object.entries(this.volumes).flatMap(([target, source]) => ['--mount', `type=volume,src=${source},dst=${target}`]);
   }
-  async startBrowser(suffix) {
+  async startBrowser(suffix: string): Promise<void> {
     this.browserId = this.create(['--name', `${this.prefix}-${suffix}`, '--network', this.network,
       '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
       '--security-opt', `seccomp=${join(this.root, 'runtime/chromium-seccomp.json')}`,
@@ -71,40 +93,40 @@ export class DisposableRun {
       '-e', 'BPANE_CHROMIUM_DEBUG_ADDRESS=127.0.0.1', '-e', 'RUST_LOG=warn', this.image]);
     await this.ready();
   }
-  assertBrowser() {
-    RuntimeSafety.container(this.inspect('container', this.browserId), { id: this.browserId,
+  assertBrowser(): void {
+    RuntimeSafety.container(this.inspect('container', this.browserId!), { id: this.browserId,
       image: this.image, token: this.token, network: this.network, volumes: this.volumes });
     for (const volume of this.createdVolumes) assert.equal(this.inspect('volume', volume).Labels?.['browserpane.test.run'], this.token);
     const network = this.inspect('network', this.network);
     assert.equal(network.Labels?.['browserpane.test.run'], this.token);
     assert.equal(network.Internal, true, 'Fixture network must have no external route');
   }
-  async ready() {
+  async ready(): Promise<void> {
     const deadline = Date.now() + 120000;
     while (Date.now() < deadline) {
       this.assertBrowser();
-      assert.equal(this.inspect('container', this.browserId).State.Running, true, 'Browser exited');
-      try { this.docker(['exec', this.browserId, '/app/runtime/healthcheck.sh'], undefined, 10000); return; }
+      assert.equal(this.inspect('container', this.browserId!).State.Running, true, 'Browser exited');
+      try { this.docker(['exec', this.browserId!, '/app/runtime/healthcheck.sh'], undefined, 10000); return; }
       catch { await new Promise(resolve => setTimeout(resolve, 500)); }
     }
     throw new Error('Disposable browser did not become healthy within 120 seconds');
   }
-  script(source, args = []) {
+  script(source: string, args: readonly string[] = []): string {
     this.assertBrowser();
-    return this.docker(['exec', '-i', this.browserId, 'node', '--input-type=module-typescript', '-', ...args], source);
+    return this.docker(['exec', '-i', this.browserId!, 'node', '--input-type=module-typescript', '-', ...args], source);
   }
-  async restart() {
+  async restart(): Promise<void> {
     this.assertBrowser();
-    this.docker(['restart', '--time', '45', this.browserId]);
+    this.docker(['restart', '--time', '45', this.browserId!]);
     await this.ready();
   }
-  remove(id) {
+  remove(id: string): void {
     assert.equal(this.inspect('container', id).Config.Labels?.['browserpane.test.run'], this.token);
     this.docker(['stop', '--time', '45', id]);
     this.docker(['rm', id]);
     this.containers = this.containers.filter(value => value !== id);
   }
-  cleanup() {
+  cleanup(): void {
     for (const id of [...this.containers].reverse()) this.remove(id);
     for (const volume of this.createdVolumes) {
       assert.equal(this.inspect('volume', volume).Labels?.['browserpane.test.run'], this.token);

@@ -10,20 +10,20 @@ class PublicationMetadata {
   static privateBranch = /\b(?:experiment|feature)\/[a-z0-9_-]+/i;
   static forbiddenKey = /^(?:date|timestamp|createdAt|startedAt|finishedAt|capturedAt|generatedAt|branch|commit|revision|base|reviewedBase|runId|rawReportSha256|engineSha256|sha256)$/i;
 
-  static documents(root) {
+  static documents(root: string): string[] {
     return readdirSync(root, { withFileTypes: true }).flatMap(entry => {
       const path = join(root, entry.name);
       return entry.isDirectory() ? this.documents(path) : /\.(md|json)$/.test(path) ? [path] : [];
     });
   }
 
-  static checkText(text, path) {
+  static checkText(text: string, path: string): void {
     assert.doesNotMatch(path, this.date, `Dated publication filename: ${path}`);
     assert.doesNotMatch(text, this.date, `Calendar metadata in ${path}`);
     assert.doesNotMatch(text, this.privateBranch, `Private development branch in ${path}`);
   }
 
-  static checkRecord(value, path) {
+  static checkRecord(value: unknown, path: string): void {
     if (Array.isArray(value)) return value.forEach((item, index) => this.checkRecord(item, `${path}[${index}]`));
     if (!value || typeof value !== 'object') return;
     for (const [key, item] of Object.entries(value)) {

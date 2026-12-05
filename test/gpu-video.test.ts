@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 test('experimental video maps only an explicit encoder in the display service', () => {
   const layer=readFileSync('compose.gpu-video.yaml','utf8');
   const [browser,display]=layer.split('  gpu-display:');
+  assert(browser!==undefined&&display!==undefined,'Expected a gpu-display service in the video layer');
   assert.match(browser,/BPANE_H264_MODE: video_tiles/);
   assert.doesNotMatch(browser,/devices:/);
   assert.match(display,/BPANE_GPU_VIDEO: "1"/);

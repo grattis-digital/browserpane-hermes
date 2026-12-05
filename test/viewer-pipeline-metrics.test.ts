@@ -35,18 +35,19 @@ test('reconnect and counter rollback never produce fabricated negative or clampe
 test('zero-work intervals have no invented throughput or reuse ratio',()=>{
   const metrics=new ViewerPipelineMetrics();metrics.observe(fixture());
   const result=metrics.observe(fixture());
+  assert.equal(result.kind,'interval');
   assert.equal(result.bytesPerBatch,null);
   assert.equal(result.scrollReuseFraction,null);
 });
 test('missing, non-finite, negative and unsafe counters fail instead of looking like zero work',()=>{
   for(const value of [undefined,NaN,Infinity,-1,Number.MAX_SAFE_INTEGER+1]) {
-    const data=fixture();data.cache.hits=value;
+    const data=fixture();data.cache.hits=value as number; // Deliberately invalid counters, including a missing one.
     assert.throws(()=>new ViewerPipelineMetrics().observe(data),/pipeline counter/);
   }
   const metrics=new ViewerPipelineMetrics();metrics.observe(fixture(2));
   assert.throws(()=>metrics.observe(fixture()),/clock rolled back/);
 });
-const timing = n => `WARN bpane_capture_timings: capture timings capture_seq=${n} capture_us=${n*100} scroll_us=3 classify_us=4 dirty_us=5 encode_send_us=6 total_us=${n*100+18} budget_wait_us=0 interval_us=16666 dirty_tiles=2`;
+const timing = (n: number) => `WARN bpane_capture_timings: capture timings capture_seq=${n} capture_us=${n*100} scroll_us=3 classify_us=4 dirty_us=5 encode_send_us=6 total_us=${n*100+18} budget_wait_us=0 interval_us=16666 dirty_tiles=2`;
 test('host timings are bounded-sample distributions, separate from viewer/input latency',()=>{
   const result=CaptureTimingSummary.parse(`unrelated log\n${timing(1)}\n\x1b[32m${timing(2)}\x1b[0m`);
   assert.equal(result.observedCaptures,2);

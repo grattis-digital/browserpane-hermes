@@ -24,7 +24,7 @@ test('tracked patches reverse and reproduce current vendored source without touc
   const patches = (await readdir(join(root, 'patches')))
     .filter(name => name.endsWith('.patch')).sort();
   assert(patches.length > 0, 'optimizations must be tracked outside ignored upstream');
-  const paths = new Set();
+  const paths = new Set<string>();
   for (const patch of patches) {
     const contents = await readFile(join(root, 'patches', patch), 'utf8');
     // Without this metadata git apply can interpret /dev/null as an ordinary
@@ -40,19 +40,19 @@ test('tracked patches reverse and reproduce current vendored source without touc
     }
     for (const match of contents.matchAll(/^(?:--- a|\+\+\+ b)\/(.+)$/gm)) {
       const path = match[1];
-      assert(!path.startsWith('/') && !path.split('/').includes('..'), 'patch paths stay in snapshot');
+      assert(path !== undefined && !path.startsWith('/') && !path.split('/').includes('..'), 'patch paths stay in snapshot');
       paths.add(path);
     }
   }
   const directory = await mkdtemp(join(tmpdir(), 'bpane-patch-roundtrip-'));
-  const expected = new Map();
+  const expected = new Map<string, Buffer>();
   try {
     for (const path of paths) {
       const source = join(root, 'upstream', path);
       try {
         expected.set(path, await readFile(source));
       } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
+        if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT') throw error;
         continue; // A patch may delete a formerly tracked upstream file.
       }
       await mkdir(dirname(join(directory, path)), { recursive: true });

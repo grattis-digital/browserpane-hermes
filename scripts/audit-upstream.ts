@@ -7,12 +7,14 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 class UpstreamAudit {
-  constructor(root, localRepository) { this.root = root; this.localRepository = localRepository; }
-  command(program, args, cwd, input) {
+  declare readonly root: string;
+  declare readonly localRepository: string | undefined;
+  constructor(root: string, localRepository: string | undefined) { this.root = root; this.localRepository = localRepository; }
+  command(program: string, args: readonly string[], cwd: string, input?: Buffer): Buffer {
     return execFileSync(program, args, { cwd, input, timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
   }
-  async files(directory, prefix = '') {
-    const paths = [];
+  async files(directory: string, prefix = ''): Promise<string[]> {
+    const paths: string[] = [];
     for (const entry of await readdir(join(directory, prefix), { withFileTypes: true })) {
       const path = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (['target', 'code/web/bpane-client/node_modules'].includes(path)) continue;
@@ -22,7 +24,7 @@ class UpstreamAudit {
     }
     return paths.sort();
   }
-  async run() {
+  async run(): Promise<void> {
     const commit = (await readFile(join(this.root, 'UPSTREAM_COMMIT'), 'utf8')).trim();
     assert.match(commit, /^[a-f0-9]{40}$/);
     const scratch = await mkdtemp(join(tmpdir(), 'bpane-pristine-audit-'));

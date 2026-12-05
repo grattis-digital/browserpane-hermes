@@ -1,22 +1,32 @@
 import assert from 'node:assert/strict';
 import { createServer, request as forward } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { pathToFileURL } from 'node:url';
+
+type PilotRow = { code: string; quantity: number };
+type PilotState = { period: string; rows: PilotRow[]; requests: number; total: number };
+type PilotControl = { op?: unknown; period: string; rows: PilotRow[] };
+type PilotMcpMessage = { method?: unknown; params?: { name?: unknown } };
 
 /** Disposable-network fixture and controlled lost/delayed-response boundary. */
 export class PilotFixture {
-  #token; #state = { period: '2026-01', rows: [], requests: 0, total: 0 }; #release; #held;
-  constructor(token) { assert.match(token ?? '', /^[0-9a-f-]{36}$/); this.#token = token; }
-  async handle(req, res) {
-    const url = new URL(req.url, 'http://127.0.0.1:9130');
+  #token: string; #state: PilotState = { period: '2026-01', rows: [], requests: 0, total: 0 };
+  #release: (() => void) | undefined; #held: Promise<void> | undefined;
+  // The empty fallback cannot match, so a match means `token` is a string.
+  constructor(token: string | undefined) { assert.match(token ?? '', /^[0-9a-f-]{36}$/); this.#token = token!; }
+  // Node always sets url and method on a server request, and statusCode on a client response.
+  async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url!, 'http://127.0.0.1:9130');
     if (!url.pathname.startsWith(`/${this.#token}/`)) { res.writeHead(404).end(); return; }
     const path = url.pathname.slice(this.#token.length + 2);
     let body = Buffer.alloc(0);
-    for await (const chunk of req) { assert(body.length + chunk.length <= 65536); body = Buffer.concat([body, chunk]); }
+    for await (const chunk of req as AsyncIterable<Buffer>) { assert(body.length + chunk.length <= 65536); body = Buffer.concat([body, chunk]); }
     if (path === 'mcp') { await this.#proxy(req, res, body); return; }
     if (path === 'control') {
       assert.equal(req.headers['x-pilot'], this.#token);
       if (req.method === 'POST') {
-        const value = JSON.parse(body);
+        // `period` and `rows` are enforced field by field by the select branch before anything is stored.
+        const value: PilotControl = JSON.parse(body.toString());
         if (value.op === 'hold') { assert(!this.#held); this.#held = new Promise(resolve => { this.#release = resolve; }); }
         else if (value.op === 'release') { this.#release?.(); this.#held = undefined; }
         else {
@@ -43,7 +53,7 @@ export class PilotFixture {
     }
     res.writeHead(404).end();
   }
-  #html() {
+  #html(): string {
     return `<!doctype html><meta charset="utf-8"><title>Reviewed Pi report pilot</title>
       <h1>Workflow pilot report</h1><p>Isolated read-only report export. The browser and profile belong to this pilot.</p>
       <label>Reporting period<input id="period" value="2000-01"></label>
@@ -55,22 +65,23 @@ export class PilotFixture {
         event.currentTarget.href=${JSON.stringify(`/${this.#token}/export?period=`)}+encodeURIComponent(state.period);
       });</script>`;
   }
-  async #proxy(req, res, body) {
-    assert(['POST', 'GET', 'DELETE'].includes(req.method));
-    const message = body.length ? JSON.parse(body) : {};
+  async #proxy(req: IncomingMessage, res: ServerResponse, body: Buffer): Promise<void> {
+    assert(['POST', 'GET', 'DELETE'].includes(req.method!));
+    const message: PilotMcpMessage = body.length ? JSON.parse(body.toString()) : {};
     const held = this.#held;
-    await new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       const upstream = forward('http://127.0.0.1:8931/mcp', { method: req.method,
         headers: { ...req.headers, host: '127.0.0.1:8931' } }, incoming => {
-        if (message.method !== 'tools/call' || message.params.name !== 'pane_flow' || !held) {
-          res.writeHead(incoming.statusCode, incoming.headers); incoming.pipe(res);
+        // A tools/call request always carries params; one without still throws here as before.
+        if (message.method !== 'tools/call' || message.params!.name !== 'pane_flow' || !held) {
+          res.writeHead(incoming.statusCode!, incoming.headers); incoming.pipe(res);
           incoming.once('end', resolve); incoming.once('error', reject); res.once('close', () => { incoming.destroy(); resolve(); }); return;
         }
         let result = Buffer.alloc(0);
-        incoming.on('data', chunk => { assert(result.length + chunk.length <= 131072); result = Buffer.concat([result, chunk]); });
+        incoming.on('data', (chunk: Buffer) => { assert(result.length + chunk.length <= 131072); result = Buffer.concat([result, chunk]); });
         incoming.once('error', reject);
         incoming.once('end', () => held.then(() => {
-          res.writeHead(incoming.statusCode, incoming.headers); res.end(result); resolve();
+          res.writeHead(incoming.statusCode!, incoming.headers); res.end(result); resolve();
         }, reject));
       });
       upstream.setTimeout(25000, () => upstream.destroy(new Error('Pilot proxy timeout')));

@@ -1,6 +1,7 @@
 // Lifecycle wrapper for the retained real-X11 scroll/display oracles.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import type { ExecFileSyncOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -8,14 +9,17 @@ import { join } from 'node:path';
 import { ViewerDiagnostics } from './viewer-diagnostics.ts';
 import { ViewerOracleRunner } from './viewer-oracle-runner.ts';
 
+// `docker inspect` fields read below; each is asserted before the container is trusted or removed.
+type ViewerContainer = { Id: string; Config: { Labels?: Record<string, string>; Env: string[] }; Mounts: unknown[] };
+
 const root = fileURLToPath(new URL('../', import.meta.url));
 const name = 'browserpane-pipeline-viewer';
 const image = process.argv[2] ?? 'browserpane-hermes:test';
 const token = randomUUID();
-const execute = (args, options = {}) => execFileSync('docker', args, { encoding: 'utf8', timeout: 60000, ...options });
+const execute = (args: string[], options: Omit<ExecFileSyncOptions, 'encoding'> = {}) => execFileSync('docker', args, { encoding: 'utf8', timeout: 60000, ...options });
 assert(!execute(['container', 'ls', '--all', '--format', '{{.Names}}']).split('\n').includes(name),
   'Refusing existing viewer container; inspect it yourself before retrying');
-let id;
+let id: string | undefined;
 let failed = false;
 try {
   // The launcher refuses an existing name and uses no mounts, only tmpfs.
@@ -23,7 +27,7 @@ try {
     env: { ...process.env, BPANE_PIPELINE_IMAGE: image, BPANE_PIPELINE_NAME: name,
       BPANE_PIPELINE_RUN_ID: token, BPANE_PIPELINE_VIEWER: '1' } });
   // Read identity even after failed readiness so cleanup is exact, not by name.
-  const state = JSON.parse(execute(['inspect', name]))[0];
+  const state: ViewerContainer = JSON.parse(execute(['inspect', name]))[0];
   assert.equal(state.Config.Labels?.['browserpane.test'], 'pipeline');
   assert.equal(state.Config.Labels?.['browserpane.test.run'], token, 'Never adopt another run’s container');
   assert.deepEqual(state.Mounts, []);
@@ -38,7 +42,7 @@ try {
   throw error;
 } finally {
   if (id) {
-    const state = JSON.parse(execute(['inspect', id]))[0];
+    const state: ViewerContainer = JSON.parse(execute(['inspect', id]))[0];
     assert.equal(state.Id, id);
     assert.equal(state.Config.Labels?.['browserpane.test'], 'pipeline');
     assert.equal(state.Config.Labels?.['browserpane.test.run'], token);

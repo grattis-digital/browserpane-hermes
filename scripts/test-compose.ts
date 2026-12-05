@@ -9,8 +9,19 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
+import type { AddressInfo, Server } from 'node:net';
 import { createSocket } from 'node:dgram';
+import type { Socket } from 'node:dgram';
 import https from 'node:https';
+import type { IncomingHttpHeaders } from 'node:http';
+
+type Service = 'browserpane' | 'hermes' | 'web';
+// Fields read from `docker inspect` output. Containers carry Config/State/NetworkSettings; networks and
+// volumes carry top-level Labels. owned() selects by kind and asserts the labels before anything is trusted.
+type DockerDetails = { Labels?: Record<string, string>; Config: { Labels: Record<string, string> };
+  State: { Running: boolean; Health?: { Status: string } };
+  NetworkSettings: { Ports?: Record<string, { HostIp: string }[] | null> } };
+type FixtureResponse = { status: number | undefined; headers: IncomingHttpHeaders; body: string };
 
 const execute = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -22,39 +33,41 @@ const token = randomBytes(8).toString('hex');
 const project = `bph-compose-${token}`;
 const label = 'io.browserpane.bundle-test';
 const directory = await mkdtemp(join(tmpdir(), 'bph-compose-'));
-const docker = async (...args) => (await execute('docker', args, {
+const docker = async (...args: string[]) => (await execute('docker', args, {
   cwd: root, env, timeout: 240000, maxBuffer: 1024 * 1024,
 })).stdout.trim();
 const mode = process.env.BPANE_MCP_MODE ?? 'compact';
 assert(['compact', 'playwright'].includes(mode), 'Invalid explicit MCP test mode');
-const env = { ...process.env, BPANE_MCP_MODE: mode, BIND_ADDRESS: '127.0.0.1', VIEWER_HOST: 'localhost', TZ: 'UTC' };
-const compose = (...args) => docker('compose', '--project-directory', root, '--env-file', '.env.example',
+const env: NodeJS.ProcessEnv = { ...process.env, BPANE_MCP_MODE: mode, BIND_ADDRESS: '127.0.0.1', VIEWER_HOST: 'localhost', TZ: 'UTC' };
+const compose = (...args: string[]) => docker('compose', '--project-directory', root, '--env-file', '.env.example',
   '-p', project, '-f', 'compose.yaml', '-f', join(directory, 'override.json'), ...args);
-const inspect = async (kind, id) => JSON.parse(await docker(kind, 'inspect', id))[0];
-const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-const owned = (details, kind) => {
+const inspect = async (kind: string, id: string): Promise<DockerDetails> => JSON.parse(await docker(kind, 'inspect', id))[0];
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const owned = (details: DockerDetails, kind: string) => {
   const labels = kind === 'container' ? details.Config.Labels : details.Labels;
   assert.equal(labels?.[label], token, 'Refusing unowned Docker resource');
   assert.equal(labels?.['com.docker.compose.project'], project, 'Wrong Compose project');
 };
 
-async function freePort(udp = false) {
+async function freePort(udp = false): Promise<string> {
   const socket = udp ? createSocket('udp4') : createServer();
-  await new Promise((resolve, reject) => {
+  await new Promise<void>((resolve, reject) => {
     socket.once('error', reject);
-    if (udp) socket.bind(0, '127.0.0.1', resolve);
-    else socket.listen(0, '127.0.0.1', resolve);
+    // `udp` chose the constructor above, so it also identifies which socket type this is.
+    if (udp) (socket as Socket).bind(0, '127.0.0.1', resolve);
+    else (socket as Server).listen(0, '127.0.0.1', resolve);
   });
-  const port = socket.address().port;
+  // Bound to a loopback IP port above: both socket types then report an AddressInfo.
+  const port = (socket.address() as AddressInfo).port;
   await new Promise(resolve => socket.close(resolve));
   return String(port);
 }
 
-async function request(ca, path, method = 'GET', headers = {}) {
+async function request(ca: Buffer, path: string, method = 'GET', headers: Record<string, string> = {}): Promise<FixtureResponse> {
   return new Promise((resolve, reject) => {
     const req = https.request({ host: '127.0.0.1', servername: 'localhost', port: env.HTTPS_PORT,
       path, method, ca, headers: { Host: `localhost:${env.HTTPS_PORT}`, ...headers } }, response => {
-      const chunks = [];
+      const chunks: Buffer[] = [];
       let size = 0;
       response.on('data', chunk => {
         size += chunk.length;
@@ -71,7 +84,7 @@ async function request(ca, path, method = 'GET', headers = {}) {
   });
 }
 
-async function waitHealthy(id) {
+async function waitHealthy(id: string): Promise<void> {
   for (let attempt = 0; attempt < 90; attempt++) {
     const details = await inspect('container', id);
     owned(details, 'container');
@@ -82,7 +95,7 @@ async function waitHealthy(id) {
   throw new Error('Fixture service health deadline expired');
 }
 
-async function cleanup() {
+async function cleanup(): Promise<void> {
   const ids = (await docker('ps', '-aq', '--filter', `label=${label}=${token}`)).split('\n').filter(Boolean);
   for (const id of ids) {
     owned(await inspect('container', id), 'container');
@@ -119,8 +132,9 @@ try {
   console.log(`Starting owned disposable Compose project ${project}`);
   started = true;
   await compose('up', '-d', '--no-build');
-  const ids = {};
-  for (const service of ['browserpane', 'hermes', 'web']) {
+  // Filled for all three services by the loop below (or it throws) before any entry is read.
+  const ids = {} as Record<Service, string>;
+  for (const service of ['browserpane', 'hermes', 'web'] as const) {
     const id = await compose('ps', '-q', service);
     assert.match(id, /^[0-9a-f]{64}$/);
     const details = await inspect('container', id);
@@ -133,12 +147,13 @@ try {
   }
   console.log(`Fixture containers ready: browser=${ids.browserpane} hermes=${ids.hermes} web=${ids.web}`);
   await Promise.all([waitHealthy(ids.browserpane), waitHealthy(ids.hermes)]);
-  const doctor = JSON.parse(await docker('exec', ids.browserpane, 'node', '/app/server/doctor.js'));
+  const doctor: Record<string, unknown> = JSON.parse(await docker('exec', ids.browserpane, 'node', '/app/server/doctor.js'));
   assert(Object.values(doctor).every(value => value === true));
   const verification = await docker('exec', ids.hermes, 'python', '/opt/hermes-bundle/verify.py', '--mcp', '--mcp-mode', mode);
   const reportStart = verification.indexOf('{\n  "hermesRevision":');
   assert(reportStart >= 0, 'Hermes discovery report missing');
-  const discovery = JSON.parse(verification.slice(reportStart)).mcpDiscovery;
+  const discovery: { server: unknown; mode: unknown; nativeBrowserEnabled: unknown; registeredTools: string[] }
+    = JSON.parse(verification.slice(reportStart)).mcpDiscovery;
   assert.equal(discovery.server, 'browserpane');
   assert.equal(discovery.mode, mode);
   assert.equal(discovery.nativeBrowserEnabled, false);
@@ -165,7 +180,7 @@ try {
     Origin: `https://localhost:${env.HTTPS_PORT}`, 'Sec-Fetch-Site': 'same-origin',
   });
   assert.equal(ticket.status, 200);
-  const bootstrap = JSON.parse(ticket.body);
+  const bootstrap: { gatewayUrl: unknown; connectTicket: unknown; certHashUrl: string } = JSON.parse(ticket.body);
   assert.equal(bootstrap.gatewayUrl, `https://localhost:${env.GATEWAY_PORT}/`);
   assert.equal(typeof bootstrap.connectTicket, 'string');
   assert.equal(bootstrap.certHashUrl, '/browser/cert-hash');

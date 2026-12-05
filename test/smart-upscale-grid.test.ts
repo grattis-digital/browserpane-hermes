@@ -4,9 +4,40 @@ import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { build } from 'esbuild';
 
+// The surface of client/enhancement/damage-grid.ts used here. The client is
+// bundled by esbuild and is not part of this type-check project.
+type Rect = Readonly<{ x: number; y: number; w: number; h: number }>;
+type PatchJob = Readonly<{ index: number; revision: number; output: Rect; input: Rect }>;
+type Grid = {
+  invalidate(rect: Rect, kind: string, now: number): Rect | undefined; next(now: number): PatchJob | undefined;
+  isCurrent(job: PatchJob): boolean; pending(): number; delay(now: number): number;
+};
+type GridModule = { DamageGrid: new (width: number, height: number) => Grid; PATCH_SIZE: number; HALO: number; MAX_PIXELS: number };
+const isGridModule = (value: unknown): value is GridModule => typeof value === 'object' && value !== null
+  && 'DamageGrid' in value && typeof value.DamageGrid === 'function'
+  && 'PATCH_SIZE' in value && typeof value.PATCH_SIZE === 'number' && 'HALO' in value && typeof value.HALO === 'number'
+  && 'MAX_PIXELS' in value && typeof value.MAX_PIXELS === 'number';
+
+// The layout of the vendored WebSR weight files asserted below.
+type ConvLayer = Readonly<{ type: 'conv'; inputs: readonly string[]; output: string; weights: readonly number[]; bias: readonly number[] }>;
+type ShuffleLayer = Readonly<{ type: 'pixel_shuffle'; inputs: readonly string[]; output: string }>;
+type Model = Readonly<{ layers: Readonly<Record<string, ConvLayer | ShuffleLayer>> }>;
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const isList = (value: unknown, type: 'string' | 'number'): boolean => Array.isArray(value) && value.every(item => typeof item === type);
+const isLayer = (value: unknown): value is ConvLayer | ShuffleLayer => isRecord(value)
+  && isList(value.inputs, 'string') && typeof value.output === 'string' && (value.type === 'pixel_shuffle'
+    || (value.type === 'conv' && isList(value.weights, 'number') && isList(value.bias, 'number')));
+const isModel = (value: unknown): value is Model =>
+  isRecord(value) && isRecord(value.layers) && Object.values(value.layers).every(isLayer);
+
 const bundle = await build({ entryPoints: ['client/enhancement/damage-grid.ts'], bundle: true,
   write: false, format: 'esm', platform: 'browser' });
-const { DamageGrid, PATCH_SIZE, HALO, MAX_PIXELS } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
+const [bundled] = bundle.outputFiles;
+assert(bundled, 'esbuild must emit the damage grid bundle');
+const loaded: unknown = await import(`data:text/javascript;base64,${Buffer.from(bundled.text).toString('base64')}`);
+assert(isGridModule(loaded), 'The damage grid bundle must export DamageGrid and its limits');
+const { DamageGrid, PATCH_SIZE, HALO, MAX_PIXELS } = loaded;
 
 test('coalesces repeated damage with a fixed queue and no idle work', () => {
   const grid = new DamageGrid(1280, 720);
@@ -25,9 +56,9 @@ test('neighbor-halo damage invalidates an in-flight result, including arbitrary 
   const grid = new DamageGrid(300, 200);
   grid.invalidate({ x: 0, y: 0, w: 1, h: 1 }, 'tile', 0);
   const job = grid.next(60);
-  assert(grid.isCurrent(job));
+  assert(job && grid.isCurrent(job));
   const cleared = grid.invalidate({ x: 128, y: 0, w: 1, h: 1 }, 'tile', 65);
-  assert.equal(cleared.x, 0);
+  assert.equal(cleared?.x, 0);
   assert(!grid.isCurrent(job));
   assert.equal(grid.pending(), 2);
   grid.invalidate({ x: 0, y: 13, w: 300, h: 174 }, 'scroll', 100);
@@ -51,13 +82,13 @@ test('odd edges have bounded crops and complete gap-free output coverage', () =>
     const { input, output } = job;
     assert(input.w <= PATCH_SIZE + HALO * 2 && input.h <= PATCH_SIZE + HALO * 2);
     assert(input.x >= 0 && input.y >= 0 && input.x + input.w <= 259 && input.y + input.h <= 133);
-    for (let y = output.y; y < output.y + output.h; y++) for (let x = output.x; x < output.x + output.w; x++) coverage[y * 259 + x]++;
+    for (let y = output.y; y < output.y + output.h; y++) for (let x = output.x; x < output.x + output.w; x++) coverage[y * 259 + x] = (coverage[y * 259 + x] ?? 0) + 1;
   }
   assert(coverage.every(value => value === 1));
 });
 
 test('rejects unbounded shapes and malformed damage', () => {
-  for (const [width, height] of [[0, 1], [-1, 1], [NaN, 1], [1.1, 20], [3840, 2160], [MAX_PIXELS, 1]]) {
+  for (const [width, height] of [[0, 1], [-1, 1], [NaN, 1], [1.1, 20], [3840, 2160], [MAX_PIXELS, 1]] as const) {
     assert.throws(() => new DamageGrid(width, height), RangeError);
   }
   const grid = new DamageGrid(128, 128);
@@ -72,7 +103,8 @@ test('bundled model remains numerically identical to the pinned WebSR weights', 
   // Vendoring adds the conventional final newline; upstream JSON has none.
   assert.equal(createHash('sha256').update(text.trimEnd()).digest('hex'),
     'aecd5bf215a8962a13e38a8623433a7477f853ccdaefe8b6274f9aa6828368e0');
-  const model = JSON.parse(text);
+  const model: unknown = JSON.parse(text);
+  assert(isModel(model), 'Unexpected WebSR model layout');
   const layers = Object.values(model.layers).filter(layer => layer.type === 'conv');
   assert.equal(layers.length, 4);
   layers.forEach((layer, index) => {
@@ -86,9 +118,10 @@ test('Quality weights retain their pin, seven spatial layers and three pointwise
   const text = await readFile('client/enhancement/model/cnn-2x-m.json', 'utf8');
   assert.equal(createHash('sha256').update(text.trimEnd()).digest('hex'),
     'f5833e47a3838c9f14558e413074219898deba8e73b661dcb54f38dca5eadcf7');
-  const model = JSON.parse(text);
+  const model: unknown = JSON.parse(text);
+  assert(isModel(model), 'Unexpected WebSR model layout');
   const layers = Object.values(model.layers).filter(layer => layer.type === 'conv');
-  assert.equal(layers.length, 10); assert.equal(model.layers.pixel_shuffle.inputs.length, 3);
+  assert.equal(layers.length, 10); assert.equal(model.layers.pixel_shuffle?.inputs.length, 3);
   layers.forEach((layer, index) => {
     assert.equal(layer.weights.length, index >= 7 ? 224 : index ? 288 : 144);
     assert.equal(layer.bias.length, 4);

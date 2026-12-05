@@ -1,6 +1,11 @@
+/** One anchored replacement: the pinned text, its replacement and how often the anchor occurs (default 1). */
+export type SnapshotPatchChange = readonly [before: string, after: string, count?: number | undefined];
+export type SnapshotPatchFile = { readonly path: string; readonly sha256: string; readonly injected?: boolean;
+  readonly changes: readonly SnapshotPatchChange[] };
+
 /** Small private-protocol extension; ordinary Playwright calls keep their defaults. */
 export class SnapshotProtocolPatch {
-  static files() {
+  static files(): SnapshotPatchFile[] {
     return [
       { path: 'lib/client/page.js', sha256: '95938614e09bb30158aa08fc613571b90d6665c3b3f965997e3de067a024fad9', changes: [
         ['return await this._channel.snapshotForAI({ timeout: this._timeoutSettings.timeout(options), track: options.track });',

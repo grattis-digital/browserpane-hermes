@@ -25,7 +25,8 @@ test('rejects guessed minimum thumbs, missing scrollbars and invalid geometry', 
 });
 
 class DragFixture {
-  calls = [];
+  calls: (string | number)[][] = [];
+  declare probe: ScrollbarDragProbe;
   observations = [{ y: 1800, wheels: 5, moves: 0, buttons: null },
     { y: 3100, wheels: 5, moves: 2, buttons: 1 },
     { y: 3100, wheels: 5, moves: 4, buttons: 0 }];
@@ -33,7 +34,8 @@ class DragFixture {
     this.probe = new ScrollbarDragProbe({ geometry: async () => geometry(),
       mouse: { move: async (...xy) => this.calls.push(['move', ...xy]),
         down: async () => this.calls.push(['down']), up: async () => this.calls.push(['up']) },
-      inspect: async () => this.observations.shift(), sleep: async () => {}, barrier: async () => {},
+      // Test double: the probe inspects exactly three times, once per queued observation.
+      inspect: async () => this.observations.shift()!, sleep: async () => {}, barrier: async () => {},
       checkpoint: async name => {
         if (failCheckpoint) throw new Error('pixel oracle failed');
         return { pixels: 0, document: { y: name === 'scrollbar-held-jump' ? 6100 : 3100 } };
@@ -47,7 +49,7 @@ test('requires jump, reversal, button release and no wheel delivery', async () =
   assert.equal(f.calls.filter(c => c[0] === 'up').length, 1);
   for (const change of [{ buttons: 1 }, { y: 4000 }, { wheels: 6 }, { moves: 2 }]) {
     const invalid = new DragFixture();
-    Object.assign(invalid.observations[2], change);
+    Object.assign(invalid.observations[2]!, change);
     await assert.rejects(invalid.probe.run());
   }
 });

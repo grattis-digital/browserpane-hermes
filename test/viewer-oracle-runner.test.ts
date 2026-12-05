@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { ViewerOracleRunner } from '../scripts/viewer-oracle-runner.ts';
 
 const scripts = ['check-scroll-integrity.ts', 'check-display-controls.ts'];
+type Outcome = { status: number | null; signal?: string; error?: Error };
 
-function run(outcomes) {
-  const calls = [];
-  let failure;
+function run(outcomes: readonly [Outcome | Error, Outcome | Error]): unknown {
+  const calls: string[] = [];
+  let failure: unknown;
   try {
     ViewerOracleRunner.run(scripts, script => {
-      const outcome = outcomes[calls.length];
+      const outcome = outcomes[calls.length]!; // One outcome per script; both tuples have two entries.
       calls.push(script);
       if (outcome instanceof Error) throw outcome;
       return outcome;

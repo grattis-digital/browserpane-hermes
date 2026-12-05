@@ -6,6 +6,30 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
 
+// Members of the bundled upstream viewer classes used by the page-side check. The bundle assigns them
+// to the page's global object; this module-local view of `globalThis` is erased at runtime.
+type PixelRenderer = {
+  getContextInfo(): Record<string, unknown>;
+  resize(width: number, height: number): void;
+  drawFill(x: number, y: number, w: number, h: number, r: number, g: number, b: number, a: number): void;
+  drawTileImageData(x: number, y: number, w: number, h: number, imageData: ImageData): void;
+  drawTexImageSource(x: number, y: number, w: number, h: number, source: TexImageSource): void;
+  scrollCopy(dx: number, dy: number, regionTop: number, regionBottom: number, regionRight: number, screenW: number, screenH: number): void;
+  clearTileCache(): void;
+  destroy(): void;
+};
+type SurfaceRuntimeInput = { container: HTMLElement; tileCompositor: object; hiDpi: boolean;
+  onTileCacheMiss(): void; sendResizeRequest(): void; setRemoteSize(): void;
+  onRenderError: ((error: Error) => void) | undefined;
+  createWebGLRenderer(target: HTMLCanvasElement): { renderer: PixelRenderer; diagnostics: Record<string, unknown> } };
+declare const globalThis: Window & {
+  WebGLTileRenderer: new (gl: WebGL2RenderingContext) => PixelRenderer;
+  SessionSurfaceRuntime: new (input: SurfaceRuntimeInput) => { destroy(): void };
+  TileCompositor: new () => object;
+};
+// Method syntax on purpose: a counting wrapper that forwards whatever argument list an overload received.
+type TexUploadPort = { texImage2D(...args: unknown[]): void };
+
 // An isolated browser/profile exercises actual WebGL pixels, not mocked calls.
 // This is a rendering-correctness check, not a GPU-performance benchmark.
 const projectRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -35,28 +59,29 @@ try {
   await page.setContent('<canvas id="screen" width="8" height="8"></canvas>');
   await page.addScriptTag({ path: bundlePath });
   const result = await page.evaluate(async () => {
-    const canvas = document.querySelector('canvas');
+    const canvas = document.querySelector('canvas')!; // created by setContent above
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: true });
     if (!gl) throw new Error('WebGL2 unavailable');
     let uploads = 0;
-    const originalUpload = gl.texImage2D.bind(gl);
-    gl.texImage2D = (...args) => { uploads++; return originalUpload(...args); };
+    const originalUpload: TexUploadPort['texImage2D'] = gl.texImage2D.bind(gl);
+    gl.texImage2D = (...args: unknown[]) => { uploads++; return originalUpload(...args); };
     const renderer = new globalThis.WebGLTileRenderer(gl);
     const contextInfo = renderer.getContextInfo();
 
-    function blank(width, height) {
+    function blank(width: number, height: number) {
       const pixels = new Uint8Array(width * height * 4);
       for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
       return pixels;
     }
-    function paint(target, stride, x, y, source) {
+    function paint(target: Uint8Array, stride: number, x: number, y: number, source: ImageData) {
       for (let sy = 0; sy < source.height; sy++) for (let sx = 0; sx < source.width; sx++) {
         target.set(source.data.subarray((sy * source.width + sx) * 4, (sy * source.width + sx + 1) * 4), ((y + sy) * stride + x + sx) * 4);
       }
     }
-    function mismatches(width, height, expected) {
+    function mismatches(width: number, height: number, expected: Uint8Array) {
       const raw = new Uint8Array(expected.length);
-      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+      // Hoisted declaration: `gl` was checked non-null above, before any call.
+      gl!.readPixels(0, 0, width, height, gl!.RGBA, gl!.UNSIGNED_BYTE, raw);
       let count = 0;
       for (let y = 0; y < height; y++) for (let x = 0; x < width * 4; x++) {
         if (raw[(height - y - 1) * width * 4 + x] !== expected[y * width * 4 + x]) count++;
@@ -85,7 +110,7 @@ try {
 
     // Mutable canvas/video sources must not accidentally use tile retention.
     const mutable = document.createElement('canvas'); mutable.width = mutable.height = 1;
-    const ctx = mutable.getContext('2d');
+    const ctx = mutable.getContext('2d')!; // first context of a fresh canvas; a null still throws below
     ctx.fillStyle = '#00ffff'; ctx.fillRect(0, 0, 1, 1);
     renderer.drawTexImageSource(7, 0, 1, 1, mutable); expected.set([0, 255, 255, 255], 7 * 4);
     ctx.fillStyle = '#ff00ff'; ctx.fillRect(0, 0, 1, 1);
@@ -111,8 +136,8 @@ try {
     const container = document.createElement('div');
     container.style.cssText = 'width:64px;height:64px';
     document.body.appendChild(container);
-    let surfaceGl;
-    let notifyLoss;
+    let surfaceGl: WebGL2RenderingContext | null | undefined;
+    let notifyLoss: ((error: Error) => void) | undefined;
     const lost = new Promise((resolve, reject) => {
       const deadline = setTimeout(() => reject(new Error('context-loss callback timeout')), 5000);
       notifyLoss = (error) => { clearTimeout(deadline); resolve(error.message); };
@@ -130,7 +155,8 @@ try {
         return { renderer: forced, diagnostics: { ...forced.getContextInfo(), backend: 'webgl2', reason: 'hardware-accelerated' } };
       },
     });
-    const extension = surfaceGl.getExtension('WEBGL_lose_context');
+    // The factory above either assigned a context or threw; an unused factory still throws here.
+    const extension = surfaceGl!.getExtension('WEBGL_lose_context');
     if (!extension) throw new Error('WEBGL_lose_context test extension unavailable');
     extension.loseContext();
     const contextLoss = await lost;

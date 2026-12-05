@@ -5,6 +5,18 @@ import { resolve } from 'node:path';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
 
+// The members of the bundled upstream viewer classes this page-side check uses. `Fixture` is the
+// IIFE global created by the esbuild bundle below; the declaration is erased at runtime.
+type FixtureCompositor = { processCommand(command: { type: string; [field: string]: unknown }): void;
+  tileBatchSequencer: { flush(): Promise<unknown> };
+  stats: { qoiDecodes: number; zstdDecodes: number; fills: number; cacheHits: number; scrollCopies: number } };
+type FixtureSurface = { getCanvas(): HTMLCanvasElement; getRenderDiagnostics(): { backend: string; reason: string }; destroy(): void };
+type SurfaceInput = { container: Element; tileCompositor: FixtureCompositor; hiDpi: boolean;
+  onTileCacheMiss(): void; sendResizeRequest(): void; setRemoteSize(): void;
+  createResizeObserver(): { observe(): void; disconnect(): void };
+  createWebGLRenderer?: (canvas: HTMLCanvasElement) => never };
+declare const Fixture: { TileCompositor: new () => FixtureCompositor; SessionSurfaceRuntime: new (input: SurfaceInput) => FixtureSurface };
+
 const source = resolve(process.env.BPANE_TEST_CLIENT_SOURCE ?? 'upstream/code/web/bpane-client/js');
 const bundle = await build({ stdin: { contents: `
   export { SessionSurfaceRuntime } from ${JSON.stringify(source + '/session-surface-runtime.ts')};
@@ -19,13 +31,13 @@ try {
     const page = await browser.newPage();
     try {
       await page.setContent('<div id="screen" style="width:64px;height:64px"><span>Keep</span></div>');
-      await page.addScriptTag({ content: bundle.outputFiles[0].text });
+      await page.addScriptTag({ content: bundle.outputFiles[0]!.text }); // write:false with one stdin entry yields one output
       const result = await page.evaluate(async failure => {
         const originalContext = HTMLCanvasElement.prototype.getContext;
         const originalParameter = WebGL2RenderingContext.prototype.getParameter;
-        const container = document.querySelector('#screen'), before = container.innerHTML;
-        let realContexts = 0, observes = 0, surface;
-        HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+        const container = document.querySelector('#screen')!, before = container.innerHTML; // set by setContent above
+        let realContexts = 0, observes = 0, surface: FixtureSurface | undefined;
+        HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, attrs?: object) {
           if (failure === 'no-2d' && type === '2d') return null;
           // Keep native context ownership. Make the branch deterministic even
           // if this test machine correctly rejects software at the caveat gate.
@@ -33,7 +45,8 @@ try {
             ? { ...attrs, failIfMajorPerformanceCaveat: false } : attrs);
           if (type === 'webgl2' && context) realContexts++;
           return context;
-        };
+        } as typeof originalContext; // Delegating wrapper: each overload still returns what the native call returned.
+
         WebGL2RenderingContext.prototype.getParameter = function (parameter) {
           if (parameter === this.RENDERER && failure === 'metadata-error') throw new Error('Synthetic metadata failure');
           if (parameter === this.RENDERER || parameter === 0x9246) return 'ANGLE (synthetic SwiftShader renderer)';
@@ -42,7 +55,7 @@ try {
         };
         try {
           const compositor = new Fixture.TileCompositor();
-          const input = { container, tileCompositor: compositor, hiDpi: false,
+          const input: SurfaceInput = { container, tileCompositor: compositor, hiDpi: false,
             onTileCacheMiss() { throw new Error('Unexpected missing test tile'); },
             sendResizeRequest() {}, setRemoteSize() {},
             createResizeObserver: () => ({ observe() { observes++; }, disconnect() {} }) };
@@ -52,16 +65,16 @@ try {
           };
           try { surface = new Fixture.SessionSurfaceRuntime(input); }
           catch (error) {
-            return { failure, error: error.message, realContexts, observes, unchanged: container.innerHTML === before };
+            return { failure, error: error instanceof Error ? error.message : undefined, realContexts, observes, unchanged: container.innerHTML === before };
           }
           const canvas = surface.getCanvas(), ctx = canvas.getContext('2d');
           if (!ctx) return { failure, realContexts, drawable: false, diagnostics: surface.getRenderDiagnostics() };
           canvas.width = canvas.height = 8;
           compositor.processCommand({ type: 'grid-config', config: { tileSize: 1, cols: 8, rows: 8, screenW: 8, screenH: 8 } });
           const expected = new Uint8Array(8 * 8 * 4);
-          const paint = (x, y, pixel) => expected.set(pixel, (y * 8 + x) * 4);
+          const paint = (x: number, y: number, pixel: ArrayLike<number>) => expected.set(pixel, (y * 8 + x) * 4);
           for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
-            const pixel = [x * 24, y * 24, 80, 255]; paint(x, y, pixel);
+            const pixel = [x * 24, y * 24, 80, 255] as const; paint(x, y, pixel);
             compositor.processCommand({ type: 'fill', col: x, row: y, rgba: (255 << 24) | (80 << 16) | (pixel[1] << 8) | pixel[0] });
           }
           const pixel = [17, 34, 51, 255];

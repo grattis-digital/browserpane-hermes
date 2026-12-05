@@ -6,8 +6,17 @@ import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 
+// `docker inspect` fields read below; the assertions that follow are the only validation.
+type PortBinding = { HostIp: string; HostPort: string };
+type DemoContainer = { Id: string; Image: string; State: { Running: boolean };
+  Config: { Labels?: Record<string, string>; Env: string[] }; Mounts: unknown[];
+  HostConfig: { PortBindings: Record<string, PortBinding[] | null> } };
+// Page-side view of the viewer's `window`; erased at runtime.
+declare const window: Window & typeof globalThis & {
+  browserpaneSession?: { getTileCacheStats(): { zstdDecodes: number } } };
+
 const root = fileURLToPath(new URL('../', import.meta.url));
-const info = JSON.parse(execFileSync('docker', ['inspect', 'browserpane-pipeline-viewer'], { encoding: 'utf8' }))[0];
+const info: DemoContainer = JSON.parse(execFileSync('docker', ['inspect', 'browserpane-pipeline-viewer'], { encoding: 'utf8' }))[0];
 assert.equal(info.Config.Labels?.['browserpane.test'], 'pipeline');
 assert(info.Config.Env.includes('BPANE_PIPELINE_TEST=1'));
 assert.equal(info.State.Running, true);
@@ -17,9 +26,9 @@ assert.deepEqual(info.Mounts, [], 'No persistent volumes or host mounts in the d
 for (const entries of Object.values(info.HostConfig.PortBindings ?? {})) {
   for (const binding of entries ?? []) assert.equal(binding.HostIp, '127.0.0.1');
 }
-assert(info.HostConfig.PortBindings['8090/tcp'].some(value => value.HostPort === '18090'));
+assert(info.HostConfig.PortBindings['8090/tcp']!.some(value => value.HostPort === '18090')); // A missing binding still throws.
 const id = info.Id;
-function docker(args, input) {
+function docker(args: string[], input?: string): string {
   return execFileSync('docker', args, { input, encoding: 'utf8', timeout: 45000, maxBuffer: 2 * 1024 * 1024 });
 }
 const html = await readFile(`${root}docs/demo/index.html`, 'utf8');
@@ -67,7 +76,7 @@ try {
  }
 } finally {await transport.terminateSession().catch(()=>{});await client.close();}
 `;
-function call(stage) { docker(['exec', '-i', '-e', `BPANE_DEMO_STAGE=${stage}`, id, 'node', '--input-type=module', '-'], mcp); }
+function call(stage: 'setup' | 'cleanup'): void { docker(['exec', '-i', '-e', `BPANE_DEMO_STAGE=${stage}`, id, 'node', '--input-type=module', '-'], mcp); }
 let browser;
 try {
   call('setup');
@@ -77,15 +86,15 @@ try {
       : { channel: process.env.BPANE_TEST_BROWSER_CHANNEL || 'chrome' }),
   });
   const page = await browser.newPage({ viewport: { width: 1440, height: 920 }, deviceScaleFactor: 1 });
-  const errors = [];
+  const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.goto('http://localhost:18090/browser/');
   await page.waitForFunction(() => document.querySelector('#status')?.textContent.startsWith('Connected')
-    && window.browserpaneSession?.getTileCacheStats().zstdDecodes > 0, undefined, { timeout: 45000 });
+    && window.browserpaneSession?.getTileCacheStats().zstdDecodes! > 0, undefined, { timeout: 45000 }); // undefined > 0 stays false
   await page.selectOption('#resolution', '1280x720');
   await page.selectOption('#density', '1');
-  await page.waitForFunction(() => document.querySelector('#screen canvas')?.width === 1280
-    && document.querySelector('#screen canvas')?.height === 720, undefined, { timeout: 20000 });
+  await page.waitForFunction(() => document.querySelector<HTMLCanvasElement>('#screen canvas')?.width === 1280
+    && document.querySelector<HTMLCanvasElement>('#screen canvas')?.height === 720, undefined, { timeout: 20000 });
   await page.mouse.move(1410, 890);
   await page.waitForTimeout(2500); // settle the real transport before freezing pixels
   assert.deepEqual(errors, []);

@@ -5,13 +5,37 @@ import { readFile } from 'node:fs/promises';
 
 const composeAvailable = spawnSync('docker', ['compose', 'version'], { encoding: 'utf8' }).status === 0;
 
+// The parts of `docker compose config --format json` these checks read. Values
+// that are only compared by an assertion stay unknown.
+type ComposePort = Readonly<{ target?: unknown; published?: unknown; host_ip?: unknown; protocol?: unknown }>;
+type ComposeVolume = Readonly<{ type?: unknown; source: string; target?: unknown }>;
+type ComposeService = Readonly<{
+  ports?: readonly ComposePort[]; volumes?: readonly ComposeVolume[]; devices?: readonly unknown[];
+  security_opt?: readonly string[]; cap_drop?: unknown; cap_add?: unknown; privileged?: unknown; network_mode?: unknown;
+  environment?: Readonly<Record<string, unknown>>;
+}>;
+type ComposeConfig = Readonly<{ services: Readonly<Record<string, ComposeService>> }>;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const isOptionalList = (value: unknown, item: (entry: unknown) => boolean): boolean =>
+  value === undefined || (Array.isArray(value) && value.every(item));
+const isService = (value: unknown): value is ComposeService => isRecord(value)
+  && isOptionalList(value.ports, isRecord) && isOptionalList(value.devices, () => true)
+  && isOptionalList(value.volumes, volume => isRecord(volume) && typeof volume.source === 'string')
+  && isOptionalList(value.security_opt, option => typeof option === 'string')
+  && (value.environment === undefined || isRecord(value.environment));
+const isComposeConfig = (value: unknown): value is ComposeConfig =>
+  isRecord(value) && isRecord(value.services) && Object.values(value.services).every(isService);
+
 test('rendered default Compose publishes only loopback HTTPS and direct QUIC', {
   skip: !composeAvailable && 'Docker Compose CLI required for interpolation checks',
 }, () => {
-  const config = JSON.parse(execFileSync('docker', [
+  const config: unknown = JSON.parse(execFileSync('docker', [
     'compose', '--env-file', '.env.example', 'config', '--format', 'json',
   ], { encoding: 'utf8', env: { ...process.env, BIND_ADDRESS: '127.0.0.1',
     VIEWER_HOST: 'localhost', HTTPS_PORT: '8443', GATEWAY_PORT: '4433', TZ: 'UTC' } }));
+  assert(isComposeConfig(config), 'Unexpected rendered Compose layout');
   assert.deepEqual(Object.keys(config.services).sort(), ['browserpane', 'hermes', 'web']);
   const ports = Object.entries(config.services).flatMap(([service, value]) =>
     (value.ports ?? []).map(port => ({ service, target: port.target, published: String(port.published),
@@ -28,22 +52,24 @@ test('rendered default Compose publishes only loopback HTTPS and direct QUIC', {
     assert((service.security_opt ?? []).some(value => value.startsWith('no-new-privileges')));
     for (const volume of service.volumes ?? []) assert(!volume.source.includes('docker.sock'));
   }
-  const mounts = name => config.services[name].volumes.filter(volume => volume.type === 'volume')
+  const mounts = (name: string) => (config.services[name]?.volumes ?? []).filter(volume => volume.type === 'volume')
     .map(volume => `${volume.source}:${volume.target}`).sort();
   assert.deepEqual(mounts('browserpane'), ['browser-data:/data', 'shared-files:/shared']);
   assert.deepEqual(mounts('hermes'), ['hermes-data:/opt/data', 'shared-files:/shared']);
-  assert.equal(config.services.browserpane.environment.VIEWER_ORIGIN, 'https://localhost:8443');
-  assert.equal(config.services.browserpane.environment.BPANE_PIPELINE_TEST, undefined);
-  assert.equal(config.services.browserpane.environment.BPANE_CHROMIUM_SANDBOX_MODE, 'strict');
-  assert.equal(config.services.browserpane.environment.BPANE_CDP_PROXY_ENABLE, '0');
-  assert.equal(config.services.browserpane.environment.BPANE_MCP_TIMINGS, '0');
-  assert.equal(config.services.browserpane.environment.BPANE_MCP_MAX_TABS, '1');
+  const environment = config.services.browserpane?.environment;
+  assert(environment, 'Expected the browser service environment');
+  assert.equal(environment.VIEWER_ORIGIN, 'https://localhost:8443');
+  assert.equal(environment.BPANE_PIPELINE_TEST, undefined);
+  assert.equal(environment.BPANE_CHROMIUM_SANDBOX_MODE, 'strict');
+  assert.equal(environment.BPANE_CDP_PROXY_ENABLE, '0');
+  assert.equal(environment.BPANE_MCP_TIMINGS, '0');
+  assert.equal(environment.BPANE_MCP_MAX_TABS, '1');
 });
 
 test('tracked capture defaults match pinned upstream without copying its initial browsing URL', async () => {
   const defaults = await readFile('runtime/host-runtime.env', 'utf8');
   const upstream = await readFile('upstream/deploy/host-runtime.env', 'utf8');
-  const assignments = text => new Map(text.split('\n').filter(line => /^[A-Z_]+=/.test(line))
+  const assignments = (text: string) => new Map(text.split('\n').filter(line => /^[A-Z_]+=/.test(line))
     .map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
   for (const [key, value] of assignments(defaults)) assert.equal(value, assignments(upstream).get(key), key);
   assert(!defaults.includes('BPANE_URL='));

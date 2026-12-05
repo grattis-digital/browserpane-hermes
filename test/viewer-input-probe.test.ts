@@ -3,23 +3,32 @@ import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { ViewerInputProbe } from '../scripts/viewer-input-probe.ts';
 
+type Timer = { fn: () => void; at: number; repeat?: number };
+type Handler = (this: unknown, ...args: unknown[]) => unknown;
+type Witness = { clicks: number; last: { isTrusted: boolean; button: number; clientX: number; clientY: number } | null };
+type FixtureWindow = { browserpaneSession: object; __pipelineFixtureToken: string; __pipelineInputWitness?: Witness;
+  scrollX: number; scrollY: number };
+
 function environment() {
   let now = 0, id = 0;
-  const timers = new Map(), sent = [], forwarded = [];
-  const original = function (...args) { forwarded.push({ receiver: this, args }); return 'original-result'; };
-  const runtime = Object.create({ handle: original });
-  const session = { connected: true, controlRuntime: runtime, sendFrame(channel, payload) { sent.push({ channel, payload }); } };
-  const window = { browserpaneSession: session, __pipelineFixtureToken: 'owned',
+  const timers = new Map<number, Timer>(), sent: { channel: number; payload: Uint8Array }[] = [],
+    forwarded: { receiver: unknown; args: unknown[] }[] = [];
+  const original = function (this: unknown, ...args: unknown[]) { forwarded.push({ receiver: this, args }); return 'original-result'; };
+  // The handler is inherited, as in the viewer; Object.create() itself is untyped.
+  const runtime: { handle: Handler } = Object.create({ handle: original });
+  const session = { connected: true, controlRuntime: runtime, sendFrame(channel: number, payload: Uint8Array) { sent.push({ channel, payload }); } };
+  const window: FixtureWindow = { browserpaneSession: session, __pipelineFixtureToken: 'owned',
     __pipelineInputWitness: { clicks: 0, last: null }, scrollX: 0, scrollY: 0 };
   const context = { window, document: { hasFocus: () => true }, Uint8Array, Uint32Array, DataView,
-    crypto: { getRandomValues(array) { array.set([0x12345678, 0x11223344, 0x55667788]); return array; } },
+    crypto: { getRandomValues(array: Uint32Array) { array.set([0x12345678, 0x11223344, 0x55667788]); return array; } },
     performance: { now: () => now },
-    setTimeout: (fn, delay) => { timers.set(++id, { fn, at: now + delay }); return id; },
-    setInterval: (fn, delay) => { timers.set(++id, { fn, at: now + delay, repeat: delay }); return id; },
-    clearTimeout: timer => timers.delete(timer), clearInterval: timer => timers.delete(timer) };
+    setTimeout: (fn: () => void, delay: number) => { timers.set(++id, { fn, at: now + delay }); return id; },
+    setInterval: (fn: () => void, delay: number) => { timers.set(++id, { fn, at: now + delay, repeat: delay }); return id; },
+    clearTimeout: (timer: number) => timers.delete(timer), clearInterval: (timer: number) => timers.delete(timer) };
   return { window, context, timers, sent, forwarded, original, runtime, session,
-    invoke: (method, argument) => runInNewContext(`(${method.toString()})(argument)`, { ...context, argument }),
-    tick(ms) {
+    // The vm context evaluates the probe's own source, so the result has the probe's return type.
+    invoke: <A, R>(method: (argument: A) => R, argument: A) => runInNewContext(`(${method.toString()})(argument)`, { ...context, argument }) as R,
+    tick(ms: number) {
       const end = now + ms;
       while (true) {
         const next = [...timers].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
@@ -37,13 +46,14 @@ function environment() {
 
 test('input barrier sends exact Ping bytes and accepts only its complete matching Pong', async () => {
   const env = environment(), promise = env.invoke(ViewerInputProbe.flushHostInput, {});
-  assert.equal(env.sent.length, 1); assert.equal(env.sent[0].channel, 0x0a);
-  assert.deepEqual([...env.sent[0].payload], [4, 0x78, 0x56, 0x34, 0x92, 0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55]);
-  const pong = env.sent[0].payload.slice(); pong[0] = 5;
-  const wrongSeq = pong.slice(); wrongSeq[1] ^= 1;
-  const wrongTime = pong.slice(); wrongTime[12] ^= 1;
+  // Exactly one 13-byte frame was sent (asserted here), so sent[0] and byte indexes 1 and 12 exist.
+  assert.equal(env.sent.length, 1); assert.equal(env.sent[0]!.channel, 0x0a);
+  assert.deepEqual([...env.sent[0]!.payload], [4, 0x78, 0x56, 0x34, 0x92, 0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55]);
+  const pong = env.sent[0]!.payload.slice(); pong[0] = 5;
+  const wrongSeq = pong.slice(); wrongSeq[1]! ^= 1;
+  const wrongTime = pong.slice(); wrongTime[12]! ^= 1;
   const longer = new Uint8Array(14); longer.set(pong);
-  for (const payload of [new Uint8Array(), pong.slice(0, 12), longer, wrongSeq, wrongTime, env.sent[0].payload]) {
+  for (const payload of [new Uint8Array(), pong.slice(0, 12), longer, wrongSeq, wrongTime, env.sent[0]!.payload]) {
     assert.equal(env.runtime.handle(payload, 'extra'), 'original-result');
   }
   assert.equal(env.timers.size, 2);
@@ -106,8 +116,9 @@ for (const failure of ['no-click', 'no-focus', 'untrusted', 'wrong-button', 'rep
     env.window.__pipelineInputWitness = { clicks: 1, last: { isTrusted: true, button: 0, clientX: 50, clientY: 60 } };
     if (failure === 'no-click') env.window.__pipelineInputWitness.clicks = 0;
     if (failure === 'no-focus') env.context.document.hasFocus = () => false;
-    if (failure === 'untrusted') env.window.__pipelineInputWitness.last.isTrusted = false;
-    if (failure === 'wrong-button') env.window.__pipelineInputWitness.last.button = 2;
+    // `last` was assigned a non-null click two lines above.
+    if (failure === 'untrusted') env.window.__pipelineInputWitness.last!.isTrusted = false;
+    if (failure === 'wrong-button') env.window.__pipelineInputWitness.last!.button = 2;
     if (failure === 'repeat') env.window.__pipelineInputWitness.clicks = 2;
     if (failure === 'scroll') env.window.scrollY = 1;
     if (failure === 'ownership') env.window.__pipelineFixtureToken = 'another';

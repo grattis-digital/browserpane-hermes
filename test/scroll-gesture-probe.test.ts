@@ -7,15 +7,16 @@ test('traces contain small deltas, burst, decay, reversal, pauses and nested dia
   assert.equal(traces.length, 6);
   assert(traces.some(t => t.events.some(e => Math.abs(e.dy) === 1)));
   assert(traces.some(t => t.events.some(e => e.dy < 0) && t.events.some(e => e.dy > 0)));
-  assert(traces.some(t => t.events.some((e, i) => i && e.atMs - t.events[i - 1].atMs > 250)));
+  assert(traces.some(t => t.events.some((e, i) => i && e.atMs - t.events[i - 1]!.atMs > 250)));
   assert(traces.some(t => t.target === 'nested' && t.events.some(e => e.dx && e.dy)));
-  const changed = ScrollGestureProbe.scenarios(); changed[0].events[0].dy = 1;
-  assert.equal(traces[0].events[0].dy, 120, 'No shared mutable trace state');
+  // The six literal scenarios (length asserted above) each start with at least one event.
+  const changed = ScrollGestureProbe.scenarios(); changed[0]!.events[0]!.dy = 1;
+  assert.equal(traces[0]?.events[0]?.dy, 120, 'No shared mutable trace state');
 });
 
 test('schedules by absolute time and records injection delay rather than pretending a fast burst', async () => {
   let now = 0;
-  const seen = [];
+  const seen: number[][] = [];
   const probe = new ScrollGestureProbe({ clock: () => now, sleep: async ms => { now += ms; },
     wheel: async (dx, dy) => { seen.push([now, dx, dy]); now += 20; } });
   const result = await probe.run({ name: 'test', events: [

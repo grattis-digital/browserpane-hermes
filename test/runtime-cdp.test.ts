@@ -5,10 +5,10 @@ import { RuntimeCdp } from '../scripts/runtime-test/cdp.ts';
 
 class FixtureSocket extends EventEmitter {
   readyState = 1;
-  messages = [];
-  send(text, callback) { this.messages.push(JSON.parse(text)); callback?.(); }
+  messages: { id: number; method: string; params: { expression?: string } }[] = [];
+  send(text: string, callback?: (error?: Error | null) => void) { this.messages.push(JSON.parse(text)); callback?.(); }
   terminate() { this.readyState = 3; this.emit('close'); }
-  reply(id, result) { this.emit('message', Buffer.from(JSON.stringify({ id, result }))); }
+  reply(id: number, result: unknown) { this.emit('message', Buffer.from(JSON.stringify({ id, result }))); }
 }
 
 test('raw fixture observer rejects direct download-setting, browser-close and navigation CDP methods', async () => {
@@ -22,9 +22,9 @@ test('raw fixture observer rejects direct download-setting, browser-close and na
 test('raw fixture query preserves structured arguments and cleans the matching pending response', async () => {
   const socket = new FixtureSocket(), client = new RuntimeCdp(socket), value = 'synthetic "quoted" λ\n';
   const pending = client.evaluate(argument => argument, value);
-  assert.equal(socket.messages[0].method, 'Runtime.evaluate');
-  assert.equal(socket.messages[0].params.expression, `(argument => argument)(${JSON.stringify(value)})`);
-  socket.reply(socket.messages[0].id, { result: { value } });
+  assert.equal(socket.messages[0]?.method, 'Runtime.evaluate');
+  assert.equal(socket.messages[0]?.params.expression, `(argument => argument)(${JSON.stringify(value)})`);
+  socket.reply(socket.messages[0]!.id, { result: { value } }); // The two assertions above read this message.
   assert.equal(await pending, value); assert.equal(client.pending.size, 0); client.close();
 });
 

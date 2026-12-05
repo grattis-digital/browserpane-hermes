@@ -3,9 +3,21 @@ import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { build } from 'esbuild';
 
+// The surface of client/enhancement/gpu-upscaler.ts used here. The client is
+// bundled by esbuild and is not part of this type-check project.
+type UpscalerModule = { GpuUpscaler: { create(onFailure: (message: string) => void, signal?: AbortSignal): Promise<unknown> } };
+const isUpscalerModule = (value: unknown): value is UpscalerModule => typeof value === 'object' && value !== null
+  && 'GpuUpscaler' in value && typeof value.GpuUpscaler === 'function'
+  && 'create' in value.GpuUpscaler && typeof value.GpuUpscaler.create === 'function';
+
 const bundle = await build({ entryPoints: ['client/enhancement/gpu-upscaler.ts'], bundle: true,
   write: false, format: 'esm', platform: 'browser' });
-const { GpuUpscaler } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
+const [output] = bundle.outputFiles;
+assert(output, 'esbuild must emit the upscaler bundle');
+const loaded: unknown = await import(`data:text/javascript;base64,${Buffer.from(output.text).toString('base64')}`);
+assert(isUpscalerModule(loaded), 'The upscaler bundle must export GpuUpscaler.create');
+const { GpuUpscaler } = loaded;
+const scope: Record<string, unknown> = globalThis;
 
 for (const info of [null, { isFallbackAdapter: true }, { description: 'SwiftShader Device' }, { vendor: 'llvmpipe' }]) {
   test(`refuses non-hardware inference: ${JSON.stringify(info)}`, async t => {
@@ -14,7 +26,7 @@ for (const info of [null, { isFallbackAdapter: true }, { description: 'SwiftShad
     const originals = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
     for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, value });
     t.after(() => { for (const [key, value] of originals) {
-      if (value) Object.defineProperty(globalThis, key, value); else delete globalThis[key];
+      if (value) Object.defineProperty(globalThis, key, value); else delete scope[key];
     } });
     await assert.rejects(GpuUpscaler.create(() => assert.fail('No device loss expected')), /Hardware WebGPU unavailable/);
   });

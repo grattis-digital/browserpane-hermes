@@ -13,12 +13,15 @@ test('viewer diagnostics have bounded event count and remain structured with lon
   const diagnostics = new ViewerDiagnostics();
   for (let index = 0; index < 100; index++) diagnostics.record({ message: 'https://invalid[' + '\n"'.repeat(10000) });
   assert.equal(diagnostics.events.length, 60);
-  assert(diagnostics.events.every(event => event.message.length <= 16384));
+  // Cleaned events are untyped; every record above was an object with a string message.
+  assert((diagnostics.events as { message: string }[]).every(event => event.message.length <= 16384));
   assert.doesNotThrow(() => JSON.stringify(diagnostics.events));
 });
 test('diagnostics preserve errors and numeric connection counters without including raw long values', () => {
   const value = ViewerDiagnostics.clean({ counts: { qoi: 0, zstd: 2 }, status: 'Connecting…',
-    events: [{ name: 'WebTransportError', message: 'Opening handshake failed: ERR_QUIC_PROTOCOL_ERROR', ticket: 'short-secret' }] });
+    events: [{ name: 'WebTransportError', message: 'Opening handshake failed: ERR_QUIC_PROTOCOL_ERROR', ticket: 'short-secret' }] }) as
+    // clean() returns unknown; this view of the literal above is what the assertions below verify.
+    { counts: unknown; events: [{ name: unknown; message: string; ticket: unknown }] };
   assert.deepEqual(value.counts, { qoi: 0, zstd: 2 });
   assert.equal(value.events[0].name, 'WebTransportError');
   assert(value.events[0].message.includes('ERR_QUIC_PROTOCOL_ERROR'));
@@ -32,14 +35,15 @@ test('snapshot reads the session transfer and tile-cache public counter shapes',
       getRenderDiagnostics: () => ({ backend: 'canvas2d', reason: 'software-renderer',
         software: true, renderer: 'SwiftShader', vendor: 'test' }),
     }, __bpaneViewerConnectionDiagnostics: [{ type: 'ready' }] },
-    document: { visibilityState: 'visible', querySelector: selector => selector === '#status'
+    document: { visibilityState: 'visible', querySelector: (selector: string) => selector === '#status'
       ? { textContent: 'Connected' } : { width: 1280, height: 720,
-        getContext: type => { assert.equal(type, '2d'); return {}; } } },
+        getContext: (type: string) => { assert.equal(type, '2d'); return {}; } } },
     isSecureContext: true, WebTransport: function WebTransport() {},
   };
   const snapshot = await new ViewerDiagnostics().snapshot({
     async evaluate(callback) { return runInNewContext(`(${callback.toString()})()`, context); },
-  });
+  }) as // snapshot() returns an untyped cleaned state; the assertions below verify this view of it.
+    { state: { counts: unknown; canvas: unknown; hasSession: unknown; hasAdvertisedContext: unknown; render: { reason: unknown } } };
   assert.deepEqual(snapshot.state.counts, { rxBytes: 1200, rxFrames: 18, txBytes: 43,
     qoi: 2, zstd: 7, fills: 11, hits: 13 });
   assert.deepEqual(snapshot.state.canvas, { width: 1280, height: 720 });
@@ -48,13 +52,16 @@ test('snapshot reads the session transfer and tile-cache public counter shapes',
   assert.equal(snapshot.state.render.reason, 'software-renderer');
 });
 test('connection observer preserves constructor identity, arguments and ready/closed behavior', async () => {
-  let install;
+  let install: (() => void) | undefined;
   const diagnostics = new ViewerDiagnostics();
   await diagnostics.observe({ on() {}, async addInitScript(callback) { install = callback; } }, 'test');
   class NativeTransport {
-    constructor(...args) { this.args = args; this.ready = Promise.resolve(); this.closed = Promise.reject(new Error('Opening handshake failed')); }
+    declare args: unknown[]; declare ready: Promise<void>; declare closed: Promise<never>;
+    constructor(...args: unknown[]) { this.args = args; this.ready = Promise.resolve(); this.closed = Promise.reject(new Error('Opening handshake failed')); }
   }
-  const context = { window: { WebTransport: NativeTransport } };
+  const context: { window: { WebTransport: typeof NativeTransport; __bpaneViewerConnectionDiagnostics?: { type: string }[] } }
+    = { window: { WebTransport: NativeTransport } };
+  assert(install, 'observe() must register its init script');
   runInNewContext(`(${install.toString()})()`, context);
   const options = { serverCertificateHashes: [] };
   const transport = new context.window.WebTransport('https://localhost/?ticket=not-recorded', options);
@@ -63,6 +70,7 @@ test('connection observer preserves constructor identity, arguments and ready/cl
   await transport.ready;
   await assert.rejects(transport.closed, /Opening handshake failed/);
   const events = context.window.__bpaneViewerConnectionDiagnostics;
+  assert(events, 'Init script must publish its event log');
   assert.deepEqual(Array.from(events, event => event.type), ['constructed', 'ready', 'closed-rejected']);
   assert(!JSON.stringify(events).includes('not-recorded'));
 });

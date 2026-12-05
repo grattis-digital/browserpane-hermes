@@ -4,13 +4,63 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import type { Browser, Page } from 'playwright';
 import { ViewerDiagnostics } from './viewer-diagnostics.ts';
+
+type Size = { width: number; height: number };
+type Point = { x: number; y: number };
+type Box = Point & Size;
+// `docker inspect` fields read below; the assertions that follow are the only validation.
+type PipelineContainer = { Id: string; Image: string; State: { Running: boolean };
+  Config: { Labels?: Record<string, string>; Env: string[]; Image: string }; Mounts: unknown[];
+  HostConfig: { PortBindings?: Record<string, { HostIp: string; HostPort: string }[] | null> } };
+// Output of the in-container CDP helper for the metadata operations; the browser process is
+// asserted present right after the first read.
+type ChromeMetadata = { bounds: Size; browserProcess: { id: number } };
+// The members of the viewer's session object that the page-side callbacks use.
+type ViewerSession = {
+  getTileCacheStats(): { qoiDecodes: number; zstdDecodes: number };
+  getDisplayState(): { width: number; height: number; captureScale: number; resolutionLocked: boolean };
+  getRenderDiagnostics(): unknown;
+  sendResizeRequest(width: number, height: number): unknown;
+  surfaceRuntime: { getContainerResizeDims(): Size };
+  tileCompositor: { tileBatchSequencer: { flush(): Promise<unknown> };
+    getGridConfig(): { screenW: number; screenH: number } | null | undefined };
+};
+// Page-side view of `window` in the serialized callbacks: the viewer page (session and __display*
+// instrumentation installed here) and the owned remote fixture tab (token, pointer, keys).
+// Erased at runtime. `browserpaneSession!` is used only in callbacks that run after ready().
+declare const window: Window & typeof globalThis & {
+  browserpaneSession?: ViewerSession;
+  __displayTransportCount: number; __displayOriginalTransportCount: number; __displayOriginalSession: ViewerSession | undefined;
+  __displayResizeRequests: Size[]; __displaySelectKeys: { key: string; trusted: boolean }[];
+  __displayFixtureToken: string; __displayPointer: Point | null; __displayKeys: number;
+};
+// What state() reads once the viewer has a rendering surface. Without one the page returns only
+// { hasSurface: false, status, transportCount, resizeRequests }: geometry() asserts on hasSurface
+// first, and every other caller asserts on fields that are then undefined.
+type ViewerState = { hasSurface?: false; status?: string; transportCount?: number;
+  display: ReturnType<ViewerSession['getDisplayState']>; physical: Size; preferred: Size;
+  canvas: Box; cursor: Box; viewport: Box; screen: Box; resolution: string; density: string;
+  resolutionDisabled: boolean; densityDisabled: boolean; summary: string; renderer: unknown;
+  fullscreen: boolean; fullscreenPressed: string | null; sameSession: boolean; sameTransport: boolean;
+  resizeRequests: Size[]; dpr: number };
+type SettledGeometry = ViewerState & { native: Size; chrome: ChromeMetadata };
+type Checkpoint = { name: string; width: number; height: number; mismatchedPixels: number; x11Hash: string;
+  viewerHash: string; markerTop: number | undefined; markerHeight: number; state: ViewerState };
+type FailureGeometry = { native?: Size | null; xrandr?: string; xrandrError?: string; chrome?: ChromeMetadata; chromeError?: string };
+type Report = { containerName: string; containerId: string; imageId: string; image: string; viewerUrl: string;
+  stages: unknown[]; pageErrors: string[]; downloads: string[]; consoleErrors: string[];
+  httpErrors: { viewer: string; status: number; url: string }[];
+  geometryFailure?: unknown; appSha256?: string; chromeBefore?: ChromeMetadata; chromeAfter?: ChromeMetadata;
+  viewerVersion?: string; passed?: boolean; error?: string; failureGeometry?: FailureGeometry;
+  connectionDiagnostics?: unknown; failureState?: unknown; ownedFixtureClosed?: boolean; cleanupError?: string };
 
 // This qualification is local and disposable, with no operator browser/profile.
 const containerName = 'browserpane-pipeline-viewer';
 const viewerUrl = 'http://localhost:18090/browser/';
 const outputDir = fileURLToPath(new URL('../test-results', import.meta.url));
-const inspect = JSON.parse(execFileSync('docker', ['inspect', containerName], { encoding: 'utf8' }))[0];
+const inspect: PipelineContainer = JSON.parse(execFileSync('docker', ['inspect', containerName], { encoding: 'utf8' }))[0];
 assert.equal(inspect.Config.Labels?.['browserpane.test'], 'pipeline', 'Refusing a non-test container');
 assert.equal(inspect.State.Running, true);
 assert(inspect.Config.Env.includes('BPANE_PIPELINE_TEST=1'), 'Missing disposable runtime guard');
@@ -21,8 +71,8 @@ for (const bindings of Object.values(inspect.HostConfig.PortBindings ?? {})) {
 assert(inspect.HostConfig.PortBindings?.['8090/tcp']?.some(binding => binding.HostPort === '18090'));
 const containerId = inspect.Id; // All subsequent commands pin this exact inspected container.
 const token = randomUUID();
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 await mkdir(outputDir, { recursive: true });
 
 const remoteSource = `
@@ -72,21 +122,28 @@ try{
 }catch(error){if(created)await call('Target.closeTarget',{targetId:created}).catch(()=>{});throw error;}
 finally{socket.close();}
 `;
-let targetId, browser, page, secondPage;
-function remote(op, fn) {
+// The helpers below default to the primary viewer, which exists from the first newViewer() until it
+// is closed for the ownership-promotion stage; they are never called without an argument outside that span.
+let targetId: string | undefined, browser: Browser | undefined, page: Page | null | undefined, secondPage: Page | undefined;
+// Replies are JSON from the in-container helper above and are not validated here.
+function remote(op: 'metadata' | 'geometry-metadata'): ChromeMetadata;
+function remote(op: 'close'): unknown;
+function remote(op: 'create', fn: (fixtureToken: string) => unknown): { targetId: string };
+function remote<R>(op: 'eval', fn: (fixtureToken: string) => R): R;
+function remote(op: string, fn?: (fixtureToken: string) => unknown): unknown {
   const task = { op, targetId, token, expression: fn ? `(${fn.toString()})(${JSON.stringify(token)})` : undefined };
   return JSON.parse(execFileSync('docker', ['exec', '-i', '-e', `BPANE_DISPLAY_CHECK_TASK=${JSON.stringify(task)}`,
     containerId, 'node', '--input-type=module', '-'], {
     input: remoteSource, encoding: 'utf8', timeout: 20000, maxBuffer: 8 * 1024 * 1024,
   }));
 }
-function x11Size() {
+function x11Size(): Size {
   const output = execFileSync('docker', ['exec', containerId, 'xrandr', '--current'], { encoding: 'utf8', timeout: 10000 });
   const match = output.match(/\bcurrent\s+(\d+)\s+x\s+(\d+)\b/);
   assert(match, 'Missing native X11 dimensions');
   return { width: Number(match[1]), height: Number(match[2]) };
 }
-function x11Pixels(width, height) {
+function x11Pixels(width: number, height: number): Buffer {
   assert(Number.isInteger(width) && Number.isInteger(height) && width >= 320 && width <= 3840 && height >= 200 && height <= 2160);
   const pixels = execFileSync('docker', ['exec', containerId, 'ffmpeg', '-hide_banner', '-loglevel', 'error',
     '-f', 'x11grab', '-draw_mouse', '0', '-video_size', `${width}x${height}`, '-i', ':99+0,0',
@@ -95,11 +152,11 @@ function x11Pixels(width, height) {
   assert.equal(pixels.length, width * height * 4);
   return pixels;
 }
-const stages = [], pageErrors = [], downloads = [], consoleErrors = [], httpErrors = [];
+const stages: Report['stages'] = [], pageErrors: string[] = [], downloads: string[] = [], consoleErrors: string[] = [], httpErrors: Report['httpErrors'] = [];
 const diagnostics = new ViewerDiagnostics();
-const report = { containerName, containerId, imageId: inspect.Image, image: inspect.Config.Image,
+const report: Report = { containerName, containerId, imageId: inspect.Image, image: inspect.Config.Image,
   viewerUrl, stages, pageErrors, downloads, consoleErrors, httpErrors };
-function observe(viewer, label) {
+function observe(viewer: Page, label: string): void {
   viewer.on('pageerror', error => pageErrors.push(`${label}: ${error.message}`));
   viewer.on('console', message => {
     if (message.type() === 'error') consoleErrors.push(`${label}: ${message.text().replace(/([?&](?:session_ticket|access_token|token)=)[^&\s]+/g, '$1[redacted]')}`);
@@ -114,29 +171,29 @@ function observe(viewer, label) {
       url: url.origin + url.pathname + (url.search ? '?[redacted]' : '') });
   });
 }
-async function newViewer(viewport = { width: 1440, height: 1000 }) {
-  const viewer = await browser.newPage({ viewport, deviceScaleFactor: 2 });
+async function newViewer(viewport = { width: 1440, height: 1000 }): Promise<Page> {
+  const viewer = await browser!.newPage({ viewport, deviceScaleFactor: 2 });
   await viewer.addInitScript(() => {
     window.__displayTransportCount = 0;
     const NativeTransport = window.WebTransport;
     window.WebTransport = class extends NativeTransport {
-      constructor(...args) { super(...args); window.__displayTransportCount++; }
+      constructor(...args: ConstructorParameters<typeof WebTransport>) { super(...args); window.__displayTransportCount++; }
     };
   });
   observe(viewer, page ? 'secondary' : 'primary');
   await diagnostics.observe(viewer, page ? 'secondary' : 'primary');
   return viewer;
 }
-async function ready(viewer = page) {
+async function ready(viewer: Page = page!): Promise<void> {
   await viewer.waitForFunction(() => {
     const session = window.browserpaneSession, stats = session?.getTileCacheStats();
     return session && document.querySelector('#status')?.textContent.startsWith('Connected')
-      && stats.qoiDecodes + stats.zstdDecodes > 0;
+      && stats!.qoiDecodes + stats!.zstdDecodes > 0; // `session &&` above: stats came from a present session
   }, undefined, { timeout: 45000 });
 }
-async function instrument(viewer = page) {
+async function instrument(viewer: Page = page!): Promise<void> {
   await viewer.evaluate(() => {
-    const session = window.browserpaneSession;
+    const session = window.browserpaneSession!;
     window.__displayOriginalSession = session;
     window.__displayOriginalTransportCount = window.__displayTransportCount;
     window.__displayResizeRequests = [];
@@ -147,26 +204,27 @@ async function instrument(viewer = page) {
     };
   });
 }
-async function state(viewer = page) {
+async function state(viewer: Page = page!): Promise<ViewerState> {
+  // `!` on lookups below: static elements of the viewer's own index.html; a missing one still throws.
   return viewer.evaluate(() => {
-    const canvas = document.querySelector('#screen canvas'), cursor = document.querySelectorAll('#screen canvas')[1];
-    const box = element => { const r = element.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; };
+    const canvas = document.querySelector<HTMLCanvasElement>('#screen canvas'), cursor = document.querySelectorAll('#screen canvas')[1];
+    const box = (element: Element) => { const r = element.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; };
     const session = window.browserpaneSession;
     if (!canvas || !cursor || !session) return { hasSurface: false, status: document.querySelector('#status')?.textContent,
       transportCount: window.__displayTransportCount, resizeRequests: window.__displayResizeRequests };
     return { display: session.getDisplayState(), physical: { width: canvas.width, height: canvas.height },
       preferred: session.surfaceRuntime.getContainerResizeDims(), canvas: box(canvas), cursor: box(cursor),
-      viewport: box(document.querySelector('#viewport')), screen: box(document.querySelector('#screen')),
-      resolution: document.querySelector('#resolution').value, density: document.querySelector('#density').value,
-      resolutionDisabled: document.querySelector('#resolution').disabled, densityDisabled: document.querySelector('#density').disabled,
-      summary: document.querySelector('#display-summary').textContent, renderer: session.getRenderDiagnostics(),
-      fullscreen: Boolean(document.fullscreenElement), fullscreenPressed: document.querySelector('#fullscreen').getAttribute('aria-pressed'),
+      viewport: box(document.querySelector('#viewport')!), screen: box(document.querySelector('#screen')!),
+      resolution: document.querySelector<HTMLSelectElement>('#resolution')!.value, density: document.querySelector<HTMLSelectElement>('#density')!.value,
+      resolutionDisabled: document.querySelector<HTMLSelectElement>('#resolution')!.disabled, densityDisabled: document.querySelector<HTMLSelectElement>('#density')!.disabled,
+      summary: document.querySelector('#display-summary')!.textContent, renderer: session.getRenderDiagnostics(),
+      fullscreen: Boolean(document.fullscreenElement), fullscreenPressed: document.querySelector('#fullscreen')!.getAttribute('aria-pressed'),
       sameSession: session === window.__displayOriginalSession,
       sameTransport: window.__displayTransportCount === window.__displayOriginalTransportCount,
       resizeRequests: window.__displayResizeRequests, dpr: devicePixelRatio };
-  });
+  }) as Promise<ViewerState>; // Not validated: see ViewerState for the surface-less reply.
 }
-function assertLayout(result) {
+function assertLayout(result: Pick<ViewerState, 'canvas' | 'viewport' | 'cursor' | 'screen' | 'physical'>): void {
   const { canvas: c, viewport: v, cursor, screen, physical: p } = result;
   assert(c.width > 0 && c.height > 0, 'Canvas is hidden');
   assert(Math.abs(c.width * p.height / p.width - c.height) < 0.06, 'Capture is stretched');
@@ -174,13 +232,13 @@ function assertLayout(result) {
     && c.y + c.height <= v.y + v.height + 0.05, 'Viewport crops part of the capture');
   assert(Math.abs(c.x + c.width / 2 - v.x - v.width / 2) < 0.05, 'Capture is not horizontally centered');
   assert(Math.abs(c.y + c.height / 2 - v.y - v.height / 2) < 0.05, 'Capture is not vertically centered');
-  for (const key of ['x', 'y', 'width', 'height']) {
+  for (const key of ['x', 'y', 'width', 'height'] as const) {
     assert(Math.abs(c[key] - cursor[key]) < 0.05, `Cursor ${key} disagrees with canvas`);
     assert(Math.abs(c[key] - screen[key]) < 0.05, `Screen ${key} disagrees with canvas`);
   }
 }
-async function geometry(width, height, viewer = page) {
-  let latest, native, chrome;
+async function geometry(width: number, height: number, viewer: Page = page!): Promise<SettledGeometry> {
+  let latest: ViewerState | undefined, native: Size | undefined, chrome: ChromeMetadata | undefined;
   for (let i = 0; i < 60; i++) {
     latest = await state(viewer);
     assert.notEqual(latest.hasSurface, false, `Viewer lost its rendering session during resize: ${JSON.stringify(latest)}`);
@@ -198,8 +256,8 @@ async function geometry(width, height, viewer = page) {
   report.geometryFailure = { expected: { width, height }, viewer: latest, native, chrome };
   assert.fail(`Physical/canvas geometry did not settle at ${width}×${height}: ${JSON.stringify(report.geometryFailure)}`);
 }
-function failureGeometry() {
-  const result = {};
+function failureGeometry(): FailureGeometry {
+  const result: FailureGeometry = {};
   // Only failure diagnostics: no extra CDP requests in successful polling, no
   // page activation, and no page content/URLs from the token-owned fixture.
   try {
@@ -208,25 +266,25 @@ function failureGeometry() {
     const match = output.match(/\bcurrent\s+(\d+)\s+x\s+(\d+)\b/);
     result.native = match ? { width: Number(match[1]), height: Number(match[2]) } : null;
     result.xrandr = output.slice(0, 16384);
-  } catch (error) { result.xrandrError = ViewerDiagnostics.redact(error.message); }
+  } catch (error) { result.xrandrError = ViewerDiagnostics.redact(error instanceof Error ? error.message : undefined); }
   if (targetId) {
     try { result.chrome = remote('geometry-metadata'); }
-    catch (error) { result.chromeError = ViewerDiagnostics.redact(error.message); }
+    catch (error) { result.chromeError = ViewerDiagnostics.redact(error instanceof Error ? error.message : undefined); }
   }
   return result;
 }
-async function viewerPixels(viewer = page) {
+async function viewerPixels(viewer: Page = page!) {
   return viewer.evaluate(async () => {
-    await window.browserpaneSession.tileCompositor.tileBatchSequencer.flush();
-    const canvas = document.querySelector('#screen canvas'), { width, height } = canvas;
+    await window.browserpaneSession!.tileCompositor.tileBatchSequencer.flush();
+    const canvas = document.querySelector<HTMLCanvasElement>('#screen canvas')!, { width, height } = canvas;
     const gl = canvas.getContext('webgl2');
-    let pixels;
+    let pixels: Uint8Array | Uint8ClampedArray;
     if (gl) {
       const bottomUp = new Uint8Array(width * height * 4); pixels = new Uint8Array(bottomUp.length);
       gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, bottomUp);
       for (let y = 0; y < height; y++) pixels.set(bottomUp.subarray((height - y - 1) * width * 4, (height - y) * width * 4), y * width * 4);
-    } else pixels = canvas.getContext('2d').getImageData(0, 0, width, height).data;
-    const markerRows = [];
+    } else pixels = canvas.getContext('2d')!.getImageData(0, 0, width, height).data;
+    const markerRows: number[] = [];
     for (let y = 0; y < height; y++) {
       const i = (y * width + 8) * 4;
       if (pixels[i] === 207 && pixels[i + 1] === 22 && pixels[i + 2] === 206) markerRows.push(y);
@@ -236,10 +294,11 @@ async function viewerPixels(viewer = page) {
     return { width, height, data: btoa(binary), markerTop: markerRows[0], markerHeight: markerRows.length };
   });
 }
-async function pixelCheckpoint(name, viewer = page, saveRaw = false) {
-  remote('eval', () => { document.activeElement?.blur(); return true; });
+async function pixelCheckpoint(name: string, viewer: Page = page!, saveRaw = false): Promise<Checkpoint> {
+  // The owned fixture document contains HTML elements only, so its active element can blur.
+  remote('eval', () => { (document.activeElement as HTMLElement | null)?.blur(); return true; });
   await delay(450);
-  let result;
+  let result: Checkpoint | undefined;
   for (let attempt = 0; attempt < 8; attempt++) {
     const before = await viewerPixels(viewer), size = x11Size();
     assert.deepEqual({ width: before.width, height: before.height }, size, 'Pixel oracle cannot compare a cropped subrectangle');
@@ -269,27 +328,28 @@ async function pixelCheckpoint(name, viewer = page, saveRaw = false) {
   assertLayout(result.state);
   return result;
 }
-async function pointerCheck(viewer = page) {
+async function pointerCheck(viewer: Page = page!): Promise<Point | null | undefined> {
   const frame = await viewerPixels(viewer), s = await state(viewer);
   assert.equal(frame.markerHeight, 24, 'Fixture origin is not visible');
   const x = frame.width - 24, y = frame.height - 30;
   remote('eval', () => { window.__displayPointer = null; return true; });
   await viewer.mouse.move(s.canvas.x + (x + 0.25) * s.canvas.width / frame.width,
     s.canvas.y + (y + 0.25) * s.canvas.height / frame.height);
-  let pointer;
+  // markerHeight === 24 was asserted above, so a first marker row (markerTop) exists.
+  let pointer: Point | null | undefined;
   for (let i = 0; i < 20; i++) {
     pointer = remote('eval', () => window.__displayPointer);
-    if (pointer?.x === x && pointer?.y === y - frame.markerTop) break;
+    if (pointer?.x === x && pointer?.y === y - frame.markerTop!) break;
     await delay(100);
   }
-  assert.deepEqual(pointer, { x, y: y - frame.markerTop }, 'Fitted/density input coordinates are inaccurate');
+  assert.deepEqual(pointer, { x, y: y - frame.markerTop! }, 'Fitted/density input coordinates are inaccurate');
   return pointer;
 }
-async function controlsReachable(viewer = page) {
+async function controlsReachable(viewer: Page = page!): Promise<Record<string, boolean>> {
   return viewer.evaluate(() => {
-    const results = {};
+    const results: Record<string, boolean> = {};
     for (const id of ['resolution', 'density', 'fullscreen']) {
-      const el = document.getElementById(id), r = el.getBoundingClientRect();
+      const el = document.getElementById(id)!, r = el.getBoundingClientRect();
       const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
       results[id] = r.width > 0 && r.height > 0 && r.x >= 0 && r.y >= 0
         && r.right <= innerWidth && r.bottom <= innerHeight && (hit === el || el.contains(hit));
@@ -297,7 +357,7 @@ async function controlsReachable(viewer = page) {
     return results;
   });
 }
-let failure;
+let failure: unknown;
 try {
   assert.equal((await fetch('http://localhost:18090/healthz', { signal: AbortSignal.timeout(5000) })).status, 200);
   const app = await fetch(new URL('app.js', viewerUrl)).then(r => r.arrayBuffer());
@@ -307,7 +367,7 @@ try {
     document.title = 'DISPOSABLE display-controls qualification';
     document.body.style.cssText = 'margin:0;font:18px monospace;background:#eef2f8;color:#142437;overflow:hidden';
     document.body.innerHTML = '<div style="position:fixed;top:0;left:0;right:0;height:24px;background:rgb(207,22,206);padding-left:24px;color:white">DISPLAY FIXTURE</div><main style="padding:42px 24px"><h1>Sharp captured pixels</h1><input id="test-input" style="font:18px monospace;width:340px"/><p>0123456789 · ABCDEFGH · fixed capture, fitted viewer</p><div style="height:180px;background:repeating-linear-gradient(135deg,#3d698d 0 8px,#cfe6fa 8px 16px);border:3px solid #12263b"></div></main><div style="position:fixed;bottom:0;left:0;right:0;height:20px;background:#184a38;color:white;padding-left:24px">BOTTOM EDGE · NO CROPPING</div><button id="input-cover" style="position:fixed;inset:24px 0 20px;opacity:.95;font:24px monospace">Click once to focus the owned test input</button>';
-    document.querySelector('#input-cover').onclick = () => { document.querySelector('#input-cover').remove(); document.querySelector('#test-input').focus(); };
+    document.querySelector<HTMLElement>('#input-cover')!.onclick = () => { document.querySelector('#input-cover')!.remove(); document.querySelector<HTMLElement>('#test-input')!.focus(); };
     document.addEventListener('pointermove', event => { window.__displayPointer = { x: event.clientX, y: event.clientY }; });
     window.__displayKeys = 0;
     document.addEventListener('keydown', () => { window.__displayKeys++; });
@@ -333,9 +393,9 @@ try {
   await page.locator('#screen canvas').first().click({ position: { x: 350, y: 300 } });
   const inputText = `display-input-${token.slice(0, 8)}`;
   await page.keyboard.type(inputText, { delay: 15 });
-  let input;
+  let input: string | undefined;
   for (let i = 0; i < 20; i++) {
-    input = remote('eval', () => document.querySelector('#test-input').value);
+    input = remote('eval', () => document.querySelector<HTMLInputElement>('#test-input')!.value);
     if (input === inputText) break;
     await delay(100);
   }
@@ -348,7 +408,7 @@ try {
   await page.screenshot({ path: `${outputDir}/display-controls-1280.png` });
   await delay(1900); // Initial connection retry timers must not contaminate density request counts.
   await page.evaluate(() => { window.__displayResizeRequests = []; });
-  for (const [density, scale] of [['1', 1], ['1.25', 1.25], ['1.5', 1.5], ['2', 2], ['native', 2]]) {
+  for (const [density, scale] of [['1', 1], ['1.25', 1.25], ['1.5', 1.5], ['2', 2], ['native', 2]] as const) {
     await page.locator('#density').selectOption(density); await delay(250);
     const s = await geometry(1280, 720);
     assert.equal(s.display.captureScale, scale); assert(s.sameSession && s.sameTransport, 'Density change reconnected the viewer');
@@ -357,8 +417,8 @@ try {
     stages.push({ name: `density-${density}`, state: s, pointer: await pointerCheck() });
   }
 
-  const keysBefore = remote('eval', () => ({ keys: window.__displayKeys, input: document.querySelector('#test-input').value, url: location.href }));
-  await page.locator('#density').evaluate(select => {
+  const keysBefore = remote('eval', () => ({ keys: window.__displayKeys, input: document.querySelector<HTMLInputElement>('#test-input')!.value, url: location.href }));
+  await page.locator('#density').evaluate((select: HTMLSelectElement) => {
     window.__displaySelectKeys = [];
     select.addEventListener('keydown', event => window.__displaySelectKeys.push({ key: event.key, trusted: event.isTrusted }));
   });
@@ -367,7 +427,7 @@ try {
   await page.keyboard.press('ArrowUp'); await page.keyboard.press('Tab');
   const selectKeys = await page.evaluate(() => window.__displaySelectKeys);
   assert(selectKeys.some(event => event.key === 'ArrowUp' && event.trusted), 'Focused select did not receive trusted keyboard input');
-  assert.deepEqual(remote('eval', () => ({ keys: window.__displayKeys, input: document.querySelector('#test-input').value, url: location.href })),
+  assert.deepEqual(remote('eval', () => ({ keys: window.__displayKeys, input: document.querySelector<HTMLInputElement>('#test-input')!.value, url: location.href })),
     keysBefore, 'Keyboard-only density selection leaked input into the shared browser');
   // Native macOS headless select menus also retain their value in an isolated
   // plain-select control. This proves keyboard isolation, not native popup UX.
@@ -377,14 +437,14 @@ try {
   // Higher host limits do not imply a qualified viewer preset: 4K snapshots
   // overloaded bounded gateway egress during qualification. Repeatedly test
   // the exposed desktop sizes instead of silently retrying a lost connection.
-  for (let cycle = 1; cycle <= 3; cycle++) for (const [width, height] of [[800, 600], [1280, 720], [1920, 1080]]) {
+  for (let cycle = 1; cycle <= 3; cycle++) for (const [width, height] of [[800, 600], [1280, 720], [1920, 1080]] as const) {
     const before = await page.evaluate(() => {
-      const cache = window.browserpaneSession.getTileCacheStats(); return cache.qoiDecodes + cache.zstdDecodes;
+      const cache = window.browserpaneSession!.getTileCacheStats(); return cache.qoiDecodes + cache.zstdDecodes;
     });
     await page.locator('#resolution').selectOption(`${width}x${height}`);
     const s = await geometry(width, height);
     await page.waitForFunction(({ width, height, before }) => {
-      const session = window.browserpaneSession, grid = session.tileCompositor.getGridConfig(), cache = session.getTileCacheStats();
+      const session = window.browserpaneSession!, grid = session.tileCompositor.getGridConfig(), cache = session.getTileCacheStats();
       return grid?.screenW === width && grid.screenH === height && cache.qoiDecodes + cache.zstdDecodes > before;
     }, { width, height, before }, { timeout: 45000 });
     assert(s.sameSession && s.sameTransport, 'Manual large preset reconnected the viewer');
@@ -403,12 +463,12 @@ try {
   // The element switches before the asynchronous fullscreenchange event has
   // updated the accessible button state. Wait for both observable contracts.
   await page.waitForFunction(() => Boolean(document.fullscreenElement)
-    && document.querySelector('#fullscreen').getAttribute('aria-pressed') === 'true');
+    && document.querySelector('#fullscreen')!.getAttribute('aria-pressed') === 'true');
   assert.deepEqual(await controlsReachable(), { resolution: true, density: true, fullscreen: true });
   assert.equal(await page.locator('#fullscreen').getAttribute('aria-pressed'), 'true');
   await page.locator('#fullscreen').click();
   await page.waitForFunction(() => !document.fullscreenElement
-    && document.querySelector('#fullscreen').getAttribute('aria-pressed') === 'false');
+    && document.querySelector('#fullscreen')!.getAttribute('aria-pressed') === 'false');
   assert.equal(await page.locator('#fullscreen').getAttribute('aria-pressed'), 'false');
   stages.push({ name: 'fullscreen', controlsReachable: true, exited: true });
 
@@ -426,7 +486,7 @@ try {
 
   secondPage = await newViewer({ width: 1024, height: 800 });
   await secondPage.goto(viewerUrl); await ready(secondPage); await instrument(secondPage);
-  await secondPage.waitForFunction(() => window.browserpaneSession.getDisplayState().resolutionLocked);
+  await secondPage.waitForFunction(() => window.browserpaneSession!.getDisplayState().resolutionLocked);
   assert.equal(await secondPage.locator('#resolution').isDisabled(), true);
   assert.equal(await secondPage.locator('#density').isEnabled(), true, 'Secondary viewer cannot adjust local density');
   const beforeSecond = await state();
@@ -448,21 +508,21 @@ try {
   assert.deepEqual(locked.preferred, preferred, 'Locked viewer did not retain its latest viewport-derived owner preference');
   await secondPage.evaluate(() => { window.__displayResizeRequests = []; });
   await page.close(); page = null;
-  await secondPage.waitForFunction(() => !window.browserpaneSession.getDisplayState().resolutionLocked, undefined, { timeout: 30000 });
+  await secondPage.waitForFunction(() => !window.browserpaneSession!.getDisplayState().resolutionLocked, undefined, { timeout: 30000 });
   await geometry(preferred.width, preferred.height, secondPage); await delay(500);
   const promoted = await state(secondPage);
   assert.deepEqual(promoted.resizeRequests, [preferred], 'Promotion must request the latest preference exactly once');
   assert(promoted.sameSession && promoted.sameTransport, 'Ownership promotion reconnected the surviving viewer');
   await pixelCheckpoint('promoted-owner', secondPage);
   stages.push({ name: 'ownership-promotion', locked, preferred, promoted });
-  assert.equal(remote('eval', () => document.querySelector('#test-input').value), inputText, 'Display changes lost remote browser state');
+  assert.equal(remote('eval', () => document.querySelector<HTMLInputElement>('#test-input')!.value), inputText, 'Display changes lost remote browser state');
   report.chromeAfter = remote('metadata');
   assert.equal(report.chromeAfter.browserProcess.id, chrome.browserProcess.id, 'Display controls restarted shared Chromium');
   assert.deepEqual(pageErrors, [], 'Viewer JavaScript errors occurred');
   assert.deepEqual(downloads, [], 'Display interaction triggered downloads');
   report.passed = true;
 } catch (error) {
-  failure = error; report.passed = false; report.error = error.stack ?? String(error);
+  failure = error; report.passed = false; report.error = error instanceof Error ? error.stack ?? String(error) : String(error);
   report.failureGeometry = failureGeometry();
   const active = secondPage && !secondPage.isClosed() ? secondPage : page;
   if (active && !active.isClosed()) {
