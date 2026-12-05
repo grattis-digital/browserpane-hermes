@@ -1,6 +1,7 @@
 import { BpaneSession } from '../upstream/code/web/bpane-client/js/bpane.js';
 import { DisplayController } from './display-controller.js';
 import { EnhancementController } from './enhancement/enhancement-controller.js';
+import { ReconnectPolicy } from './reconnect-policy.js';
 
 const screen = document.querySelector<HTMLElement>('#screen')!;
 const status = document.querySelector<HTMLElement>('#status')!;
@@ -16,11 +17,12 @@ let session: BpaneSession | null = null;
 let desired = true;
 let generation = 0;
 let retry: ReturnType<typeof setTimeout> | undefined;
+const pacing = new ReconnectPolicy();
 
 function reconnect(current: number): void {
   if (!desired || current !== generation) return;
   clearTimeout(retry);
-  retry = setTimeout(() => { void attach(); }, 2000);
+  retry = setTimeout(() => { void attach(); }, pacing.nextDelay(performance.now()));
 }
 
 async function attach(): Promise<void> {
@@ -54,7 +56,10 @@ async function attach(): Promise<void> {
       renderBackend: 'auto', scrollCopy: true,
       audio: true, clipboard: true, fileTransfer: true,
       onDisplayStateChange: (state) => { if (current === generation) display.onDisplayStateChange(state); },
-      onConnect: () => { if (current === generation) status.textContent = 'Connected · shared with Hermes'; },
+      onConnect: () => {
+        if (current !== generation) return;
+        pacing.connected(performance.now()); status.textContent = 'Connected · shared with Hermes';
+      },
       onDisconnect: () => {
         if (current === generation) {
           session = null; display.attach(null);
@@ -77,7 +82,7 @@ async function attach(): Promise<void> {
   }
 }
 
-connect.addEventListener('click', () => { desired = true; void attach(); });
+connect.addEventListener('click', () => { desired = true; pacing.reset(); void attach(); });
 disconnect.addEventListener('click', () => {
   desired = false; ++generation; clearTimeout(retry);
   session?.disconnect(); session = null;
@@ -95,7 +100,14 @@ document.addEventListener('fullscreenchange', () => {
   fullscreen.textContent = active ? 'Exit full screen' : 'Full screen';
   fullscreen.setAttribute('aria-pressed', String(active));
 });
-window.addEventListener('beforeunload', () => {
-  desired = false; enhancement.destroy(); display.destroy(); session?.disconnect();
+// pagehide, not beforeunload: a link that turns into a download (Source) fires
+// beforeunload and then leaves this page in place, which must stay connected.
+window.addEventListener('pagehide', () => {
+  desired = false; ++generation; clearTimeout(retry);
+  enhancement.destroy(); display.destroy(); session?.disconnect();
 });
+// A page restored from the back/forward cache has destroyed controllers; start clean.
+window.addEventListener('pageshow', (event) => { if (event.persisted) location.reload(); });
+// Connectivity returned: retry now instead of waiting out the current backoff step.
+window.addEventListener('online', () => { if (desired && !session) { pacing.reset(); void attach(); } });
 void attach();

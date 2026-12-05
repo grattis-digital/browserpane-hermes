@@ -10,10 +10,11 @@
   "scripts": {
     "postinstall": "node scripts/playwright-patch/apply.ts",
     "check:playwright": "node scripts/playwright-patch/apply.ts --check",
-    "build": "npm run check:enhancement && node scripts/build.ts && npm run build:server",
+    "build": "npm run check:enhancement && npm run check:client && node scripts/build.ts && npm run build:server",
     "build:server": "tsc -p server/tsconfig.json && node scripts/build-server-hooks.ts",
     "check": "tsc -p tsconfig.json",
     "check:enhancement": "tsc -p client/enhancement/tsconfig.json",
+    "check:client": "tsc -p client/tsconfig.json",
     "test:enhancement": "node --test test/smart-upscale-*.test.ts && node scripts/check-smart-upscale.ts",
     "test": "node --test test/*.test.ts",
     "test:client": "node scripts/test-client.ts",

@@ -1,0 +1,9 @@
+{
+  // Viewer shell (app, display controls, reconnect pacing). It imports the generated
+  // upstream client, which is written for upstream's own compiler flags, so the two
+  // options upstream does not use are off here. client/enhancement keeps its own
+  // stricter project. Needs upstream/ (scripts/fetch-upstream.sh).
+  "extends": "./enhancement/tsconfig.json",
+  "compilerOptions": { "exactOptionalPropertyTypes": false, "noUncheckedIndexedAccess": false },
+  "include": ["*.ts"]
+}
