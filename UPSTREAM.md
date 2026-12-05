@@ -108,6 +108,15 @@ existing `typescript@5.9.3`; none of them is installed in the runtime image.
 The runtime image runs `tsc`-compiled JavaScript; tests and host tooling use
 Node's built-in type stripping (Node 22.18 or newer) and no transpiling runner.
 
+The experimental native code under `native/` is Rust, replacing this fork's own
+earlier C sources; no upstream C was involved. Its crates are exactly pinned with
+committed lock files and fetched from crates.io at image build time, not vendored:
+`bindgen` 0.73.2 (BSD-3-Clause, build-time only) for the Xorg module, `libc`
+0.2.191, `x11` 2.21.0 and `xcb` 1.7.1 for the probes, and `ash` 0.38.0 for the
+Vulkan consumer (all MIT or MIT/Apache-2.0). The per-crate notes are in
+`native/gpu-dummy/README.md` and `native/vulkan-lease/README.md`. None of them is
+linked into the product browser image. The default-off Chromium overlay stays C++.
+
 The fork preserves upstream Git history. Removed enterprise components are not
 part of the current tree or runtime bundle. Historical private rollout artifacts
 from the development machine are not included in this repository.

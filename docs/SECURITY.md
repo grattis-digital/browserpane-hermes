@@ -301,7 +301,10 @@ a Rust module shell that calls Xorg, glamor, libdrm, GBM and EGL through
 build time, but Rust does not make Xorg, that FFI boundary, Mesa or kernel
 drivers memory-safe, and a Rust panic aborts the X server. The module's build
 stage downloads the locked bindgen crates and runs their build scripts; they are
-build-time inputs to trust, not linked into the module. The isolated Pi 4
+build-time inputs to trust, not linked into the module. The test clients and
+the Vulkan consumer are Rust too; their stages fetch the exactly pinned, locked
+`libc`, `x11`, `xcb` and `ash` crates from crates.io, and those are linked into
+the lab binaries. None of these crates is part of the product image. The isolated Pi 4
 synthetic display gate passed with the previous C adapter; the Rust module has
 run only in the software fixture and has not been executed on GPU hardware.
 Chromium and viewer execution are not qualified. Never attach an existing browser,
