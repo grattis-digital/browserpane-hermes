@@ -13,16 +13,21 @@ import { PaneSession } from './session.ts';
 import { CompactMcpHttpServer } from './http-server.ts';
 import { PaneMetrics } from './metrics.ts';
 
+export type CompactRuntimeOptions = {
+  readonly endpoint?: string; readonly host?: string; readonly port?: number; readonly allowedHosts?: readonly string[];
+  readonly downloadDirectory?: string; readonly sharedDirectory?: string; readonly maxTabs?: number;
+};
+
 export class CompactRuntime {
-  #http;
-  #browser;
-  #executor;
-  constructor(http, browser, executor) { this.#http = http; this.#browser = browser; this.#executor = executor; }
+  readonly #http: CompactMcpHttpServer;
+  readonly #browser: SharedBrowser;
+  readonly #executor: SerialExecutor;
+  constructor(http: CompactMcpHttpServer, browser: SharedBrowser, executor: SerialExecutor) { this.#http = http; this.#browser = browser; this.#executor = executor; }
 
   static async create({ endpoint = 'http://127.0.0.1:9222', host = '0.0.0.0', port = 8931,
     allowedHosts = ['browserpane:8931', 'localhost:8931', '127.0.0.1:8931'],
     downloadDirectory = '/shared/downloads', sharedDirectory = '/shared',
-    maxTabs = Number(process.env.BPANE_MCP_MAX_TABS ?? 1) } = {}) {
+    maxTabs = Number(process.env.BPANE_MCP_MAX_TABS ?? 1) }: CompactRuntimeOptions = {}): Promise<CompactRuntime> {
     if (!Number.isSafeInteger(maxTabs) || maxTabs < 1 || maxTabs > 16) {
       throw new Error('BPANE_MCP_MAX_TABS must be an integer from 1 to 16.');
     }
@@ -45,8 +50,8 @@ export class CompactRuntime {
     return new CompactRuntime(http, browser, executor);
   }
 
-  async start() { return this.#http.start(); }
-  async close() {
+  async start(): ReturnType<CompactMcpHttpServer['start']> { return this.#http.start(); }
+  async close(): Promise<void> {
     await this.#http.close();
     this.#executor.close();
     await this.#browser.disconnect();

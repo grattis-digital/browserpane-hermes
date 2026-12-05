@@ -1,9 +1,12 @@
 import { PaneError } from './errors.ts';
 import { ObservationRefs } from './observation-refs.ts';
+import type { PaneObservations, PaneTab, ToolTrace } from './contract-types.ts';
+import type { ObservationView } from './observation-types.ts';
+import type { PaneViewArgs } from './tool-types.ts';
 
 /** Browser capture and immutable-state projection, without session/lease ownership. */
 export class ObservationCapture {
-  static async run(tab, options, trace, observations) {
+  static async run(tab: PaneTab, options: PaneViewArgs, trace: ToolTrace | undefined, observations: PaneObservations): Promise<ObservationView> {
     if (options.state) {
       const source = observations.source(options.state);
       if (!source || source.tab !== tab.id) throw new PaneError('STALE_STATE', 'Observation state expired or belongs to another tab.');

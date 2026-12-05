@@ -9,7 +9,7 @@ import { GpuCaptureHealth } from './gpu-capture-health.ts';
 const { base, origin, gatewayUrl } = RuntimeSettings.fromEnvironment(process.env);
 const admin = new GatewayAdmin({ gatewayUrl, certHashUrl: `${base}/cert-hash` });
 const captureHealth = new GpuCaptureHealth();
-const files = new Map([
+const files = new Map<string, readonly [path: string, type: string]>([
   ['/', ['/app/dist/index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['/app/dist/app.js', 'text/javascript; charset=utf-8']],
   ['/audio-worklet.js', ['/app/dist/audio-worklet.js', 'text/javascript; charset=utf-8']],
@@ -22,7 +22,7 @@ const server = createServer(async (request, response) => {
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('Content-Security-Policy', `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${new URL(gatewayUrl).origin}; img-src 'self' blob: data:; worker-src 'self' blob:; frame-ancestors 'self'`);
   let url;
-  try { url = new URL(request.url, 'http://local'); }
+  try { url = new URL(request.url ?? '', 'http://local'); }
   catch { response.writeHead(400).end(); return; }
   if (base && url.pathname === base) {
     response.writeHead(308, { Location: `${base}/` }).end(); return;
@@ -38,7 +38,7 @@ const server = createServer(async (request, response) => {
       response.setHeader('Content-Type', 'application/json');
       response.end(JSON.stringify(result));
     } catch (error) {
-      console.error(error.message);
+      console.error(error instanceof Error ? error.message : String(error));
       response.writeHead(503).end('Browser gateway is starting; please reconnect');
     }
     return;
@@ -63,7 +63,7 @@ const server = createServer(async (request, response) => {
     } catch { response.writeHead(503).end('starting'); }
     return;
   }
-  const file = files.get(path);
+  const file = path === null ? undefined : files.get(path);
   if (!file) { response.writeHead(404).end(); return; }
   response.setHeader('Content-Type', file[1]);
   if (path === '/source') response.setHeader('Content-Disposition', 'attachment; filename="browserpane-hermes-source.tar.gz"');

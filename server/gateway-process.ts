@@ -1,4 +1,4 @@
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { mkdir, rm } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { RuntimeSettings } from './runtime-settings.ts';
@@ -7,7 +7,7 @@ import { RuntimeSettings } from './runtime-settings.ts';
 // Refresh the gateway (not Chromium) every 7 days, before the 10-day cert expires.
 const directory = '/tmp/bpane/gateway';
 const gatewayUrl = new URL(RuntimeSettings.fromEnvironment(process.env).gatewayUrl);
-let child;
+let child: ChildProcess | undefined;
 let stopping = false;
 let rotation = false;
 const rotate = () => { rotation = true; child?.kill('SIGTERM'); };
@@ -25,15 +25,15 @@ while (!stopping) {
     '--cert', `${directory}/cert.pem`, '--key', `${directory}/key.pem`,
     '--port', '4433', '--bind', '0.0.0.0', '--api-port', '8932', '--api-bind', '127.0.0.1',
     '--public-gateway-url', gatewayUrl.href,
-    '--agent-socket', process.env.BPANE_SOCKET_PATH,
+    '--agent-socket', String(process.env.BPANE_SOCKET_PATH), // spawn applied the same coercion to an unset value
     '--runtime-backend', 'static_single', '--runtime-cdp-endpoint', 'http://127.0.0.1:9222',
     '--runtime-idle-timeout-secs', '3153600000', '--token-file', `${directory}/token`,
   ], { stdio: 'inherit', env: { ...process.env, RUST_LOG: 'warn' } });
   rotation = false;
   const timer = setTimeout(rotate, 7 * 24 * 60 * 60 * 1000);
-  const code = await new Promise((resolve, reject) => {
-    child.once('exit', resolve);
-    child.once('error', reject);
+  const code = await new Promise<number | null>((resolve, reject) => {
+    child!.once('exit', resolve); // assigned by spawn above
+    child!.once('error', reject);
   });
   clearTimeout(timer);
   if (!stopping && !rotation) throw new Error(`Gateway exited unexpectedly (${code})`);

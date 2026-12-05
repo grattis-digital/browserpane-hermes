@@ -1,20 +1,27 @@
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { TabState } from './tab-state.ts';
+import type { Browser, BrowserContext, Page } from 'playwright-core';
 import { PaneError } from './errors.ts';
+import type { DownloadForwarder, PaneBrowser, TabAnchor } from './contract-types.ts';
+import type { TabRecord } from './tool-types.ts';
 
-export class SharedBrowser {
-  #browser;
-  #context;
-  #tabs = new Map();
+/** The parts of the CDP connection and its shared context that this class drives. */
+export type BrowserLink = Pick<Browser, 'isConnected' | 'close'>;
+export type SharedContext = Pick<BrowserContext, 'on' | 'off' | 'pages' | 'newCDPSession' | 'newPage'>;
+
+export class SharedBrowser implements PaneBrowser {
+  readonly #browser: BrowserLink;
+  readonly #context: SharedContext;
+  readonly #tabs = new Map<string, TabState>();
   #counter = 0;
   #popupVersion = 0;
-  #forward;
-  #directory;
-  #pageHandler;
-  #defaultTab;
-  #maxTabs;
+  readonly #forward: DownloadForwarder;
+  readonly #directory: string;
+  #pageHandler: ((page: Page) => void) | undefined;
+  #defaultTab: string | undefined;
+  readonly #maxTabs: number;
 
-  constructor(browser, context, forwardDownload, downloadDirectory, maxTabs = 1) {
+  constructor(browser: BrowserLink, context: SharedContext, forwardDownload: DownloadForwarder, downloadDirectory: string, maxTabs = 1) {
     if (!Number.isSafeInteger(maxTabs) || maxTabs < 1 || maxTabs > 16) {
       throw new PaneError('INVALID_CONFIG', 'Maximum shared tabs must be an integer from 1 to 16.');
     }
@@ -23,13 +30,13 @@ export class SharedBrowser {
     this.#maxTabs = maxTabs;
   }
 
-  start() {
+  start(): void {
     this.#pageHandler = page => { this.#popupVersion++; this.#register(page); };
     this.#context.on('page', this.#pageHandler);
     for (const page of this.#context.pages()) this.#register(page);
   }
 
-  #register(page) {
+  #register(page: Page): TabState | undefined {
     for (const tab of this.#tabs.values()) if (tab.page === page) return tab;
     if (page.isClosed() || this.#tabs.size >= 64) return undefined;
     const tab = new TabState(`t${++this.#counter}`, page);
@@ -39,11 +46,11 @@ export class SharedBrowser {
     return tab;
   }
 
-  get popupVersion() { return this.#popupVersion; }
-  get connected() { return this.#browser.isConnected(); }
+  get popupVersion(): number { return this.#popupVersion; }
+  get connected(): boolean { return this.#browser.isConnected(); }
 
-  #default() {
-    const current = this.#tabs.get(this.#defaultTab);
+  #default(): TabState | undefined {
+    const current = this.#defaultTab === undefined ? undefined : this.#tabs.get(this.#defaultTab);
     if (current && !current.page.isClosed()) return current;
     const tabs = [...this.#tabs.values()].filter(tab => !tab.page.isClosed());
     // Prefer a web/new-tab page to extension or DevTools UI on first selection.
@@ -53,7 +60,7 @@ export class SharedBrowser {
     return tab;
   }
 
-  tab(id) {
+  tab(id?: string): TabState {
     this.#assertConnected();
     const tab = id === undefined ? this.#default() : this.#tabs.get(id);
     if (id === undefined && !tab) throw new PaneError('NO_TAB', 'No open shared tab. Call pane_tabs for a lease, then explicitly create one with pane_act new.');
@@ -61,14 +68,14 @@ export class SharedBrowser {
     return tab;
   }
 
-  async list() {
+  async list(): Promise<TabRecord[]> {
     this.#assertConnected();
     const records = await Promise.all([...this.#tabs.values()].map(async tab => ({ tab, title: await this.#title(tab) })));
     this.#assertConnected();
     // Reconcile after all title requests: a close can happen during any await.
     // Select/mark the surviving default now, not the one from before the await.
     const defaultTab = this.#default();
-    return records.filter(({ tab, title }) => title !== undefined && !tab.page.isClosed()).map(({ tab, title }) => ({
+    return records.filter((record): record is { tab: TabState; title: string } => record.title !== undefined && !record.tab.page.isClosed()).map(({ tab, title }) => ({
       tab: tab.id, url: tab.page.url().slice(0, 4096),
       title,
       ...(tab === defaultTab ? { default: true } : {}),
@@ -76,11 +83,11 @@ export class SharedBrowser {
     }));
   }
 
-  #assertConnected() {
+  #assertConnected(): void {
     if (!this.connected) throw new PaneError('DISCONNECTED', 'Browser disconnected. Reconnect after service recovery.');
   }
 
-  async #title(tab) {
+  async #title(tab: TabState): Promise<string | undefined> {
     if (tab.page.isClosed()) return undefined;
     try { return tab.dialog ? '' : (await tab.page.title()).slice(0, 300); }
     catch (error) {
@@ -92,7 +99,7 @@ export class SharedBrowser {
     }
   }
 
-  assertCanCreate(anchor) {
+  assertCanCreate(anchor?: TabAnchor): void {
     this.#assertConnected();
     const pages = this.#context.pages().filter(page => !page.isClosed());
     if (pages.length && !anchor) throw new PaneError('TAB_REQUIRED', 'Observe an existing tab and supply its tab and latest view to open a tab beside it.');
@@ -100,7 +107,7 @@ export class SharedBrowser {
     if (pages.length >= this.#maxTabs) throw new PaneError('TAB_LIMIT', `Shared browser has ${pages.length} tabs; limit is ${this.#maxTabs}. Reuse or explicitly close a tab before creating another.`);
   }
 
-  async #windowId(page) {
+  async #windowId(page: Page): Promise<number> {
     const session = await this.#context.newCDPSession(page);
     try {
       const { windowId } = await session.send('Browser.getWindowForTarget');
@@ -110,7 +117,7 @@ export class SharedBrowser {
     finally { await session.detach(); }
   }
 
-  async create(anchor) {
+  async create(anchor?: TabAnchor): Promise<TabState> {
     this.assertCanCreate(anchor);
     const windowId = anchor ? await this.#windowId(anchor.page) : undefined;
     if (anchor) await anchor.page.bringToFront();
@@ -131,13 +138,13 @@ export class SharedBrowser {
     return tab;
   }
 
-  async closeTab(tab) {
+  async closeTab(tab: TabAnchor): Promise<void> {
     if (this.#context.pages().length <= 1) throw new PaneError('LAST_TAB', 'Keep the last shared browser tab open.');
     await tab.page.close({ runBeforeUnload: true });
   }
 
-  async disconnect() {
-    this.#context.off('page', this.#pageHandler);
+  async disconnect(): Promise<void> {
+    this.#context.off('page', this.#pageHandler!); // start() installed it; the runtime calls both
     for (const tab of this.#tabs.values()) tab.detach();
     this.#tabs.clear();
     // The pinned connectOverCDP adapter closes its connection, not Chromium.

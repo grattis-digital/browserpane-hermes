@@ -1,12 +1,16 @@
 import { PaneError } from './errors.ts';
+import type { PaneBrowser, PaneSteps, PaneTab, PaneUploads, StepGuards } from './contract-types.ts';
+import type { ActionStep, WaitCondition } from './tool-types.ts';
 
-export class ActionSteps {
-  #browser;
-  #uploads;
-  constructor(browser, uploads) { this.#browser = browser; this.#uploads = uploads; }
+export class ActionSteps implements PaneSteps {
+  readonly #browser: Pick<PaneBrowser, 'popupVersion' | 'closeTab'>;
+  readonly #uploads: PaneUploads;
+  constructor(browser: Pick<PaneBrowser, 'popupVersion' | 'closeTab'>, uploads: PaneUploads) { this.#browser = browser; this.#uploads = uploads; }
 
-  async perform(tab, step, guards, timeout, signal) {
-    const handle = step.ref ? guards.get(step.ref).handle : undefined;
+  async perform(tab: PaneTab, step: ActionStep, guards: StepGuards, timeout: number, signal?: AbortSignal): Promise<void> {
+    // Bangs in this method: ActionRunner pins a guard for every ref of the batch before input starts, and every
+    // element op below has a validated `ref`, so `handle` is that guard's element.
+    const handle = step.ref ? guards.get(step.ref)!.handle : undefined;
     const options = { timeout };
     const document = tab.document, mutation = tab.mutation, popup = this.#browser.popupVersion;
     const ready = () => {
@@ -20,41 +24,41 @@ export class ActionSteps {
       case 'back': await tab.page.goBack({ ...options, waitUntil: 'domcontentloaded' }); break;
       case 'activate': await tab.page.bringToFront(); break;
       case 'close': await this.#browser.closeTab(tab); break;
-      case 'click': await handle.click(options); break;
-      case 'hover': await handle.hover(options); break;
-      case 'fill': await handle.fill(step.text, options); break;
+      case 'click': await handle!.click(options); break;
+      case 'hover': await handle!.hover(options); break;
+      case 'fill': await handle!.fill(step.text, options); break;
       case 'type':
-        await handle.click(options);
+        await handle!.click(options);
         ready();
-        await handle.type(step.text, options);
+        await handle!.type(step.text, options);
         break;
-      case 'press': await handle.press(step.key, options); break;
-      case 'select': await handle.selectOption(step.values, options); break;
-      case 'check': await handle.setChecked(step.checked, options); break;
+      case 'press': await handle!.press(step.key, options); break;
+      case 'select': await handle!.selectOption(step.values, options); break;
+      case 'check': await handle!.setChecked(step.checked, options); break;
       case 'drag': {
         // Real pointer input, not JavaScript drag events. Both pinned nodes must
         // remain actionable; never re-resolve to a replacement element.
-        await handle.hover(options);
+        await handle!.hover(options);
         ready();
         await tab.page.mouse.down();
-        try { ready(); await guards.get(step.to).handle.hover(options); }
+        try { ready(); await guards.get(step.to)!.handle.hover(options); }
         finally { await tab.page.mouse.up(); }
         break;
       }
       case 'scroll':
-        await handle.hover(options);
+        await handle!.hover(options);
         ready();
         await tab.page.mouse.wheel(step.dx ?? 0, step.dy);
         break;
       case 'upload': {
         const files = await this.#uploads.resolve(step.paths);
-        ready(); await handle.setInputFiles(files, options); break;
+        ready(); await handle!.setInputFiles(files, options); break;
       }
       default: throw new PaneError('UNKNOWN_OPERATION', 'Unsupported browser input.');
     }
   }
 
-  async wait(tab, condition) {
+  async wait(tab: PaneTab, condition?: WaitCondition): Promise<void> {
     if (!condition) return;
     const timeout = condition.timeoutMs ?? 5000;
     if (condition.url !== undefined) {

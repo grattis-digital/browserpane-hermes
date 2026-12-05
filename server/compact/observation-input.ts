@@ -1,9 +1,10 @@
 import { ObservationError } from './observation-error.ts';
 import { SnapshotCoverage } from './snapshot-coverage.ts';
+import type { Capture, CaptureInput, ResolvedQuery, SemanticQuery } from './observation-types.ts';
 
 /** Validates untrusted snapshot bytes and the deliberately small projection API. */
 export class ObservationInput {
-  static snapshot(snapshot) {
+  static snapshot(snapshot: string): string[] {
     if (typeof snapshot !== 'string') throw new ObservationError('invalid_snapshot', 'Snapshot must be a string.');
     if (Buffer.byteLength(snapshot, 'utf8') > 1024 * 1024)
       throw new ObservationError('snapshot_too_large', 'Snapshot exceeds the 1 MiB raw limit; narrow the browser observation.');
@@ -13,7 +14,7 @@ export class ObservationInput {
     return lines;
   }
 
-  static capture(input) {
+  static capture(input: CaptureInput): Capture {
     if (!input || typeof input !== 'object' || Array.isArray(input))
       throw new ObservationError('invalid_observation', 'Observation input must be an object.');
     const { tab, document, mutation = 0, url, title, snapshot, detail = 'full', filter = '', query,
@@ -36,7 +37,7 @@ export class ObservationInput {
       projection: { detail, filter, ...(semantic ? { query: semantic } : {}), offset, limit, maxChars } };
   }
 
-  static #query(query) {
+  static #query(query: SemanticQuery | undefined): ResolvedQuery | undefined {
     if (query === undefined) return undefined;
     if (!query || Array.isArray(query) || typeof query !== 'object' ||
       Object.keys(query).some(key => !['role', 'name', 'exact'].includes(key)))
@@ -53,12 +54,12 @@ export class ObservationInput {
     return { ...(role === undefined ? {} : { role }), ...(name === undefined ? {} : { name }), exact };
   }
 
-  static #string(value, field, maximum, empty = true) {
+  static #string(value: unknown, field: string, maximum: number, empty = true): void {
     if (typeof value !== 'string' || (!empty && !value.length) || value.length > maximum)
       throw new ObservationError('invalid_observation', `Invalid ${field}.`);
   }
 
-  static #integer(value, field, minimum, maximum) {
+  static #integer(value: number, field: string, minimum: number, maximum: number): void {
     if (!Number.isSafeInteger(value) || value < minimum || value > maximum)
       throw new ObservationError('invalid_projection', `Invalid ${field}.`);
   }

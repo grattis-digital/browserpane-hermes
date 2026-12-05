@@ -2,14 +2,15 @@ import { realpath, stat, open } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { relative, isAbsolute, basename } from 'node:path';
 import { PaneError } from './errors.ts';
+import type { PaneUploads, UploadFile } from './contract-types.ts';
 
-export class SharedUploads {
-  #root;
-  constructor(root) { this.#root = root; }
+export class SharedUploads implements PaneUploads {
+  readonly #root: string;
+  constructor(root: string) { this.#root = root; }
 
-  async resolve(paths) {
+  async resolve(paths: readonly string[]): Promise<UploadFile[]> {
     const root = await realpath(this.#root);
-    const result = [];
+    const result: UploadFile[] = [];
     let bytes = 0;
     for (const path of paths) {
       if (!isAbsolute(path)) throw new PaneError('UPLOAD_PATH', 'Use an absolute path under /shared.');

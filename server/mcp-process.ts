@@ -1,6 +1,17 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { resolvePlaywrightMcpCommand } from '../dist/playwright-mcp-runtime.mjs';
+
+type McpCommand = { readonly command: string; readonly args: readonly string[] };
+type McpRuntime = { readonly resolvePlaywrightMcpCommand: (endpoint: string) => McpCommand };
+
+// Build artifact beside the compiled server (/app/dist), absent from a fresh checkout: loaded by URL, never
+// as a static import, and still before anything else runs.
+const runtime: unknown = await import(new URL('../dist/playwright-mcp-runtime.mjs', import.meta.url).href);
+if (typeof runtime !== 'object' || runtime === null || !('resolvePlaywrightMcpCommand' in runtime) ||
+    typeof runtime.resolvePlaywrightMcpCommand !== 'function') {
+  throw new Error('Playwright MCP runtime does not export resolvePlaywrightMcpCommand');
+}
+const { resolvePlaywrightMcpCommand } = runtime as McpRuntime; // shape checked above
 
 const mode = process.env.BPANE_MCP_MODE ?? 'compact';
 if (!['compact', 'playwright'].includes(mode)) throw new Error('BPANE_MCP_MODE must be compact or playwright');

@@ -5,8 +5,8 @@ import { ListenerStatus } from './listener-status.ts';
 try {
   RuntimeSettings.fromEnvironment(process.env);
   const [tcp, tcp6] = await Promise.all([
-    readFile('/proc/net/tcp', 'utf8'), readFile('/proc/net/tcp6', 'utf8').catch(error => {
-      if (error.code === 'ENOENT') return ''; // Hosts may disable IPv6 entirely.
+    readFile('/proc/net/tcp', 'utf8'), readFile('/proc/net/tcp6', 'utf8').catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return ''; // Hosts may disable IPv6 entirely.
       throw error;
     }),
   ]);

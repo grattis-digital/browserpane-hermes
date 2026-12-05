@@ -10,7 +10,11 @@ export class GpuStatusError extends Error {
     'GPU_CAPTURE_HEALTH_TIMEOUT', 'GPU_CAPTURE_UNHEALTHY', 'GPU_CAPTURE_UNAVAILABLE',
     'GPU_CAPTURE_HEALTH_TRUNCATED']);
 
-  constructor(code) { super(code); this.code = code; }
-  static code(error) { return this.codes.includes(error?.code) ? error.code : 'GPU_CHECK_FAILED'; }
-  static require(condition, code) { if (!condition) throw new GpuStatusError(code); }
+  declare readonly code: string;
+  constructor(code: string) { super(code); this.code = code; }
+  static code(error: unknown): string {
+    const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
+    return typeof code === 'string' && this.codes.includes(code) ? code : 'GPU_CHECK_FAILED';
+  }
+  static require(condition: unknown, code: string): asserts condition { if (!condition) throw new GpuStatusError(code); }
 }

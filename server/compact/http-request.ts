@@ -1,10 +1,22 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+
+/** One parsed JSON-RPC message object; only its optional `id` is read before the SDK validates it. */
+export type JsonRpcBody = { readonly id?: unknown };
+
 /** Bounded HTTP admission and body reading, before the SDK sees any payload. */
 export class CompactHttpError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  declare readonly status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
 }
 
 export class CompactHttpRequest {
-  constructor(req, res, timeoutMs) {
+  declare readonly req: IncomingMessage;
+  declare readonly res: ServerResponse;
+  declare readonly controller: AbortController;
+  declare readonly disconnected: () => void;
+  declare readonly timer: NodeJS.Timeout;
+
+  constructor(req: IncomingMessage, res: ServerResponse, timeoutMs: number) {
     this.req = req;
     this.res = res;
     this.controller = new AbortController();
@@ -16,16 +28,17 @@ export class CompactHttpRequest {
     this.timer.unref();
   }
 
-  static validate(req, allowedHosts) {
-    const hosts = req.rawHeaders.filter((_, index) => index % 2 === 0 && req.rawHeaders[index].toLowerCase() === 'host');
-    if (hosts.length !== 1 || !allowedHosts.has(req.headers.host)) throw new CompactHttpError(403, 'Host is not allowed');
+  static validate(req: IncomingMessage, allowedHosts: ReadonlySet<string>): void {
+    // Bangs: `index` comes from this same array, and exactly one Host header means headers.host is that string.
+    const hosts = req.rawHeaders.filter((_, index) => index % 2 === 0 && req.rawHeaders[index]!.toLowerCase() === 'host');
+    if (hosts.length !== 1 || !allowedHosts.has(req.headers.host!)) throw new CompactHttpError(403, 'Host is not allowed');
     if ('origin' in req.headers) throw new CompactHttpError(403, 'Browser origins are not allowed');
     if (req.url !== '/mcp') throw new CompactHttpError(404, 'Not found');
-    if (!['POST', 'DELETE'].includes(req.method)) throw new CompactHttpError(405, 'Method not allowed');
+    if (!['POST', 'DELETE'].includes(req.method ?? '')) throw new CompactHttpError(405, 'Method not allowed');
     if (req.headers['content-encoding']) throw new CompactHttpError(415, 'Content encoding is not supported');
   }
 
-  static fail(res, error) {
+  static fail(res: ServerResponse, error: unknown): void {
     if (res.destroyed || res.writableEnded) return;
     if (res.headersSent) { res.destroy(); return; }
     const status = error instanceof CompactHttpError ? error.status : 500;
@@ -40,11 +53,11 @@ export class CompactHttpRequest {
     } }));
   }
 
-  async wait(promise) {
+  async wait<Result>(promise: Promise<Result>): Promise<Result> {
     const signal = this.controller.signal;
     if (signal.aborted) { promise.catch(() => {}); throw signal.reason; }
-    let abort;
-    const cancelled = new Promise((_, reject) => {
+    let abort!: () => void; // assigned synchronously by the Promise executor below
+    const cancelled = new Promise<never>((_, reject) => {
       abort = () => reject(signal.reason);
       signal.addEventListener('abort', abort, { once: true });
     });
@@ -52,18 +65,18 @@ export class CompactHttpRequest {
     finally { signal.removeEventListener('abort', abort); }
   }
 
-  async readBody(timeoutMs, maxBytes = 64 * 1024) {
+  async readBody(timeoutMs: number, maxBytes = 64 * 1024): Promise<JsonRpcBody | undefined> {
     if (Number(this.req.headers['content-length']) > maxBytes) throw new CompactHttpError(413, 'Request body is too large');
-    const chunks = [];
+    const chunks: Buffer[] = [];
     let size = 0;
-    const body = await new Promise((resolve, reject) => {
-      const finish = (error, value) => {
+    const body = await new Promise<Buffer>((resolve, reject) => {
+      const finish = (error?: unknown, value?: Buffer): void => {
         clearTimeout(timer);
         this.req.off('data', data).off('end', end).off('error', failure).off('aborted', aborted);
         this.controller.signal.removeEventListener('abort', cancelled);
-        if (error) { this.req.pause(); reject(error); } else resolve(value);
+        if (error) { this.req.pause(); reject(error); } else resolve(value!); // only `end` passes no error, with the body
       };
-      const data = chunk => {
+      const data = (chunk: Buffer): void => {
         size += chunk.length;
         if (size > maxBytes) return finish(new CompactHttpError(413, 'Request body is too large'));
         chunks.push(chunk);
@@ -83,13 +96,13 @@ export class CompactHttpRequest {
       return undefined;
     }
     try {
-      const parsed = JSON.parse(body.toString('utf8'));
+      const parsed: unknown = JSON.parse(body.toString('utf8'));
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Not one message');
       return parsed;
     } catch { throw new CompactHttpError(400, 'Expected one JSON-RPC message'); }
   }
 
-  dispose() {
+  dispose(): void {
     clearTimeout(this.timer);
     this.res.off('close', this.disconnected);
   }

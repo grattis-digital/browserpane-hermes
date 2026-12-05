@@ -5,40 +5,45 @@ import { PaneError } from './errors.ts';
 import { PaneReader } from './reader.ts';
 import { ObservationCapture } from './observation-capture.ts';
 import { ObservationRefs } from './observation-refs.ts';
+import type { PaneSessionOptions, PaneTab, ToolTrace } from './contract-types.ts';
+import type { ObservationView, StoredView } from './observation-types.ts';
+import type { ActOutcome, Observation, PaneActArgs, PaneArgs, PaneFlowArgs, PaneImageArgs, PaneReadArgs, PaneTool, PaneToolResult, PaneViewArgs } from './tool-types.ts';
+type ViewKey = { readonly tab?: string; readonly view?: string; readonly stages?: unknown };
 export class PaneSession {
-  #browser;
-  #executor;
-  #observations;
-  #ledger;
-  #actions;
-  #flow;
-  #epochs = new Map();
-  #latest = new Map();
+  readonly #browser: PaneSessionOptions['browser'];
+  readonly #executor: PaneSessionOptions['executor'];
+  readonly #observations: PaneSessionOptions['observations'];
+  readonly #ledger: PaneSessionOptions['ledger'];
+  readonly #actions: PaneSessionOptions['actions'];
+  readonly #flow: PaneSessionOptions['flow'];
+  readonly #epochs = new Map<string, number>();
+  readonly #latest = new Map<string, string>();
   #closed = false;
-  #lease;
-  #metrics;
+  readonly #lease: string;
+  readonly #metrics: PaneSessionOptions['metrics'];
 
-  constructor({ browser, executor, observations, ledger, actions, flow, lease, metrics }) {
+  constructor({ browser, executor, observations, ledger, actions, flow, lease, metrics }: PaneSessionOptions) {
     this.#browser = browser; this.#executor = executor; this.#observations = observations;
     this.#ledger = ledger; this.#actions = actions;
     this.#flow = flow; this.#lease = lease; this.#metrics = metrics;
   }
-  listTools() { return PaneSchemas.tools(); }
+  listTools(): PaneTool[] { return PaneSchemas.tools(); }
 
-  async callTool(name, input, { signal } = {}) {
+  // parse(name, input) validated `args` for exactly this tool; every `args as` cast in this class follows a name check.
+  async callTool(name: string, input: unknown, { signal }: { readonly signal?: AbortSignal } = {}): Promise<PaneToolResult> {
     const trace = this.#metrics?.start(name);
-    let result;
+    let result: PaneToolResult;
     try {
       if (this.#closed) throw new PaneError('SESSION_CLOSED', 'Initialize a new MCP session.');
       const args = PaneValidation.parse(name, input);
       const mutating = name === 'pane_act' || name === 'pane_flow';
-      if (mutating && args.lease !== this.#lease) throw new PaneError('STALE_SESSION', 'Lease expired. Observe current state after reconnect; do not replay old mutations.');
+      if (mutating && (args as PaneActArgs | PaneFlowArgs).lease !== this.#lease) throw new PaneError('STALE_SESSION', 'Lease expired. Observe current state after reconnect; do not replay old mutations.');
       let executed = false;
       const work = () => this.#executor.run(() => { executed = true; trace?.queueDone(); return this.#dispatch(name, args, signal, trace); }, signal);
       if (!mutating) result = await work();
       else {
         const signature = createHash('sha256').update(JSON.stringify(this.#canonical(args))).digest('hex');
-        result = await this.#ledger.run(args.request, signature, work);
+        result = await this.#ledger.run((args as PaneActArgs | PaneFlowArgs).request, signature, work);
         if (!executed) trace?.increment('replays');
       }
     } catch (error) { result = this.#result({ error: PaneError.describe(error), completed: 0 }, true); }
@@ -46,20 +51,21 @@ export class PaneSession {
     return result;
   }
 
-  #canonical(value) {
-    if (Array.isArray(value)) return value.map(item => this.#canonical(item));
+  #canonical(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map((item: unknown) => this.#canonical(item));
     if (!value || typeof value !== 'object') return value;
-    return Object.fromEntries(Object.keys(value).sort().map(key => [key, this.#canonical(value[key])]));
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, this.#canonical((value as Record<string, unknown>)[key])]));
   }
 
-  #result(value, error = false) {
+  #result(value: object, error = false): PaneToolResult {
     return { content: [{ type: 'text', text: JSON.stringify({ v: 1, lease: this.#lease, ...value }) }], ...(error ? { isError: true } : {}) };
   }
 
-  async #dispatch(name, args, signal, trace) {
+  async #dispatch(name: string, parsed: PaneArgs, signal: AbortSignal | undefined, trace: ToolTrace | undefined): Promise<PaneToolResult> {
     if (this.#closed || signal?.aborted) throw new PaneError('CANCELLED', 'Session closed or request cancelled.');
     if (name === 'pane_tabs') return this.#result({ tabs: await this.#browser.list() });
     if (name === 'pane_view') {
+      let args = parsed as PaneViewArgs;
       if (args.cursor !== undefined) {
         const projection = this.#observations.continuation(args.cursor);
         if (!projection) throw new PaneError('STALE_CURSOR', 'Cursor expired. Capture a fresh pane_view.');
@@ -81,46 +87,47 @@ export class PaneSession {
       }
       return this.#result(await this.#observe(tab, args, trace));
     }
-    if (name === 'pane_act') return this.#act(args, signal, trace);
+    if (name === 'pane_act') return this.#act(parsed as PaneActArgs, signal, trace);
     if (name === 'pane_flow') {
+      const args = parsed as PaneFlowArgs;
       const guard = args.view === undefined ? undefined : this.#view(args).view;
       const outcome = await this.#flow.run(args, signal, trace,
         (tab, options, activeTrace) => this.#observe(tab, options, activeTrace), guard);
       return this.#result(outcome, Boolean(outcome.error));
     }
-    if (name === 'pane_read') return this.#read(args, trace);
-    return this.#image(args, trace);
+    if (name === 'pane_read') return this.#read(parsed as PaneReadArgs, trace);
+    return this.#image(parsed as PaneImageArgs, trace);
   }
 
-  async #observe(tab, options = {}, trace) {
+  async #observe(tab: PaneTab, options: PaneViewArgs = {}, trace?: ToolTrace): Promise<Observation> {
     const view = await ObservationCapture.run(tab, options, trace, this.#observations);
     this.#remember(tab.id, view, tab.mutation);
     return { ...view, ...tab.metadata() };
   }
 
-  #remember(tab, view, mutation) {
-    this.#epochs.set(view.view, mutation);
-    if (this.#epochs.size > 4) this.#epochs.delete(this.#epochs.keys().next().value);
+  #remember(tab: string, view: ObservationView, mutation: number): void {
+    this.#epochs.set(view.view, mutation); // The two bangs below: size > 4, so a first key exists.
+    if (this.#epochs.size > 4) this.#epochs.delete(this.#epochs.keys().next().value!);
     this.#latest.delete(tab);
     this.#latest.set(tab, view.view);
-    if (this.#latest.size > 4) this.#latest.delete(this.#latest.keys().next().value);
+    if (this.#latest.size > 4) this.#latest.delete(this.#latest.keys().next().value!);
   }
 
-  #view(args) {
+  #view(args: ViewKey): { tab: PaneTab; view: StoredView } {
     const view = this.#observations.inspect(args.view);
     if (!view || view.tab !== args.tab || this.#latest.get(args.tab) !== args.view) {
       throw new PaneError('STALE_VIEW', 'Use the latest pane_view for this tab in this MCP session.');
     }
     const tab = this.#browser.tab(args.tab);
     if (args.stages && view.coverage) throw new PaneError('SCOPED_VIEW', 'Guarded workflows require a full-page view without capture/root limits. Scoped input uses pane_act.');
-    tab.assert(view.document, this.#epochs.get(args.view));
+    tab.assert(view.document, this.#epochs.get(args.view!)); // inspect() above only finds a string view ID
     if (tab.page.url() !== view.url) throw new PaneError('STALE_VIEW', 'Tab URL changed. Observe again.');
     return { tab, view };
   }
 
-  async #act(args, signal, trace) {
-    let tab, view;
-    let outcome = { request: args.request, completed: 0 };
+  async #act(args: PaneActArgs, signal: AbortSignal | undefined, trace: ToolTrace | undefined): Promise<PaneToolResult> {
+    let tab: PaneTab | undefined, view: StoredView | undefined;
+    let outcome: ActOutcome = { request: args.request, completed: 0 };
     try {
       if (args.steps[0].op === 'new') {
         const anchor = args.tab === undefined ? undefined : this.#view(args).tab;
@@ -148,9 +155,9 @@ export class PaneSession {
       }
     } catch (error) { outcome.error = PaneError.describe(error); }
     if (tab) outcome.tab = tab.id;
-    if (tab && !tab.page.isClosed() && !['close_requested', 'tab_closed'].includes(outcome.stopped) && args.observe !== 'none' && !signal?.aborted) {
+    if (tab && !tab.page.isClosed() && !['close_requested', 'tab_closed'].includes(outcome.stopped ?? '') && args.observe !== 'none' && !signal?.aborted) {
       try {
-        const options = view?.coverage ? { capture: 'outline' } : view && view.document === tab.document
+        const options: PaneViewArgs = view?.coverage ? { capture: 'outline' } : view && view.document === tab.document
           ? { ...view.projection, ...(args.observe !== 'full' ? { since: view.view } : {}) } : {};
         outcome.observation = await this.#observe(tab, options, trace);
       } catch (error) {
@@ -162,7 +169,7 @@ export class PaneSession {
     return this.#result(outcome, Boolean(outcome.error));
   }
 
-  async #image(args, trace) {
+  async #image(args: PaneImageArgs, trace: ToolTrace | undefined): Promise<PaneToolResult> {
     const { tab, view } = this.#view(args);
     if (tab.dialog) throw new PaneError('DIALOG_OPEN', 'Handle the dialog before capturing.');
     if (args.ref && !view.refs.has(args.ref)) throw new PaneError('STALE_REF', 'Screenshot ref is not in this observation.');
@@ -174,7 +181,7 @@ export class PaneSession {
       { type: 'image', data: data.toString('base64'), mimeType: 'image/jpeg' }] };
   }
 
-  async #read(args, trace) {
+  async #read(args: PaneReadArgs, trace: ToolTrace | undefined): Promise<PaneToolResult> {
     const { tab, view } = this.#view(args);
     if (tab.dialog) throw new PaneError('DIALOG_OPEN', 'Handle the dialog before reading.');
     if (!view.refs.has(args.ref)) throw new PaneError('STALE_REF', 'Read ref is not in this observation.');
@@ -187,5 +194,5 @@ export class PaneSession {
     } finally { await handle.dispose(); }
   }
 
-  async close() { this.#closed = true; this.#epochs.clear(); this.#latest.clear(); this.#observations?.clear(); }
+  async close(): Promise<void> { this.#closed = true; this.#epochs.clear(); this.#latest.clear(); this.#observations?.clear(); }
 }

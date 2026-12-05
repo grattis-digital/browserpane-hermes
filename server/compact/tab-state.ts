@@ -1,32 +1,47 @@
-import { errors } from 'playwright-core';
+import { errors, type Dialog, type Download, type Frame, type Page } from 'playwright-core';
 import { PaneError } from './errors.ts';
+import type { ActResult, DownloadForwarder, PaneTab, SnapshotOptions } from './contract-types.ts';
+import type { CoverageRecord } from './observation-types.ts';
+import type { DownloadRecord, TabMetadata } from './tool-types.ts';
 
-export class TabState {
-  #page;
-  #id;
+type TabEvents = { framenavigated: Frame; frameattached: Frame; framedetached: Frame; dialog: Dialog; download: Download };
+type Listener = (payload: unknown) => void;
+/** Playwright types page events only as per-event overloads; listeners here are added and removed by name. */
+type PageEvents = { on(event: string, listener: Listener): unknown; off(event: string, listener: Listener): unknown };
+/** Private Page._snapshotForAI with the options and result fields added by scripts/playwright-patch (protocol.ts). */
+type SnapshotPage = Page & { _snapshotForAI(options: {
+  readonly timeout: number; readonly selector?: string | undefined; readonly maxDepth?: number | undefined;
+  readonly maxNodes?: number; readonly includeFrames?: boolean;
+}): Promise<{ readonly full: string; readonly scopeMissing?: boolean; readonly coverage?: {
+  readonly visitedNodes: number; readonly depthLimited: boolean; readonly nodeLimited: boolean; readonly framesDeferred: number;
+} }> };
+
+export class TabState implements PaneTab {
+  readonly #page: Page;
+  readonly #id: string;
   #document = 1;
   #mutation = 0;
-  #dialog;
-  #downloads = [];
-  #listeners = [];
-  #pendingDialogAction;
-  #coverage;
+  #dialog: Dialog | undefined;
+  readonly #downloads: DownloadRecord[] = [];
+  readonly #listeners: [name: string, handler: Listener][] = [];
+  #pendingDialogAction: Promise<ActResult> | undefined;
+  #coverage: CoverageRecord | undefined;
 
-  constructor(id, page) { this.#id = id; this.#page = page; }
-  get id() { return this.#id; }
-  get page() { return this.#page; }
-  get document() { return this.#document; }
-  get mutation() { return this.#mutation; }
-  get dialog() { return this.#dialog; }
-  get coverage() { return this.#coverage ? structuredClone(this.#coverage) : undefined; }
+  constructor(id: string, page: Page) { this.#id = id; this.#page = page; }
+  get id(): string { return this.#id; }
+  get page(): Page { return this.#page; }
+  get document(): number { return this.#document; }
+  get mutation(): number { return this.#mutation; }
+  get dialog(): Dialog | undefined { return this.#dialog; }
+  get coverage(): CoverageRecord | undefined { return this.#coverage ? structuredClone(this.#coverage) : undefined; }
 
-  attach(forwardDownload, directory) {
+  attach(forwardDownload: DownloadForwarder, directory: string): void {
     this.#listen('framenavigated', () => { this.#document++; });
     this.#listen('frameattached', () => { this.#document++; });
     this.#listen('framedetached', () => { this.#document++; });
     this.#listen('dialog', dialog => { this.#dialog = dialog; this.#mutation++; });
     this.#listen('download', download => {
-      const record = { file: download.suggestedFilename().slice(0, 200), status: 'pending' };
+      const record: DownloadRecord = { file: download.suggestedFilename().slice(0, 200), status: 'pending' };
       this.#downloads.push(record);
       if (this.#downloads.length > 4) this.#downloads.shift();
       void forwardDownload(download, directory).then(path => {
@@ -37,17 +52,21 @@ export class TabState {
     this.#page.setDefaultNavigationTimeout(10000);
   }
 
-  #listen(name, handler) { this.#page.on(name, handler); this.#listeners.push([name, handler]); }
-  consume() { this.#mutation++; }
+  #listen<Name extends keyof TabEvents>(name: Name, handler: (payload: TabEvents[Name]) => void): void {
+    // TabEvents pairs each event name with the payload Playwright emits for it; that pairing justifies the cast.
+    const events: PageEvents = this.#page, listener = handler as Listener;
+    events.on(name, listener); this.#listeners.push([name, listener]);
+  }
+  consume(): void { this.#mutation++; }
 
-  assert(document, mutation) {
+  assert(document: number, mutation: number | undefined): void {
     if (this.#page.isClosed()) throw new PaneError('TAB_CLOSED', 'The observed tab is closed.');
     if (document !== this.#document || mutation !== this.#mutation) {
       throw new PaneError('STALE_VIEW', 'Tab changed since observation. Call pane_view; do not guess a target.');
     }
   }
 
-  async snapshot(options = {}) {
+  async snapshot(options: SnapshotOptions = {}): Promise<string> {
     this.#coverage = undefined;
     if (this.#dialog) return '';
     // Explicitly pinned private Playwright adapter, qualified by real-browser
@@ -61,7 +80,7 @@ export class TabState {
     const nodeLimit = options.target ? 1 : options.capture === 'outline' ? 256 : 1024;
     const selector = options.root ? `aria-ref=${options.root}${options.enterFrame ? ' >> internal:control=enter-frame >> body' : ''}` : undefined;
     try {
-      const result = await this.#page._snapshotForAI({ timeout, ...(bounded ? {
+      const result = await (this.#page as SnapshotPage)._snapshotForAI({ timeout, ...(bounded ? {
         selector, maxDepth: depth, maxNodes: nodeLimit, includeFrames: false,
       } : {}) });
       if (result.scopeMissing) throw new PaneError('STALE_REF', 'Observed scope or target is no longer available. Capture a fresh outline.');
@@ -83,19 +102,19 @@ export class TabState {
     }
   }
 
-  metadata() {
+  metadata(): TabMetadata {
     return {
       ...(this.#dialog ? { dialog: { type: this.#dialog.type(), message: this.#dialog.message().slice(0, 1000) } } : {}),
       ...(this.#downloads.length ? { downloads: structuredClone(this.#downloads) } : {}),
     };
   }
 
-  async handleDialog(accept, text) {
+  async handleDialog(accept: boolean, text?: string): Promise<void> {
     if (!this.#dialog) throw new PaneError('NO_DIALOG', 'The observed dialog no longer exists.');
     const dialog = this.#dialog;
     const pending = this.#pendingDialogAction;
-    let listener;
-    const nextModal = new Promise(resolve => { listener = () => resolve({ modal: true }); this.#page.once('dialog', listener); });
+    let listener!: () => void; // assigned synchronously by the Promise executor below
+    const nextModal = new Promise<ActResult>(resolve => { listener = () => resolve({ modal: true }); this.#page.once('dialog', listener); });
     try {
       if (accept) await dialog.accept(text); else await dialog.dismiss();
       if (this.#dialog === dialog) this.#dialog = undefined;
@@ -107,11 +126,11 @@ export class TabState {
     } finally { this.#page.off('dialog', listener); }
   }
 
-  async act(work) {
+  async act(work: () => unknown): Promise<ActResult> {
     if (this.#dialog || this.#pendingDialogAction) throw new PaneError('DIALOG_OPEN', 'Handle the dialog before further browser input.');
-    let listener;
-    const modal = new Promise(resolve => { listener = () => resolve({ modal: true }); this.#page.once('dialog', listener); });
-    const action = Promise.resolve().then(work).then(() => ({}), error => ({ error }));
+    let listener!: () => void; // assigned synchronously by the Promise executor below
+    const modal = new Promise<ActResult>(resolve => { listener = () => resolve({ modal: true }); this.#page.once('dialog', listener); });
+    const action = Promise.resolve().then(work).then((): ActResult => ({}), (error: unknown): ActResult => ({ error }));
     try {
       const result = await Promise.race([action, modal]);
       // Only an observed modal may suspend an action. No other input is allowed
@@ -122,15 +141,16 @@ export class TabState {
     } finally { this.#page.off('dialog', listener); }
   }
 
-  async releaseWhenSettled(cleanup) {
+  async releaseWhenSettled(cleanup: () => unknown): Promise<void> {
     if (!this.#pendingDialogAction) { await cleanup(); return; }
     // A dialog may pause Playwright after it issued input. Keep handles alive,
     // but return MCP control so the agent can explicitly handle that dialog.
     void this.#pendingDialogAction.then(cleanup).catch(() => {});
   }
 
-  detach() {
-    for (const [name, handler] of this.#listeners) this.#page.off(name, handler);
+  detach(): void {
+    const events: PageEvents = this.#page;
+    for (const [name, handler] of this.#listeners) events.off(name, handler);
     this.#listeners.length = 0;
   }
 }

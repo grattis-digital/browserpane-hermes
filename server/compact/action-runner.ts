@@ -1,23 +1,25 @@
 import { PaneError } from './errors.ts';
 import { ElementGuard } from './element-guard.ts';
 import { ObservationRefs } from './observation-refs.ts';
+import type { ActionBatch, GuardedObservation, PaneActions, PaneBrowser, PaneSteps, PaneTab, ToolTrace } from './contract-types.ts';
+import type { ActionOutcome, ActionStep, WaitCondition } from './tool-types.ts';
 
-export class ActionRunner {
-  #browser;
-  #steps;
-  #now;
-  constructor(browser, steps, now) { this.#browser = browser; this.#steps = steps; this.#now = now; }
+export class ActionRunner implements PaneActions {
+  readonly #browser: Pick<PaneBrowser, 'popupVersion'>;
+  readonly #steps: PaneSteps;
+  readonly #now: () => number;
+  constructor(browser: Pick<PaneBrowser, 'popupVersion'>, steps: PaneSteps, now: () => number) { this.#browser = browser; this.#steps = steps; this.#now = now; }
 
-  async wait(tab, condition, trace) {
+  async wait(tab: PaneTab, condition: WaitCondition, trace?: ToolTrace): Promise<void> {
     if (trace) await trace.span('waitMs', () => this.#steps.wait(tab, condition));
     else await this.#steps.wait(tab, condition);
   }
 
-  async #guards(tab, steps, observation, trace) {
-    const refs = [...new Set(steps.flatMap(step => [step.ref, step.to].filter(Boolean)))];
-    const guards = new Map();
+  async #guards(tab: PaneTab, steps: readonly ActionStep[], observation: GuardedObservation, trace?: ToolTrace): Promise<Map<string, ElementGuard>> {
+    const refs = [...new Set(steps.flatMap(step => [step.ref, step.to].filter(Boolean) as string[]))]; // filter removed the absent ones
+    const guards = new Map<string, ElementGuard>();
     if (!refs.length) return guards;
-    let strict;
+    let strict: Map<string, string> | undefined;
     if (observation.requiredSnapshot !== undefined) {
       const work = () => tab.snapshot();
       const snapshot = trace ? await trace.span('guardSnapshotMs', work) : await work();
@@ -47,8 +49,8 @@ export class ActionRunner {
     } catch (error) { await Promise.allSettled([...guards.values()].map(guard => guard.dispose())); throw error; }
   }
 
-  async run(tab, args, observation, signal, trace) {
-    const outcome = { completed: 0 };
+  async run(tab: PaneTab, args: ActionBatch, observation: GuardedObservation, signal?: AbortSignal, trace?: ToolTrace): Promise<ActionOutcome> {
+    const outcome: ActionOutcome = { completed: 0 };
     const popups = observation.popupVersion ?? this.#browser.popupVersion;
     const guards = trace
       ? await trace.span('guardMs', () => this.#guards(tab, args.steps, observation, trace))
@@ -68,8 +70,8 @@ export class ActionRunner {
           if (tab.document !== document) { outcome.stopped = 'navigation'; break; }
           if (tab.dialog) { outcome.stopped = 'dialog'; break; }
           if (this.#now() >= deadline) throw new PaneError('BATCH_TIMEOUT', 'Batch deadline reached; remaining steps were not started.');
-          if (step.ref) await guards.get(step.ref).assert();
-          if (step.to) await guards.get(step.to).assert();
+          if (step.ref) await guards.get(step.ref)!.assert(); // #guards above pinned every ref and `to` of these steps
+          if (step.to) await guards.get(step.to)!.assert();
           if (signal?.aborted) throw new PaneError('CANCELLED', 'Cancelled before input; remaining steps were not started.');
           if (this.#now() >= deadline) throw new PaneError('BATCH_TIMEOUT', 'Batch deadline reached before input.');
           if (this.#browser.popupVersion !== popups) { outcome.stopped = 'new_tab'; break; }

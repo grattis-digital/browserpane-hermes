@@ -1,7 +1,11 @@
 import { isIP } from 'node:net';
 
+type Environment = Readonly<Record<string, string | undefined>>;
+export type RuntimeConfiguration = { readonly origin: string; readonly gatewayUrl: string; readonly base: string };
+
 export class ConfigurationError extends Error {
-  constructor(setting, requirement) {
+  declare readonly code: 'INVALID_CONFIGURATION';
+  constructor(setting: string, requirement: string) {
     super(`${setting} ${requirement}`);
     this.name = 'ConfigurationError';
     this.code = 'INVALID_CONFIGURATION';
@@ -10,7 +14,7 @@ export class ConfigurationError extends Error {
 
 /** Validates public configuration only; never includes configured values in errors. */
 export class RuntimeSettings {
-  static fromEnvironment(env) {
+  static fromEnvironment(env: Environment): Readonly<RuntimeConfiguration> {
     const origin = this.#httpsOrigin(env.VIEWER_ORIGIN, 'VIEWER_ORIGIN', env.BPANE_PIPELINE_TEST === '1');
     const gateway = this.#httpsOrigin(env.GATEWAY_URL, 'GATEWAY_URL');
     if (origin.hostname !== gateway.hostname) {
@@ -31,9 +35,9 @@ export class RuntimeSettings {
     return Object.freeze({ origin: origin.origin, gatewayUrl: gateway.href, base });
   }
 
-  static #httpsOrigin(value, setting, loopbackTest = false) {
-    let url;
-    try { url = new URL(value); } catch { throw new ConfigurationError(setting, 'must be an HTTPS origin'); }
+  static #httpsOrigin(value: string | undefined, setting: string, loopbackTest = false): URL {
+    let url; // An unset value stays the unparsable text that URL made of it before.
+    try { url = new URL(String(value)); } catch { throw new ConfigurationError(setting, 'must be an HTTPS origin'); }
     const testOrigin = loopbackTest && url.protocol === 'http:' &&
       ['localhost', '127.0.0.1'].includes(url.hostname);
     if ((!testOrigin && url.protocol !== 'https:') || url.port === '0' || url.username || url.password || url.search || url.hash ||
@@ -43,7 +47,7 @@ export class RuntimeSettings {
     return url;
   }
 
-  static #hostname(value) {
+  static #hostname(value: string): boolean {
     if (isIP(value) === 4) return true;
     return value.length <= 253 && value.split('.').every(label =>
       /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));

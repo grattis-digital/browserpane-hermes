@@ -1,15 +1,38 @@
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { InitializeRequestSchema, JSONRPCRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { CompactHttpError, CompactHttpRequest } from './http-request.ts';
-import { CompactHttpSession } from './http-session.ts';
+import { CompactHttpSession, type CompactSessionFactory } from './http-session.ts';
+
+type Limits = {
+  readonly host: string; readonly port: number; readonly maxSessions: number; readonly idleTimeoutMs: number;
+  readonly requestTimeoutMs: number; readonly bodyTimeoutMs: number; readonly closeTimeoutMs: number;
+};
+export type CompactMcpHttpServerOptions = Partial<Limits> & {
+  readonly createSession: CompactSessionFactory; readonly allowedHosts?: readonly string[]; readonly onError?: (error: Error) => void;
+};
 
 /** Private Compose-only MCP listener; no browser origins or unauthenticated web UI. */
 export class CompactMcpHttpServer {
+  declare readonly options: Limits & { readonly createSession: CompactSessionFactory };
+  declare readonly allowedHosts: Set<string>;
+  declare readonly onError: (error: Error) => void;
+  declare readonly sessions: Map<string, CompactHttpSession>;
+  declare readonly reservations: Set<CompactHttpSession>;
+  declare readonly requests: Set<CompactHttpRequest>;
+  declare readonly listenController: AbortController;
+  declare closed: boolean;
+  declare readonly http: Server;
+  declare started?: boolean;
+  declare cancelStart?: (() => void) | undefined;
+  declare sweepTimer?: NodeJS.Timeout;
+  declare cleanup?: Promise<void>;
+
   constructor({ createSession, host = '0.0.0.0', port = 8931,
     allowedHosts = ['browserpane:8931', 'localhost:8931', '127.0.0.1:8931'], maxSessions = 8,
     idleTimeoutMs = 30 * 60_000, requestTimeoutMs = 90_000, bodyTimeoutMs = 10_000,
     closeTimeoutMs = 5_000, onError = error => console.error(error.message),
-  }) {
+  }: CompactMcpHttpServerOptions) {
     if (typeof createSession !== 'function') throw new TypeError('createSession is required');
     if (!Number.isInteger(maxSessions) || maxSessions < 1 || maxSessions > 8) throw new RangeError('maxSessions must be 1..8');
     for (const value of [idleTimeoutMs, requestTimeoutMs, bodyTimeoutMs, closeTimeoutMs]) {
@@ -33,12 +56,12 @@ export class CompactMcpHttpServer {
     this.http.on('error', () => this.onError(new Error('Compact MCP listener failed')));
   }
 
-  async start() {
+  async start(): Promise<AddressInfo | string | null> {
     if (this.closed || this.started) throw new Error('Compact MCP server already started or closed');
     this.started = true;
-    await new Promise((resolve, reject) => {
-      const failed = error => { this.cancelStart = undefined; this.http.off('listening', ready).off('error', failed); reject(error); };
-      const ready = () => { this.cancelStart = undefined; this.http.off('error', failed); resolve(); };
+    await new Promise<void>((resolve, reject) => {
+      const failed = (error: Error): void => { this.cancelStart = undefined; this.http.off('listening', ready).off('error', failed); reject(error); };
+      const ready = (): void => { this.cancelStart = undefined; this.http.off('error', failed); resolve(); };
       this.cancelStart = () => failed(new Error('Compact MCP server closed during startup'));
       this.http.once('error', failed).once('listening', ready);
       this.http.listen({ port: this.options.port, host: this.options.host, signal: this.listenController.signal });
@@ -52,14 +75,14 @@ export class CompactMcpHttpServer {
     return this.http.address();
   }
 
-  expireIdle() {
+  expireIdle(): void {
     const cutoff = Date.now() - this.options.idleTimeoutMs;
     for (const session of this.reservations) {
       if (!session.activeRequests && !session.operations.size && session.lastUsed <= cutoff) session.close();
     }
   }
 
-  create() {
+  create(): CompactHttpSession {
     if (this.closed) throw new CompactHttpError(503, 'Server is closing');
     if (this.reservations.size >= this.options.maxSessions) throw new CompactHttpError(503, 'Session capacity reached');
     const session = new CompactHttpSession({
@@ -74,8 +97,9 @@ export class CompactMcpHttpServer {
     return session;
   }
 
-  async handle(req, res) {
-    let request, session, sessionClosed, acquired = false, handling = false;
+  async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let request: CompactHttpRequest | undefined, session: CompactHttpSession | undefined;
+    let sessionClosed: (() => void) | undefined, acquired = false, handling = false;
     try {
       CompactHttpRequest.validate(req, this.allowedHosts);
       if (this.closed) throw new CompactHttpError(503, 'Server is closing');
@@ -98,7 +122,7 @@ export class CompactMcpHttpServer {
       }
       handling = true;
       if (req.method === 'POST') {
-        sessionClosed = () => request.controller.abort(new CompactHttpError(503, 'Request interrupted; completion may be unknown'));
+        sessionClosed = () => request!.controller.abort(new CompactHttpError(503, 'Request interrupted; completion may be unknown'));
         session.controller.signal.addEventListener('abort', sessionClosed, { once: true });
       }
       await request.wait(session.handle(req, res, body, request.controller.signal));
@@ -108,13 +132,14 @@ export class CompactMcpHttpServer {
       if (handling && session && !(error instanceof CompactHttpError && error.status === 409)) session.close();
       if (!(error instanceof CompactHttpError)) this.onError(new Error('Compact MCP request failed'));
     } finally {
-      if (acquired) session.release();
-      if (sessionClosed) session.controller.signal.removeEventListener('abort', sessionClosed);
+      // Bangs here and on `request` above: assigned earlier in this try; both flags are set only beside a session use.
+      if (acquired) session!.release();
+      if (sessionClosed) session!.controller.signal.removeEventListener('abort', sessionClosed);
       if (request) { request.dispose(); this.requests.delete(request); }
     }
   }
 
-  close() {
+  close(): Promise<void> {
     if (this.cleanup) return this.cleanup;
     this.closed = true;
     this.cancelStart?.();
@@ -123,7 +148,7 @@ export class CompactMcpHttpServer {
     for (const request of this.requests) request.controller.abort(new CompactHttpError(503, 'Server is closing'));
     const sessions = [...this.reservations].map(session => session.close());
     this.cleanup = (async () => {
-      let timer;
+      let timer: NodeJS.Timeout | undefined;
       const deadline = new Promise(resolve => { timer = setTimeout(resolve, this.options.closeTimeoutMs); });
       const stopped = new Promise(resolve => this.http.close(resolve));
       this.http.closeAllConnections();
