@@ -98,12 +98,29 @@ positive-only/bidirectional early exits on immutable GPU frames; see the
 [methodology and limits](../../docs/GPU_COMPARISON_LAYOUTS.md). It leaves the
 reference shader and production stack unchanged.
 
+The finite probes (`bpane-display-probe`, `bpane-egl-probe`, `bpane-lease-probe`,
+`bpane-compare-probe`, and the uninstalled `video-cadence-probe`) and the lease
+client they share are the Rust crate `clients/`, built, tested and linted by the
+`client-build` stage of `Dockerfile.gpu-dummy`. `src/lease_wire.rs` is the
+client's own copy of the 16-byte request, 128-byte reply and V3D BO uapi layouts,
+with compile-time size/offset assertions and the exact byte fixture as a unit
+test. Xlib/RandR/MIT-SHM/Present and XCB go through the `x11` and `xcb` crates;
+libepoxy, XDamage, libdrm, GBM and the XCB extension-request entry points are
+small hand-declared prototypes behind RAII wrappers. A failed check still aborts
+the process (`panic = "abort"`), so harnesses see the same nonzero status.
+These probes replaced C programs with the same names, flags and output. Only
+`bpane-display-probe` runs on the software fixture; the EGL, lease and comparison
+probes need a V3D render node, and **their Rust builds have not been run on
+hardware**. Pi results recorded in this repository were produced by the C
+predecessors and must be repeated before relying on the ported probes.
+
 From the repository root:
 
 ```sh
 cargo fmt --manifest-path native/gpu-dummy/Cargo.toml --all --check
 cargo test --manifest-path native/gpu-dummy/Cargo.toml --locked --offline
 cargo clippy --manifest-path native/gpu-dummy/Cargo.toml --locked --offline --all-targets -- -D warnings
+docker build -f Dockerfile.gpu-dummy --target client-build .
 docker build -f Dockerfile.gpu-dummy --target test-display -t browserpane-gpu-dummy:fixture .
 docker build -f Dockerfile.gpu-dummy --target gpu-display -t browserpane-gpu-dummy:driver .
 docker build -f Dockerfile.gpu-dummy --target gpu-check -t browserpane-gpu-dummy:check .
@@ -256,6 +273,12 @@ Build pins introduced with the Rust module shell:
 New code retains the repository's AGPL-3.0-only terms; dependencies retain their
 original licenses, not a new project license. The V3D `CREATE_BO` argument in
 `driver/src/lease/v3d_uapi.rs` and `abi/v3d-buffer-uapi.h` keeps Mesa's MIT notice.
+
+The `clients/` crate pins `libc` 0.2.191 (MIT OR Apache-2.0), `x11` 2.21.0 (MIT)
+and `xcb` 1.7.1 (MIT) exactly and commits its `Cargo.lock`; their build-time
+dependencies are `pkg-config` 0.3.34, `bitflags` 2.13.2 (both MIT OR Apache-2.0),
+`quick-xml` 0.41.0 (MIT) and `memchr` 2.8.3 (Unlicense OR MIT). The stage fetches
+them from crates.io with `--locked`; they are not vendored.
 
 Implementation references were the [Xorg 21.1.16 source release](https://www.x.org/releases/individual/xserver/xorg-server-21.1.16.tar.xz)
 (`glamor`, `present`, `randr`, `fb`, `dix/window.c`), and

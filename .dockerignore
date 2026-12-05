@@ -25,3 +25,5 @@ native/gpu-dummy/target/
 build
 .claude
 native/gpu-dummy/driver/target/
+native/gpu-dummy/clients/target/
+native/vulkan-lease/target/

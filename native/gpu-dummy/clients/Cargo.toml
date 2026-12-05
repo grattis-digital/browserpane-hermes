@@ -1,0 +1,50 @@
+[package]
+name = "bpane-gpu-clients"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "AGPL-3.0-only"
+description = "Frame-lease client library and finite X11/EGL probes for the BrowserPane GPU virtual display"
+repository = "https://github.com/grattis-digital/browserpane-hermes"
+readme = "../README.md"
+publish = false
+
+[lib]
+name = "bpane_gpu_clients"
+path = "src/lib.rs"
+
+[[bin]]
+name = "probe"
+path = "src/bin/probe/main.rs"
+
+[[bin]]
+name = "egl-probe"
+path = "src/bin/egl_probe/main.rs"
+
+[[bin]]
+name = "lease-probe"
+path = "src/bin/lease_probe/main.rs"
+
+[[bin]]
+name = "compare-probe"
+path = "src/bin/compare_probe.rs"
+
+[[bin]]
+name = "video-cadence-probe"
+path = "src/bin/video_cadence_probe.rs"
+
+[dependencies]
+libc = "=0.2.191"
+x11 = { version = "=2.21.0", features = ["xlib", "xrandr"] }
+xcb = "=1.7.1"
+
+# C `assert` aborted these probes; keep SIGABRT rather than an unwinding exit.
+[profile.release]
+panic = "abort"
+lto = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

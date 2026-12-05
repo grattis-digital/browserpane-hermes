@@ -194,9 +194,11 @@ warm-up/exit/rejected-ACK tile tests. Host tests cover hint expiry, bounds, Anne
 framing and matching complete-batch video ownership. Client tests cover late
 video after exit and a crop that stays unchanged across screen resize.
 
-`native/gpu-dummy/tests/video-cadence-probe.c` is an opt-in hardware regression
-peer, compiled with `cc -D_GNU_SOURCE -std=c11 -O2 -Wall -Wextra -Werror
-video-cadence-probe.c -lxcb`. Run only in a disposable 1280×720 display with
+`native/gpu-dummy/clients/src/bin/video_cadence_probe.rs` is an opt-in hardware
+regression peer. `docker build -f Dockerfile.gpu-dummy --target client-build .`
+compiles it as `/clients/gpu-dummy/clients/target/release/video-cadence-probe`;
+no image installs it, and this Rust port has not yet been run against a Pi
+encoder. Run only in a disposable 1280×720 display with
 `BPANE_GPU_VIDEO_TEST=1` and a 20-second outer timeout, with the normal browser
 stopped. It paints synthetic X11 content, delays every tile ACK by 250 ms,
 validates independent version-2 video framing, moves the crop and checks exit.

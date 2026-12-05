@@ -10,8 +10,9 @@ local software fixture, its ASAN variant and the missing-device negative test;
 none of its V3D, glamor, DRI3, DMA-BUF or lease paths has run on a Pi. Repeat
 this qualification before relying on any result here for the current module.
 
-The test sources are `native/gpu-dummy/tests/`, with the finite driver in
-`scripts/gpu-dummy-pilot.py`. See the [driver guide](../native/gpu-dummy/README.md)
+The probe sources are now the Rust crate `native/gpu-dummy/clients/`; the runs
+recorded below used their C predecessors, and the Rust builds have not been
+repeated on the Pi. The finite driver is `scripts/gpu-dummy-pilot.py`. See the [driver guide](../native/gpu-dummy/README.md)
 for reproducible commands and [pipeline audit](GPU_PIPELINE_AUDIT.md) for next gates.
 
 ## Boundary and hardware

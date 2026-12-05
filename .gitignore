@@ -21,3 +21,5 @@ __pycache__/
 native/gpu-dummy/target/
 build/
 native/gpu-dummy/driver/target/
+native/gpu-dummy/clients/target/
+native/vulkan-lease/target/
