@@ -8,6 +8,18 @@ license.
 
 ## Patch map
 
+Patch `0034-viewer-video-sequence-gating.patch` is frontend-only and changes no
+wire format. It uses the existing consecutive `nal_id` of video datagrams: a delta
+that arrives ahead of a missing NAL waits at most 100 ms and six NALs for it, so a
+short reordering (including deltas that overtake their keyframe on the reliable
+stream) is decoded in order; if the NAL stays missing the viewer keeps the last
+good picture and resumes at the next IDR instead of decoding a broken reference
+chain. Parameter sets and SEI are used immediately and only counted for
+continuity; retained SEI is bounded. It depends on the host assigning one id per
+emitted NAL with no gaps, which both the FFmpeg bridge and the GPU video path do.
+It cannot request a keyframe: recovery still waits for the encoder's interval.
+Backport `session-video-decoder-runtime.test.ts` with it.
+
 Patch `0033-viewer-input-release-and-backpressure.patch` is frontend-only and
 changes no wire format. The viewer records every key it has reported as down and
 sends the matching key-ups when the window loses focus, the page is hidden, focus
