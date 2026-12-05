@@ -281,6 +281,20 @@ Image rollback is not data rollback. In that case stop and plan a separate
 restore from the stopped-writer backup; never overwrite the newer data blindly.
 Do not prune the rollback images until the upgrade is qualified.
 
+## Video mode
+
+`BPANE_H264_MODE` in `runtime/host-runtime.env` selects how H.264 is used:
+`video_tiles` (the bundle's value and the default when unset) encodes only a
+detected video region and keeps the rest of the page as lossless tiles, `always`
+encodes the whole screen, and `off` disables video. An unrecognised value now
+falls back to `video_tiles` with a warning in the browser log; it previously
+selected `always`.
+
+When the viewer loses video data it keeps the last good picture and resumes at
+the encoder's next keyframe (`BPANE_H264_GOP`, by default two seconds of
+frames) instead of showing corrupted frames. A larger keyframe interval
+lengthens that pause.
+
 ## Troubleshooting
 
 | Symptom | Checks |

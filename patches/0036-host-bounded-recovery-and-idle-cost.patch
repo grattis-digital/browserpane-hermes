@@ -1,0 +1,1347 @@
+diff --git a/code/apps/bpane-host/src/capture/ffmpeg.rs b/code/apps/bpane-host/src/capture/ffmpeg.rs
+index 1f9420b..0f18d1d 100644
+--- a/code/apps/bpane-host/src/capture/ffmpeg.rs
++++ b/code/apps/bpane-host/src/capture/ffmpeg.rs
+@@ -105,6 +105,7 @@ fn pipeline_thread(
+     let mut bitrate_override: Option<String> = None;
+     let mut maxrate_override: Option<String> = None;
+     let mut capture_region: Option<CaptureRegion> = None;
++    let mut nal_backpressure = NalBackpressure::default();
+ 
+     // Ensure even dimensions for H.264
+     width &= !1;
+@@ -166,7 +167,7 @@ fn pipeline_thread(
+                     "pipeline bitrate hint (stored for next restart)"
+                 );
+                 bitrate_override = Some(format!("{}k", target_bps / 1000));
+-                maxrate_override = Some(format!("{}k", target_bps * 2 / 1000));
++                maxrate_override = Some(format!("{}k", maxrate_kbps(target_bps)));
+                 // Don't restart FFmpeg just for a bitrate change — it causes
+                 // visible glitches. The new bitrate will take effect on the
+                 // next resize or natural restart.
+@@ -262,7 +263,7 @@ fn pipeline_thread(
+                         }
+                         PipelineCmd::BitrateHint(target_bps) => {
+                             bitrate_override = Some(format!("{}k", target_bps / 1000));
+-                            maxrate_override = Some(format!("{}k", target_bps * 2 / 1000));
++                            maxrate_override = Some(format!("{}k", maxrate_kbps(target_bps)));
+                         }
+                         PipelineCmd::SetEnabled(enabled) => {
+                             if enabled {
+@@ -343,7 +344,7 @@ fn pipeline_thread(
+ 
+                 // Extract complete NAL units and send them
+                 while let Some(nal) = extract_nal(&mut nal_buf) {
+-                    let nal_type = if nal.len() > 4 { nal[4] & 0x1F } else { 0 };
++                    let nal_type = nal_unit_type(&nal);
+                     // Mark non-VCL NALs as keyframes so they're never dropped
+                     // by the damage gate. SPS(7), PPS(8), SEI(6), and IDR(5)
+                     // are all essential for decoder init and must always be sent.
+@@ -362,10 +363,10 @@ fn pipeline_thread(
+                         height: active_capture.h,
+                     };
+ 
+-                    if nal_tx.try_send(frame).is_err() {
+-                        // Receiver dropped or full — session ended or backpressure
+-                        // Just drop the frame on backpressure
+-                    }
++                    // Receiver dropped or full — session ended or backpressure.
++                    // Backpressure still drops, but never leaves the viewer a
++                    // stream that it cannot decode.
++                    nal_backpressure.forward(&nal_tx, nal_type, frame);
+                 }
+             }
+             Err(e) => {
+@@ -386,6 +387,101 @@ fn pipeline_thread(
+     }
+ }
+ 
++/// `-maxrate` for a bitrate hint: twice the target, without `u32` overflow.
++fn maxrate_kbps(target_bps: u32) -> u32 {
++    target_bps.saturating_mul(2) / 1000
++}
++
++/// H.264 NAL unit type of one Annex B unit as returned by `extract_nal`.
++/// x264 writes a three-byte start code before a keyframe slice that follows
++/// its parameter sets, so the header is not always at offset 4.
++fn nal_unit_type(nal: &[u8]) -> u8 {
++    let header = if nal.starts_with(&[0, 0, 1]) { 3 } else { 4 };
++    nal.get(header).map_or(0, |byte| byte & 0x1F)
++}
++
++/// What the pipeline does with encoded NAL units when the bridge is slow.
++///
++/// The channel is bounded and this thread must keep serving commands, so a
++/// full channel still drops. Dropping any unit leaves the viewer without a
++/// reference picture, and forwarding what follows would only be decoded into
++/// garbage. After a drop every unit is therefore withheld until a complete
++/// keyframe group (repeated parameter sets and IDR slice) has been queued, so
++/// the viewer holds its last good picture and resumes on that keyframe. If a
++/// parameter set or the IDR slice itself does not fit, the rest of its group
++/// and the deltas up to the next complete group are withheld with it.
++///
++/// The encoder cannot be asked for a keyframe (it is a child process without
++/// a control channel), so recovery waits for the next one: at most one GOP.
++#[derive(Default)]
++struct NalBackpressure {
++    /// A unit was dropped; delta slices now depend on a picture never sent.
++    awaiting_keyframe: bool,
++    /// Part of the current keyframe group was dropped; its IDR cannot resume.
++    keyframe_group_broken: bool,
++    dropped_delta_nals: u64,
++    dropped_keyframe_nals: u64,
++    last_reported: Option<std::time::Instant>,
++}
++
++impl NalBackpressure {
++    fn forward(
++        &mut self,
++        nal_tx: &std_mpsc::SyncSender<EncodedFrame>,
++        nal_type: u8,
++        frame: EncodedFrame,
++    ) {
++        // IDR slice, SEI, SPS, PPS: the units marked `is_keyframe` above.
++        if !matches!(nal_type, 5 | 6 | 7 | 8) {
++            // Any other unit ends the keyframe group that preceded it.
++            self.keyframe_group_broken = false;
++            if self.awaiting_keyframe {
++                self.dropped_delta_nals += 1;
++            } else if let Err(std_mpsc::TrySendError::Full(_)) = nal_tx.try_send(frame) {
++                self.awaiting_keyframe = true;
++                self.dropped_delta_nals += 1;
++                tracing::debug!("video backpressure: dropping until the next keyframe");
++            }
++            return;
++        }
++        if nal_type == 7 {
++            // repeat-headers=1: an SPS opens every keyframe group.
++            self.keyframe_group_broken = false;
++        }
++        if self.keyframe_group_broken {
++            self.dropped_keyframe_nals += 1;
++            return;
++        }
++        match nal_tx.try_send(frame) {
++            Ok(()) => {
++                if nal_type == 5 && self.awaiting_keyframe {
++                    self.awaiting_keyframe = false;
++                    // A slow viewer can repeat this every GOP; report in bulk.
++                    if self
++                        .last_reported
++                        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(10))
++                    {
++                        self.last_reported = Some(std::time::Instant::now());
++                        tracing::warn!(
++                            dropped_delta_nals = self.dropped_delta_nals,
++                            dropped_keyframe_nals = self.dropped_keyframe_nals,
++                            "video backpressure: NAL units were dropped; resumed at a keyframe"
++                        );
++                        self.dropped_delta_nals = 0;
++                        self.dropped_keyframe_nals = 0;
++                    }
++                }
++            }
++            Err(std_mpsc::TrySendError::Full(_)) => {
++                self.awaiting_keyframe = true;
++                self.keyframe_group_broken = true;
++                self.dropped_keyframe_nals += 1;
++            }
++            Err(std_mpsc::TrySendError::Disconnected(_)) => {}
++        }
++    }
++}
++
+ fn clamp_capture_region(
+     region: CaptureRegion,
+     screen_w: u32,
+@@ -842,6 +938,114 @@ mod tests {
+         "Modeline \"1280x720_60.00\" 74.50 1280 1344 1472 1664 720 723 728 748 -hsync +vsync";
+     const DUMMY_1360: &str = "Screen 0: minimum 64 x 64, current 1360 x 768, maximum 32767 x 32767\nDUMMY0 connected primary 1360x768+0+0 (normal left inverted right x axis y axis) 0mm x 0mm\n   bpane-exact-1360x768_60 59.80*\nDUMMY1 disconnected (normal left inverted right x axis y axis)\n";
+ 
++    /// One Annex B unit of the given type; `long` selects a four-byte start code.
++    fn nal(nal_type: u8, long: bool) -> EncodedFrame {
++        let mut data = if long {
++            vec![0, 0, 0, 1]
++        } else {
++            vec![0, 0, 1]
++        };
++        // nal_ref_idc 3, then a first payload byte as x264 writes it: the
++        // slice header of an I slice (0x88) or of a P slice (0x9a).
++        data.extend([0x60 | nal_type, if nal_type == 5 { 0x88 } else { 0x9a }]);
++        EncodedFrame {
++            data,
++            is_keyframe: matches!(nal_type, 5 | 6 | 7 | 8),
++            pts_us: 0,
++            width: 2,
++            height: 2,
++        }
++    }
++
++    fn forward_all(
++        policy: &mut NalBackpressure,
++        nal_tx: &std_mpsc::SyncSender<EncodedFrame>,
++        nal_types: &[u8],
++    ) {
++        for &nal_type in nal_types {
++            // As x264 does: only the IDR slice after its headers is short.
++            let frame = nal(nal_type, nal_type != 5);
++            policy.forward(nal_tx, nal_unit_type(&frame.data), frame);
++        }
++    }
++
++    fn drain(nal_rx: &std_mpsc::Receiver<EncodedFrame>) -> Vec<u8> {
++        nal_rx
++            .try_iter()
++            .map(|frame| nal_unit_type(&frame.data))
++            .collect()
++    }
++
++    #[test]
++    fn nal_type_is_read_behind_three_and_four_byte_start_codes() {
++        for nal_type in [1, 5, 6, 7, 8] {
++            assert_eq!(nal_unit_type(&nal(nal_type, true).data), nal_type);
++            assert_eq!(nal_unit_type(&nal(nal_type, false).data), nal_type);
++        }
++        assert_eq!(nal_unit_type(&[0, 0, 1]), 0);
++        assert_eq!(nal_unit_type(&[0, 0, 0, 1]), 0);
++        assert_eq!(nal_unit_type(&[]), 0);
++    }
++
++    #[test]
++    fn bitrate_hint_maxrate_saturates_instead_of_overflowing() {
++        assert_eq!(maxrate_kbps(4_000_000), 8_000);
++        assert_eq!(maxrate_kbps(u32::MAX / 2 + 1), u32::MAX / 1000);
++        assert_eq!(maxrate_kbps(u32::MAX), u32::MAX / 1000);
++    }
++
++    #[test]
++    fn backpressure_withholds_deltas_until_the_next_complete_keyframe() {
++        let (nal_tx, nal_rx) = std_mpsc::sync_channel(4);
++        let mut policy = NalBackpressure::default();
++        // The bridge stalls: four deltas fill the channel, the fifth is lost.
++        forward_all(&mut policy, &nal_tx, &[1, 1, 1, 1, 1]);
++        assert_eq!(drain(&nal_rx), [1, 1, 1, 1]);
++        // The bridge has caught up, but these deltas reference the lost one.
++        forward_all(&mut policy, &nal_tx, &[1, 1]);
++        assert_eq!(drain(&nal_rx), [0u8; 0]);
++        // The next keyframe group is delivered whole and the stream resumes.
++        forward_all(&mut policy, &nal_tx, &[7, 8, 5, 1]);
++        assert_eq!(drain(&nal_rx), [7, 8, 5, 1]);
++        forward_all(&mut policy, &nal_tx, &[1, 1, 7, 8]);
++        assert_eq!(drain(&nal_rx), [1, 1, 7, 8]);
++    }
++
++    #[test]
++    fn keyframe_group_dropped_in_part_does_not_resume_the_stream() {
++        let (nal_tx, nal_rx) = std_mpsc::sync_channel(2);
++        let mut policy = NalBackpressure::default();
++        // Channel full exactly when a keyframe group starts: its SPS is lost.
++        forward_all(&mut policy, &nal_tx, &[1, 1, 7]);
++        assert_eq!(drain(&nal_rx), [1, 1]);
++        // Room again, but an IDR without its parameter sets must not resume,
++        // nor may the deltas that depend on it.
++        forward_all(&mut policy, &nal_tx, &[8, 5, 1, 1]);
++        assert_eq!(drain(&nal_rx), [0u8; 0]);
++        // Next group: the headers fit, the IDR slice does not.
++        forward_all(&mut policy, &nal_tx, &[7, 8, 5, 1]);
++        assert_eq!(drain(&nal_rx), [7, 8]);
++        // Only a group queued completely restarts the deltas.
++        forward_all(&mut policy, &nal_tx, &[7, 8]);
++        assert_eq!(drain(&nal_rx), [7, 8]);
++        forward_all(&mut policy, &nal_tx, &[5, 1]);
++        assert_eq!(drain(&nal_rx), [5, 1]);
++    }
++
++    #[test]
++    fn keyframe_without_repeated_headers_still_resumes_after_a_lost_one() {
++        let (nal_tx, nal_rx) = std_mpsc::sync_channel(1);
++        let mut policy = NalBackpressure::default();
++        forward_all(&mut policy, &nal_tx, &[1, 5]);
++        assert_eq!(drain(&nal_rx), [1]);
++        forward_all(&mut policy, &nal_tx, &[1]);
++        assert_eq!(drain(&nal_rx), [0u8; 0]);
++        forward_all(&mut policy, &nal_tx, &[5]);
++        assert_eq!(drain(&nal_rx), [5]);
++        forward_all(&mut policy, &nal_tx, &[1]);
++        assert_eq!(drain(&nal_rx), [1]);
++    }
++
+     #[test]
+     fn no_op_resize_rechecks_actual_geometry_after_failed_or_external_resize() {
+         let previous = (1360, 768);
+diff --git a/code/apps/bpane-host/src/cdp_video.rs b/code/apps/bpane-host/src/cdp_video.rs
+index a959e9b..9d1738c 100644
+--- a/code/apps/bpane-host/src/cdp_video.rs
++++ b/code/apps/bpane-host/src/cdp_video.rs
+@@ -23,6 +23,10 @@ mod browser_resize_tests;
+ #[path = "cdp_video/hint_retry_tests.rs"]
+ mod hint_retry_tests;
+ 
++#[cfg(test)]
++#[path = "cdp_video/text_command_tests.rs"]
++mod text_command_tests;
++
+ const DEFAULT_DEBUG_PORT: u16 = 9222;
+ const DEFAULT_POLL_MS: u64 = 80;
+ const EVAL_TIMEOUT_MS: u64 = 450;
+@@ -205,14 +209,20 @@ impl BrowserCdpHandle {
+         {
+             return false;
+         }
+-        match tokio::time::timeout(self.text_timeout + Duration::from_millis(20), response_rx).await
+-        {
++        // A command picked up just before its deadline is then in flight for
++        // up to the reply timeout. Giving up earlier would let the caller's
++        // XTEST fallback type text that Chromium is still about to insert.
++        match tokio::time::timeout(text_response_wait(self.text_timeout), response_rx).await {
+             Ok(Ok(sent)) => sent,
+             _ => false,
+         }
+     }
+ }
+ 
++fn text_response_wait(text_timeout: Duration) -> Duration {
++    text_timeout + Duration::from_millis(EVAL_TIMEOUT_MS + 20)
++}
++
+ fn can_dispatch_direct_wheel(hint: &PageHintState) -> bool {
+     hint.visible && hint.focused && !hint.focus_ambiguous
+ }
+@@ -1664,12 +1674,43 @@ async fn cdp_set_window_bounds(
+     .is_some()
+ }
+ 
++/// How a CDP command ended, for callers that must know whether it may still
++/// take effect.
++#[derive(Debug, PartialEq)]
++enum CdpCommandOutcome {
++    /// Chromium replied with a result.
++    Result(Value),
++    /// Chromium replied with an error: the command had no effect.
++    Rejected,
++    /// Nothing was written to the socket.
++    NotSent,
++    /// Written, but the reply deadline passed or the connection ended first.
++    /// Chromium may have executed, or may still execute, the command.
++    Unacknowledged,
++}
++
+ async fn send_cdp_command(
+     stream: &mut CdpWsStream,
+     request_id: &mut u64,
+     method: &str,
+     params: Value,
+ ) -> Option<Value> {
++    match send_cdp_command_tracked(stream, request_id, method, params).await {
++        CdpCommandOutcome::Result(result) => Some(result),
++        _ => None,
++    }
++}
++
++async fn send_cdp_command_tracked(
++    stream: &mut CdpWsStream,
++    request_id: &mut u64,
++    method: &str,
++    params: Value,
++) -> CdpCommandOutcome {
++    let reply_outcome = |reply: Option<Value>| match reply {
++        Some(result) => CdpCommandOutcome::Result(result),
++        None => CdpCommandOutcome::Rejected,
++    };
+     let current_request_id = *request_id;
+     *request_id = request_id.wrapping_add(1).max(1);
+     let cmd = json!({
+@@ -1680,7 +1721,7 @@ async fn send_cdp_command(
+     .to_string();
+ 
+     if stream.send(Message::Text(cmd.into())).await.is_err() {
+-        return None;
++        return CdpCommandOutcome::NotSent;
+     }
+ 
+     let deadline = tokio::time::Instant::now() + Duration::from_millis(EVAL_TIMEOUT_MS);
+@@ -1689,28 +1730,30 @@ async fn send_cdp_command(
+         match tokio::time::timeout(remaining, stream.next()).await {
+             Ok(Some(Ok(Message::Text(text)))) => {
+                 if let Some(result) = parse_cdp_command_reply(text.as_ref(), current_request_id) {
+-                    return result;
++                    return reply_outcome(result);
+                 }
+             }
+             Ok(Some(Ok(Message::Binary(bytes)))) => {
+                 if let Ok(text) = std::str::from_utf8(bytes.as_ref()) {
+                     if let Some(result) = parse_cdp_command_reply(text, current_request_id) {
+-                        return result;
++                        return reply_outcome(result);
+                     }
+                 }
+             }
+             Ok(Some(Ok(Message::Ping(payload)))) => {
+                 if stream.send(Message::Pong(payload)).await.is_err() {
+-                    return None;
++                    return CdpCommandOutcome::Unacknowledged;
+                 }
+             }
+-            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => return None,
++            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
++                return CdpCommandOutcome::Unacknowledged
++            }
+             Ok(Some(Ok(_))) => {}
+             Err(_) => break,
+         }
+     }
+ 
+-    None
++    CdpCommandOutcome::Unacknowledged
+ }
+ 
+ fn parse_cdp_command_reply(payload: &str, request_id: u64) -> Option<Option<Value>> {
+@@ -2091,7 +2134,7 @@ async fn handle_text_command(
+         return true;
+     }
+ 
+-    let sent = send_cdp_command(
++    let outcome = send_cdp_command_tracked(
+         stream,
+         request_id,
+         "Input.insertText",
+@@ -2099,10 +2142,16 @@ async fn handle_text_command(
+             "text": cmd.text,
+         }),
+     )
+-    .await
+-    .is_some();
+-    let _ = cmd.response.send(sent);
+-    sent
++    .await;
++    // The caller types the text through XTEST when told it was not injected.
++    // Once the command has been written, only an explicit error rules out that
++    // Chromium inserts it: a missing reply must not make the text appear twice.
++    let injected = matches!(
++        outcome,
++        CdpCommandOutcome::Result(_) | CdpCommandOutcome::Unacknowledged
++    );
++    let _ = cmd.response.send(injected);
++    matches!(outcome, CdpCommandOutcome::Result(_))
+ }
+ 
+ #[cfg(test)]
+diff --git a/code/apps/bpane-host/src/cdp_video/text_command_tests.rs b/code/apps/bpane-host/src/cdp_video/text_command_tests.rs
+new file mode 100644
+index 0000000..c76aab1
+--- /dev/null
++++ b/code/apps/bpane-host/src/cdp_video/text_command_tests.rs
+@@ -0,0 +1,170 @@
++//! `Input.insertText` against a private scripted CDP peer; no Chromium.
++//! The caller types the text through XTEST whenever it is told the CDP path
++//! did not inject it, so a wrong `false` here is a doubled character.
++
++use super::*;
++use tokio::net::TcpListener;
++
++enum PeerReply {
++    Result,
++    Error,
++    /// The command arrives, the reply never does.
++    Silent,
++}
++
++/// Returns (reported as injected, connection kept, request the peer saw).
++async fn insert_text(reply: PeerReply) -> (bool, bool, Value) {
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let address = listener.local_addr().unwrap();
++    let peer = tokio::spawn(async move {
++        let (socket, _) = listener.accept().await.unwrap();
++        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
++        let request: Value =
++            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
++        let answer = match reply {
++            PeerReply::Result => Some(json!({"id": request["id"], "result": {}})),
++            PeerReply::Error => Some(json!({"id": request["id"], "error": {
++                "code": -32000, "message": "scripted insertText rejection"
++            }})),
++            PeerReply::Silent => None,
++        };
++        if let Some(answer) = answer {
++            ws.send(Message::Text(answer.to_string().into()))
++                .await
++                .unwrap();
++        }
++        // A slow peer is still connected. A second command would be a retry
++        // of text that may already have been inserted.
++        while let Some(message) = ws.next().await {
++            if message.unwrap().is_close() {
++                break;
++            }
++            panic!("unexpected extra command");
++        }
++        request
++    });
++    let (mut ws, _) = connect_async(format!("ws://{address}")).await.unwrap();
++    let shared = Arc::new(Mutex::new(PageHintState {
++        visible: true,
++        focused: true,
++        ..Default::default()
++    }));
++    let (response, response_rx) = oneshot::channel();
++    let mut id = 1;
++    let kept = handle_text_command(
++        &mut ws,
++        &shared,
++        TextCommand {
++            text: "\u{e9}".to_owned(),
++            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
++            response,
++        },
++        &mut id,
++    )
++    .await;
++    let injected = response_rx.await.unwrap();
++    ws.close(None).await.unwrap();
++    let request = peer.await.unwrap();
++    (injected, kept, request)
++}
++
++#[tokio::test]
++async fn written_but_unacknowledged_text_is_not_handed_to_the_xtest_fallback() {
++    // The client's own reply deadline drives this exchange; no test sleep.
++    let (injected, kept, request) =
++        tokio::time::timeout(Duration::from_secs(3), insert_text(PeerReply::Silent))
++            .await
++            .unwrap();
++    assert_eq!(request["method"], "Input.insertText");
++    assert_eq!(request["params"]["text"], "\u{e9}");
++    assert!(injected, "Chromium may still insert the text it was sent");
++    assert!(
++        !kept,
++        "a connection that stopped answering is still replaced"
++    );
++}
++
++#[tokio::test]
++async fn rejected_text_still_falls_back_and_acknowledged_text_does_not() {
++    let (injected, kept, _) =
++        tokio::time::timeout(Duration::from_secs(3), insert_text(PeerReply::Error))
++            .await
++            .unwrap();
++    assert!(!injected, "an explicit error proves nothing was inserted");
++    assert!(!kept);
++
++    let (injected, kept, _) =
++        tokio::time::timeout(Duration::from_secs(3), insert_text(PeerReply::Result))
++            .await
++            .unwrap();
++    assert!(injected);
++    assert!(kept);
++}
++
++#[tokio::test]
++async fn text_that_was_never_written_falls_back() {
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let address = listener.local_addr().unwrap();
++    let peer = tokio::spawn(async move {
++        let (socket, _) = listener.accept().await.unwrap();
++        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
++        while let Some(message) = ws.next().await {
++            match message {
++                Ok(message) if message.is_close() => break,
++                Ok(_) => panic!("no command may reach the peer"),
++                Err(_) => break,
++            }
++        }
++    });
++    let (mut ws, _) = connect_async(format!("ws://{address}")).await.unwrap();
++    ws.close(None).await.unwrap();
++    let shared = Arc::new(Mutex::new(PageHintState {
++        visible: true,
++        focused: true,
++        ..Default::default()
++    }));
++    let (response, response_rx) = oneshot::channel();
++    let mut id = 1;
++    let kept = handle_text_command(
++        &mut ws,
++        &shared,
++        TextCommand {
++            text: "\u{e9}".to_owned(),
++            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
++            response,
++        },
++        &mut id,
++    )
++    .await;
++    assert!(!response_rx.await.unwrap());
++    assert!(!kept);
++    peer.await.unwrap();
++}
++
++#[tokio::test(start_paused = true)]
++async fn dispatcher_outwaits_a_text_command_that_is_still_in_flight() {
++    let text_timeout = Duration::from_millis(DEFAULT_TEXT_CMD_TIMEOUT_MS);
++    let (wheel_tx, _wheel_rx) = mpsc::channel::<WheelCommand>(1);
++    let (text_tx, mut text_rx) = mpsc::channel::<TextCommand>(1);
++    // Stand-in for the hint task: busy with its probe until just before the
++    // command expires, then the written command goes unanswered for the full
++    // reply timeout and is reported as injected.
++    let task = tokio::spawn(async move {
++        let cmd = text_rx.recv().await.unwrap();
++        tokio::time::sleep_until(cmd.deadline - Duration::from_millis(1)).await;
++        tokio::time::sleep(Duration::from_millis(EVAL_TIMEOUT_MS)).await;
++        let _ = cmd.response.send(true);
++    });
++    let handle = BrowserCdpHandle {
++        task,
++        wheel_tx,
++        text_tx,
++        wheel_timeout: Duration::from_millis(DEFAULT_WHEEL_CMD_TIMEOUT_MS),
++        wheel_step_interval: Duration::from_millis(DEFAULT_WHEEL_STEP_INTERVAL_MS),
++        text_timeout,
++    };
++    assert!(
++        handle.dispatch_text("\u{e9}".to_owned()).await,
++        "giving up while the command is in flight lets XTEST type it again"
++    );
++}
+diff --git a/code/apps/bpane-host/src/config/mod.rs b/code/apps/bpane-host/src/config/mod.rs
+index 4d54c1f..d0e4f5e 100644
+--- a/code/apps/bpane-host/src/config/mod.rs
++++ b/code/apps/bpane-host/src/config/mod.rs
+@@ -35,9 +35,9 @@ impl H264Mode {
+             _ => {
+                 warn!(
+                     value = %raw,
+-                    "invalid BPANE_H264_MODE, defaulting to `always`"
++                    "invalid BPANE_H264_MODE, using default `video_tiles`"
+                 );
+-                Self::Always
++                Self::VideoTiles
+             }
+         }
+     }
+diff --git a/code/apps/bpane-host/src/config/tests.rs b/code/apps/bpane-host/src/config/tests.rs
+index 4bcbd98..8fe66e4 100644
+--- a/code/apps/bpane-host/src/config/tests.rs
++++ b/code/apps/bpane-host/src/config/tests.rs
+@@ -44,6 +44,20 @@ fn h264_mode_defaults_to_video_tiles() {
+     assert_eq!(H264Mode::from_env(), H264Mode::VideoTiles);
+ }
+ 
++#[test]
++fn h264_mode_invalid_value_uses_the_default_not_always() {
++    let _environment = EnvironmentFixture::capture(&["BPANE_H264_MODE"]);
++    for value in ["video_tile", "auto", "1", "alway s"] {
++        std::env::set_var("BPANE_H264_MODE", value);
++        assert_eq!(H264Mode::from_env(), H264Mode::VideoTiles, "{value}");
++    }
++    // Explicit values keep their meaning.
++    std::env::set_var("BPANE_H264_MODE", " Always ");
++    assert_eq!(H264Mode::from_env(), H264Mode::Always);
++    std::env::set_var("BPANE_H264_MODE", "off");
++    assert_eq!(H264Mode::from_env(), H264Mode::Off);
++}
++
+ #[test]
+ fn h264_mode_always_starts_enabled() {
+     assert!(H264Mode::Always.starts_enabled());
+diff --git a/code/apps/bpane-host/src/session.rs b/code/apps/bpane-host/src/session.rs
+index 8711676..ac2e08c 100644
+--- a/code/apps/bpane-host/src/session.rs
++++ b/code/apps/bpane-host/src/session.rs
+@@ -21,6 +21,54 @@ use crate::message_dispatch;
+ use crate::tile_loop;
+ use crate::VideoTileInfo;
+ 
++/// How long the NAL bridge keeps its XDamage tracker without an encoded frame
++/// to gate. An active encoder emits a NAL every frame interval.
++const BRIDGE_DAMAGE_IDLE_RELEASE: std::time::Duration = std::time::Duration::from_secs(1);
++
++/// The NAL bridge's damage tracker, held only while encoded frames are consumed.
++///
++/// A RAW_RECTANGLES tracker makes the X server queue one event per damage
++/// rectangle, and the bridge reads them only when a NAL arrives. With the
++/// encoder disabled (the default `video_tiles` mode without video) nothing
++/// would ever read that queue, so the tracker is released while idle and
++/// reopened by the next encoded frame.
++struct BridgeDamage<T, F> {
++    open: F,
++    /// `None`: released. `Some(None)`: opened, but XDamage is unavailable.
++    tracker: Option<Option<T>>,
++}
++
++impl<T, F: FnMut() -> Option<T>> BridgeDamage<T, F> {
++    fn new(open: F) -> Self {
++        Self {
++            open,
++            tracker: None,
++        }
++    }
++
++    /// Block for the next encoded frame, releasing the tracker once `idle`
++    /// passes without one. Returns `None` when the encoder side is gone.
++    fn next_frame<E>(
++        &mut self,
++        nal_rx: &std::sync::mpsc::Receiver<E>,
++        idle: std::time::Duration,
++    ) -> Option<E> {
++        if self.tracker.is_some() {
++            match nal_rx.recv_timeout(idle) {
++                Ok(encoded) => return Some(encoded),
++                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => self.tracker = None,
++                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
++            }
++        }
++        nal_rx.recv().ok()
++    }
++
++    /// The tracker for the frame being forwarded, opened on first use.
++    fn tracker(&mut self) -> &mut Option<T> {
++        self.tracker.get_or_insert_with(&mut self.open)
++    }
++}
++
+ /// Run the production FFmpeg + tile session.
+ pub async fn run_ffmpeg_session(
+     width: u32,
+@@ -111,19 +159,23 @@ pub async fn run_ffmpeg_session(
+     let cmd_tx_for_bridge = cmd_tx.clone();
+     let (video_tx, mut video_rx) = mpsc::channel::<Frame>(128);
+     let bridge = tokio::task::spawn_blocking(move || {
+-        let mut damage = capture::x11::DamageTracker::with_options(
+-            &display_for_bridge,
+-            Some(cursor_pos_for_bridge),
+-            None,
+-            Some(input_activity_for_bridge),
+-        )
+-        .ok()
+-        .flatten();
+-        if damage.is_some() {
+-            debug!("damage gating: active");
+-        }
++        let mut damage = BridgeDamage::new(move || {
++            let damage = capture::x11::DamageTracker::with_options(
++                &display_for_bridge,
++                Some(cursor_pos_for_bridge.clone()),
++                None,
++                Some(input_activity_for_bridge.clone()),
++            )
++            .ok()
++            .flatten();
++            if damage.is_some() {
++                debug!("damage gating: active");
++            }
++            damage
++        });
+         let mut bridge_encoder_disabled = false;
+-        while let Ok(encoded) = nal_rx.recv() {
++        while let Some(encoded) = damage.next_frame(&nal_rx, BRIDGE_DAMAGE_IDLE_RELEASE) {
++            let damage = damage.tracker();
+             let tiles_on = tiles_active_for_bridge.load(std::sync::atomic::Ordering::Relaxed);
+             if tiles_on && !bridge_encoder_disabled {
+                 bridge_encoder_disabled = true;
+@@ -294,3 +346,96 @@ pub async fn run_ffmpeg_session(
+     }
+     result
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::Arc;
++    use std::time::{Duration, Instant};
++
++    use super::BridgeDamage;
++
++    /// Stands in for the X connection: alive from open until drop.
++    struct FakeTracker(Arc<AtomicUsize>);
++
++    impl Drop for FakeTracker {
++        fn drop(&mut self) {
++            self.0.fetch_sub(1, Ordering::SeqCst);
++        }
++    }
++
++    #[test]
++    fn bridge_damage_tracker_is_not_held_while_the_encoder_is_idle() {
++        let live = Arc::new(AtomicUsize::new(0));
++        let opens = Arc::new(AtomicUsize::new(0));
++        let (live_for_open, opens_for_open) = (live.clone(), opens.clone());
++        let mut damage = BridgeDamage::new(move || {
++            opens_for_open.fetch_add(1, Ordering::SeqCst);
++            live_for_open.fetch_add(1, Ordering::SeqCst);
++            Some(FakeTracker(live_for_open.clone()))
++        });
++        let (nal_tx, nal_rx) = std::sync::mpsc::sync_channel::<u32>(4);
++        let idle = Duration::from_millis(1);
++
++        // Encoder disabled from the start: nothing is opened without a frame.
++        assert_eq!(live.load(Ordering::SeqCst), 0);
++        assert_eq!(opens.load(Ordering::SeqCst), 0);
++
++        // Frames arriving back to back keep one tracker.
++        nal_tx.send(1).unwrap();
++        nal_tx.send(2).unwrap();
++        assert_eq!(damage.next_frame(&nal_rx, idle), Some(1));
++        assert!(damage.tracker().is_some());
++        assert_eq!(damage.next_frame(&nal_rx, idle), Some(2));
++        assert!(damage.tracker().is_some());
++        assert_eq!(opens.load(Ordering::SeqCst), 1);
++        assert_eq!(live.load(Ordering::SeqCst), 1);
++
++        // The encoder goes idle. The next frame is produced only after the
++        // tracker was observed released (or a generous deadline, so that a
++        // regression fails the assertion below instead of hanging).
++        let live_for_encoder = live.clone();
++        let encoder = std::thread::spawn(move || {
++            let deadline = Instant::now() + Duration::from_secs(5);
++            while live_for_encoder.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
++                std::thread::yield_now();
++            }
++            let released = live_for_encoder.load(Ordering::SeqCst) == 0;
++            nal_tx.send(3).unwrap();
++            released
++        });
++        assert_eq!(damage.next_frame(&nal_rx, idle), Some(3));
++        assert!(
++            encoder.join().unwrap(),
++            "an idle encoder must not leave an unread damage tracker open"
++        );
++
++        // The first frame after the idle period reopens it exactly once.
++        assert!(damage.tracker().is_some());
++        assert_eq!(opens.load(Ordering::SeqCst), 2);
++        assert_eq!(live.load(Ordering::SeqCst), 1);
++
++        // Encoder gone: the bridge loop ends.
++        assert_eq!(damage.next_frame(&nal_rx, idle), None);
++    }
++
++    #[test]
++    fn bridge_damage_unavailable_tracker_is_not_reopened_per_frame() {
++        let opens = Arc::new(AtomicUsize::new(0));
++        let opens_for_open = opens.clone();
++        let mut damage = BridgeDamage::new(move || {
++            opens_for_open.fetch_add(1, Ordering::SeqCst);
++            None::<FakeTracker>
++        });
++        let (nal_tx, nal_rx) = std::sync::mpsc::sync_channel::<u32>(4);
++        for nal in 0..3 {
++            nal_tx.send(nal).unwrap();
++            assert_eq!(
++                damage.next_frame(&nal_rx, Duration::from_secs(5)),
++                Some(nal)
++            );
++            assert!(damage.tracker().is_none());
++        }
++        assert_eq!(opens.load(Ordering::SeqCst), 1);
++    }
++}
+diff --git a/code/apps/bpane-host/src/tile_loop/emit.rs b/code/apps/bpane-host/src/tile_loop/emit.rs
+index a70a987..30ba3b7 100644
+--- a/code/apps/bpane-host/src/tile_loop/emit.rs
++++ b/code/apps/bpane-host/src/tile_loop/emit.rs
+@@ -162,7 +162,7 @@ impl super::TileCaptureThread {
+         // Include the clipped bottom row when the content grid is offset.
+         let snapshot_prefix = self
+             .emitter
+-            .begin_requested_snapshot(&self.grid, self.grid_offset_y);
++            .begin_admitted_snapshot(&self.grid, self.grid_offset_y);
+         if snapshot_prefix.is_some() {
+             all_dirty = snapshot_tile_coords(&self.grid, self.grid_offset_y);
+         }
+diff --git a/code/apps/bpane-host/src/tile_loop/mod.rs b/code/apps/bpane-host/src/tile_loop/mod.rs
+index d6a7f04..a65c6d5 100644
+--- a/code/apps/bpane-host/src/tile_loop/mod.rs
++++ b/code/apps/bpane-host/src/tile_loop/mod.rs
+@@ -111,6 +111,7 @@ pub struct TileCaptureThread {
+     pub(crate) scroll_small_edge_strip_residual_rows_total: u64,
+     pub(crate) scroll_small_edge_strip_residual_area_px_total: u64,
+     pub(crate) client_cache_miss_reports_total: u64,
++    pub(crate) scroll_stats_gate: scroll_send::ScrollStatsGate,
+     pub(crate) scroll_thin_mode_active: bool,
+     pub(crate) scroll_residual_was_active: bool,
+     pub(crate) scroll_quiet_frames: u8,
+@@ -281,6 +282,7 @@ impl TileCaptureThread {
+             scroll_small_edge_strip_residual_rows_total: 0,
+             scroll_small_edge_strip_residual_area_px_total: 0,
+             client_cache_miss_reports_total: 0,
++            scroll_stats_gate: Default::default(),
+             scroll_thin_mode_active: false,
+             scroll_residual_was_active: false,
+             scroll_quiet_frames: 0,
+diff --git a/code/apps/bpane-host/src/tile_loop/run.rs b/code/apps/bpane-host/src/tile_loop/run.rs
+index aa7385d..5a99e55 100644
+--- a/code/apps/bpane-host/src/tile_loop/run.rs
++++ b/code/apps/bpane-host/src/tile_loop/run.rs
+@@ -102,7 +102,6 @@ impl super::TileCaptureThread {
+                 self.emitter.handle_cache_miss(col, row, hash);
+                 self.client_cache_miss_reports_total =
+                     self.client_cache_miss_reports_total.saturating_add(1);
+-                force_refresh = true;
+                 tracing::trace!(
+                     frame_seq,
+                     col,
+@@ -111,6 +110,16 @@ impl super::TileCaptureThread {
+                     "tile cache miss reported by client"
+                 );
+             }
++            // Requested snapshots are rate limited. One deferred by the limit
++            // is admitted by a later pass of this loop, also on an idle page.
++            if self
++                .emitter
++                .admit_requested_snapshot(std::time::Instant::now())
++            {
++                force_refresh = true;
++                // The snapshot may serve a viewer that has no counters yet.
++                self.scroll_stats_gate.request_resend();
++            }
+             if !force_refresh {
+                 let hint = {
+                     let guard = match self.browser_video_hint.lock() {
+@@ -134,6 +143,10 @@ impl super::TileCaptureThread {
+                 None => true,
+             };
+             if !has_damage && !force_refresh {
++                // Telemetry held back by its rate limit converges while idle.
++                if !self.send_scroll_stats_if_due(std::time::Instant::now()) {
++                    return;
++                }
+                 if let Some(dt) = self.damage.as_mut() {
+                     dt.wait_for_damage(std::time::Duration::from_millis(50));
+                 }
+diff --git a/code/apps/bpane-host/src/tile_loop/scroll_send.rs b/code/apps/bpane-host/src/tile_loop/scroll_send.rs
+index cfd51e4..e8e9c30 100644
+--- a/code/apps/bpane-host/src/tile_loop/scroll_send.rs
++++ b/code/apps/bpane-host/src/tile_loop/scroll_send.rs
+@@ -110,8 +110,54 @@ impl super::TileCaptureThread {
+         }
+ 
+         // Export cumulative host-side residual telemetry to client.
++        if !self.send_scroll_stats_if_due(self.last_capture) {
++            return ScrollEmitResult {
++                all_dirty: residual.all_dirty,
++                detected_scroll_frame,
++                scroll_residual_ratio: residual.scroll_residual_ratio,
++                scroll_residual_fallback_full: residual.scroll_residual_fallback_full,
++                scroll_residual_tiles_frame: residual.scroll_residual_tiles_frame,
++                scroll_potential_tiles_frame: residual.scroll_potential_tiles_frame,
++                scroll_saved_tiles_frame: residual.scroll_saved_tiles_frame,
++                scroll_saved_ratio_frame: residual.scroll_saved_ratio_frame,
++                scroll_emit_ratio_frame: residual.scroll_emit_ratio_frame,
++                scroll_thin_mode_frame: residual.scroll_thin_mode_frame,
++                scroll_thin_repair_frame: residual.scroll_thin_repair_frame,
++            };
++        }
++
++        ScrollEmitResult {
++            all_dirty: residual.all_dirty,
++            detected_scroll_frame,
++            scroll_residual_ratio: residual.scroll_residual_ratio,
++            scroll_residual_fallback_full: residual.scroll_residual_fallback_full,
++            scroll_residual_tiles_frame: residual.scroll_residual_tiles_frame,
++            scroll_potential_tiles_frame: residual.scroll_potential_tiles_frame,
++            scroll_saved_tiles_frame: residual.scroll_saved_tiles_frame,
++            scroll_saved_ratio_frame: residual.scroll_saved_ratio_frame,
++            scroll_emit_ratio_frame: residual.scroll_emit_ratio_frame,
++            scroll_thin_mode_frame: residual.scroll_thin_mode_frame,
++            scroll_thin_repair_frame: residual.scroll_thin_repair_frame,
++        }
++    }
++
++    /// Send the cumulative ScrollStats telemetry when the gate allows it: a
++    /// counter changed since the last frame sent and the minimum interval has
++    /// elapsed. Called for every admitted capture and from the idle wait, so
++    /// the latest values still reach viewers once the page settles.
++    ///
++    /// Returns `false` if the tile channel is closed.
++    pub(crate) fn send_scroll_stats_if_due(&mut self, now: std::time::Instant) -> bool {
++        let scroll_stats = self.scroll_stats_message();
++        match self.scroll_stats_gate.take_due(scroll_stats, now) {
++            Some(scroll_stats) => self.tile_tx.blocking_send(scroll_stats.to_frame()).is_ok(),
++            None => true,
++        }
++    }
++
++    fn scroll_stats_message(&self) -> bpane_protocol::TileMessage {
+         let to_u32_sat = |v: u64| -> u32 { v.min(u32::MAX as u64) as u32 };
+-        let scroll_stats_frame = bpane_protocol::TileMessage::ScrollStats {
++        bpane_protocol::TileMessage::ScrollStats {
+             scroll_batches_total: to_u32_sat(self.scroll_residual_batches_total),
+             scroll_full_fallbacks_total: to_u32_sat(self.scroll_residual_fallback_full_total),
+             scroll_potential_tiles_total: to_u32_sat(self.scroll_potential_tiles_total),
+@@ -162,35 +208,155 @@ impl super::TileCaptureThread {
+             host_sent_hash_evictions_total: to_u32_sat(self.emitter.sent_hash_evictions_total()),
+             host_cache_miss_reports_total: to_u32_sat(self.client_cache_miss_reports_total),
+         }
+-        .to_frame();
+-        if self.tile_tx.blocking_send(scroll_stats_frame).is_err() {
+-            return ScrollEmitResult {
+-                all_dirty: residual.all_dirty,
+-                detected_scroll_frame,
+-                scroll_residual_ratio: residual.scroll_residual_ratio,
+-                scroll_residual_fallback_full: residual.scroll_residual_fallback_full,
+-                scroll_residual_tiles_frame: residual.scroll_residual_tiles_frame,
+-                scroll_potential_tiles_frame: residual.scroll_potential_tiles_frame,
+-                scroll_saved_tiles_frame: residual.scroll_saved_tiles_frame,
+-                scroll_saved_ratio_frame: residual.scroll_saved_ratio_frame,
+-                scroll_emit_ratio_frame: residual.scroll_emit_ratio_frame,
+-                scroll_thin_mode_frame: residual.scroll_thin_mode_frame,
+-                scroll_thin_repair_frame: residual.scroll_thin_repair_frame,
+-            };
++    }
++}
++
++/// Minimum spacing between ScrollStats telemetry frames.
++pub(crate) const SCROLL_STATS_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
++
++/// Decides when the cumulative ScrollStats counters are worth a frame.
++///
++/// They used to accompany every admitted capture. They are now sent only when
++/// a value differs from the last frame sent, and at most once per
++/// `SCROLL_STATS_MIN_INTERVAL`; a change inside the interval is not lost, it
++/// goes out with the first check after the interval.
++#[derive(Default)]
++pub(crate) struct ScrollStatsGate {
++    last_sent: Option<bpane_protocol::TileMessage>,
++    last_sent_at: Option<std::time::Instant>,
++}
++
++impl ScrollStatsGate {
++    /// Returns `stats` when it should be sent now, and records it as sent.
++    pub(crate) fn take_due(
++        &mut self,
++        stats: bpane_protocol::TileMessage,
++        now: std::time::Instant,
++    ) -> Option<bpane_protocol::TileMessage> {
++        if self
++            .last_sent_at
++            .is_some_and(|at| now.saturating_duration_since(at) < SCROLL_STATS_MIN_INTERVAL)
++            || self.last_sent.as_ref() == Some(&stats)
++        {
++            return None;
+         }
++        self.last_sent = Some(stats.clone());
++        self.last_sent_at = Some(now);
++        Some(stats)
++    }
+ 
+-        ScrollEmitResult {
+-            all_dirty: residual.all_dirty,
+-            detected_scroll_frame,
+-            scroll_residual_ratio: residual.scroll_residual_ratio,
+-            scroll_residual_fallback_full: residual.scroll_residual_fallback_full,
+-            scroll_residual_tiles_frame: residual.scroll_residual_tiles_frame,
+-            scroll_potential_tiles_frame: residual.scroll_potential_tiles_frame,
+-            scroll_saved_tiles_frame: residual.scroll_saved_tiles_frame,
+-            scroll_saved_ratio_frame: residual.scroll_saved_ratio_frame,
+-            scroll_emit_ratio_frame: residual.scroll_emit_ratio_frame,
+-            scroll_thin_mode_frame: residual.scroll_thin_mode_frame,
+-            scroll_thin_repair_frame: residual.scroll_thin_repair_frame,
++    /// A viewer may have joined or lost its state: repeat the current values
++    /// at the next opportunity even if no counter moved, still rate limited.
++    pub(crate) fn request_resend(&mut self) {
++        self.last_sent = None;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::{Duration, Instant};
++
++    use bpane_protocol::TileMessage;
++
++    use super::{ScrollStatsGate, SCROLL_STATS_MIN_INTERVAL};
++
++    fn stats(scroll_batches_total: u32, host_sent_hash_entries: u32) -> TileMessage {
++        TileMessage::ScrollStats {
++            scroll_batches_total,
++            scroll_full_fallbacks_total: 0,
++            scroll_potential_tiles_total: 0,
++            scroll_saved_tiles_total: 0,
++            scroll_non_quantized_fallbacks_total: 0,
++            scroll_residual_full_repaints_total: 0,
++            scroll_residual_interior_limit_fallbacks_total: 0,
++            scroll_residual_low_saved_ratio_fallbacks_total: 0,
++            scroll_residual_large_row_shift_fallbacks_total: 0,
++            scroll_residual_other_fallbacks_total: 0,
++            scroll_zero_saved_batches_total: 0,
++            scroll_split_region_batches_total: 0,
++            scroll_sticky_band_batches_total: 0,
++            scroll_chrome_tiles_total: 0,
++            scroll_exposed_strip_tiles_total: 0,
++            scroll_interior_residual_tiles_total: 0,
++            scroll_edge_strip_residual_tiles_total: 0,
++            scroll_small_edge_strip_residual_tiles_total: 0,
++            scroll_small_edge_strip_residual_rows_total: 0,
++            scroll_small_edge_strip_residual_area_px_total: 0,
++            host_sent_hash_entries,
++            host_sent_hash_evictions_total: 0,
++            host_cache_miss_reports_total: 0,
+         }
+     }
++
++    #[test]
++    fn unchanged_scroll_stats_are_sent_once_not_per_capture() {
++        let mut gate = ScrollStatsGate::default();
++        let start = Instant::now();
++        let frame = Duration::from_millis(33);
++        let sent = (0..300u32)
++            .filter(|n| gate.take_due(stats(0, 0), start + frame * *n).is_some())
++            .count();
++        assert_eq!(sent, 1, "the initial values go out with the first capture");
++    }
++
++    #[test]
++    fn changing_scroll_stats_are_sent_at_most_once_per_interval() {
++        let mut gate = ScrollStatsGate::default();
++        let start = Instant::now();
++        let frame = Duration::from_millis(33);
++        let mut sent_at = Vec::new();
++        // Ten seconds of captures, each of which moves a counter.
++        for n in 0..300u32 {
++            let now = start + frame * n;
++            if gate.take_due(stats(n, n), now).is_some() {
++                sent_at.push(now);
++            }
++        }
++        assert_eq!(sent_at[0], start, "the first capture is not delayed");
++        assert!(sent_at.len() <= 10, "sent {} frames", sent_at.len());
++        assert!(sent_at.len() >= 9, "sent {} frames", sent_at.len());
++        assert!(sent_at
++            .windows(2)
++            .all(|pair| pair[1] - pair[0] >= SCROLL_STATS_MIN_INTERVAL));
++    }
++
++    #[test]
++    fn latest_scroll_stats_are_flushed_once_the_page_goes_idle() {
++        let mut gate = ScrollStatsGate::default();
++        let start = Instant::now();
++        assert_eq!(gate.take_due(stats(1, 10), start), Some(stats(1, 10)));
++        // Two more captures inside the interval, then the page is idle.
++        let ms = Duration::from_millis;
++        assert_eq!(gate.take_due(stats(2, 20), start + ms(33)), None);
++        assert_eq!(gate.take_due(stats(3, 30), start + ms(66)), None);
++        // The idle wait polls with the latest counters every 50 ms.
++        let mut flushed = Vec::new();
++        for n in 2..100u64 {
++            let now = start + ms(50 * n);
++            if let Some(message) = gate.take_due(stats(3, 30), now) {
++                flushed.push((now - start, message));
++            }
++        }
++        assert_eq!(flushed, [(SCROLL_STATS_MIN_INTERVAL, stats(3, 30))]);
++    }
++
++    #[test]
++    fn snapshot_repeats_unchanged_scroll_stats_for_a_new_viewer() {
++        let mut gate = ScrollStatsGate::default();
++        let start = Instant::now();
++        assert!(gate.take_due(stats(4, 40), start).is_some());
++        let later = start + SCROLL_STATS_MIN_INTERVAL * 5;
++        assert_eq!(gate.take_due(stats(4, 40), later), None);
++        gate.request_resend();
++        assert_eq!(gate.take_due(stats(4, 40), later), Some(stats(4, 40)));
++        // The repeat is rate limited like any other frame.
++        gate.request_resend();
++        assert_eq!(
++            gate.take_due(stats(4, 40), later + Duration::from_millis(100)),
++            None
++        );
++        assert!(gate
++            .take_due(stats(4, 40), later + SCROLL_STATS_MIN_INTERVAL)
++            .is_some());
++    }
+ }
+diff --git a/code/apps/bpane-host/src/tiles/emitter.rs b/code/apps/bpane-host/src/tiles/emitter.rs
+index 97bc355..6cbc314 100644
+--- a/code/apps/bpane-host/src/tiles/emitter.rs
++++ b/code/apps/bpane-host/src/tiles/emitter.rs
+@@ -41,6 +41,13 @@ impl TileCodec {
+ /// Matches the client-side TileCache capacity (8192).
+ const MAX_SENT_HASHES: usize = 8192;
+ 
++/// Minimum spacing between full snapshots requested over the wire (viewer
++/// cache-miss reports and the gateway's reserved snapshot request). The first
++/// request is served by the next capture; requests arriving inside the
++/// interval share one snapshot when it ends, so none is lost.
++pub const MIN_REQUESTED_SNAPSHOT_INTERVAL: std::time::Duration =
++    std::time::Duration::from_millis(500);
++
+ /// Result of emitting tile commands for one frame.
+ pub struct EmitResult {
+     /// Frames to send on the Tiles channel.
+@@ -88,6 +95,10 @@ pub struct TileEmitter {
+     sent_hash_evictions_total: u64,
+     /// Explicit full-snapshot requests are coalesced until the next fresh capture.
+     snapshot_requested: bool,
++    /// The pending request has been granted to a forced full capture.
++    snapshot_admitted: bool,
++    /// When the last requested snapshot was admitted, for rate limiting.
++    last_snapshot_admitted_at: Option<std::time::Instant>,
+     /// Last video region sideband sent to the client.
+     /// Used to send updates and a clearing VideoRegion(0,0,0,0) on exit.
+     last_video_region: Option<Rect>,
+@@ -118,6 +129,8 @@ impl TileEmitter {
+             sent_hashes: SentHashCache::new(MAX_SENT_HASHES),
+             sent_hash_evictions_total: 0,
+             snapshot_requested: false,
++            snapshot_admitted: false,
++            last_snapshot_admitted_at: None,
+             last_video_region: None,
+             current_offset_y: 0,
+             tile_scratch: Vec::new(),
+@@ -437,6 +450,40 @@ impl TileEmitter {
+         }
+     }
+ 
++    /// Decide whether the pending snapshot request may use the capture that
++    /// is about to start. Requests are never dropped: one arriving within
++    /// `MIN_REQUESTED_SNAPSHOT_INTERVAL` of the previous admission stays
++    /// pending and is admitted, together with any later ones, once the
++    /// interval has elapsed. An admission stands until its snapshot is begun,
++    /// so the caller can force the full capture that the snapshot needs.
++    pub fn admit_requested_snapshot(&mut self, now: std::time::Instant) -> bool {
++        if !self.snapshot_requested {
++            return false;
++        }
++        if !self.snapshot_admitted {
++            if self.last_snapshot_admitted_at.is_some_and(|last| {
++                now.saturating_duration_since(last) < MIN_REQUESTED_SNAPSHOT_INTERVAL
++            }) {
++                return false;
++            }
++            self.snapshot_admitted = true;
++            self.last_snapshot_admitted_at = Some(now);
++        }
++        true
++    }
++
++    /// Begin the snapshot granted by `admit_requested_snapshot`, if any.
++    pub fn begin_admitted_snapshot(
++        &mut self,
++        grid: &TileGrid,
++        offset_y: u16,
++    ) -> Option<Vec<Frame>> {
++        if !self.snapshot_admitted {
++            return None;
++        }
++        self.begin_requested_snapshot(grid, offset_y)
++    }
++
+     /// Begin a fresh capture snapshot after scroll analysis has finished.
+     /// GridConfig is the client epoch barrier: it discards pending ScrollCopy
+     /// commands/async work and clears caches before this independent repaint.
+@@ -445,6 +492,7 @@ impl TileEmitter {
+         grid: &TileGrid,
+         offset_y: u16,
+     ) -> Option<Vec<Frame>> {
++        self.snapshot_admitted = false;
+         if !std::mem::take(&mut self.snapshot_requested) {
+             return None;
+         }
+@@ -1303,6 +1351,106 @@ mod tests {
+         assert!(emitter.begin_requested_snapshot(&grid, 0).is_none());
+     }
+ 
++    /// One pass of the capture loop: admit, then begin what was admitted.
++    fn requested_snapshot_pass(
++        emitter: &mut TileEmitter,
++        grid: &TileGrid,
++        now: std::time::Instant,
++    ) -> bool {
++        let admitted = emitter.admit_requested_snapshot(now);
++        assert_eq!(emitter.begin_admitted_snapshot(grid, 0).is_some(), admitted);
++        admitted
++    }
++
++    #[test]
++    fn miss_burst_yields_one_immediate_and_one_deferred_snapshot() {
++        let grid = TileGrid::new(128, 128, 64);
++        let mut emitter = TileEmitter::new(grid.cols, grid.rows);
++        let start = std::time::Instant::now();
++        let frame = std::time::Duration::from_millis(16);
++        let mut snapshot_frames = Vec::new();
++        // A viewer reports a miss on every capture for 20 captures (320 ms).
++        for n in 0..20u32 {
++            emitter.handle_cache_miss(0, 0, u64::from(n) + 1);
++            if requested_snapshot_pass(&mut emitter, &grid, start + frame * n) {
++                snapshot_frames.push(n);
++            }
++        }
++        assert_eq!(snapshot_frames, [0], "the first miss is repaired at once");
++        // The burst is over. The 19 misses after that snapshot are served by
++        // exactly one more, as soon as the interval allows and no later.
++        for n in 20..200u32 {
++            if requested_snapshot_pass(&mut emitter, &grid, start + frame * n) {
++                snapshot_frames.push(n);
++            }
++        }
++        assert_eq!(snapshot_frames.len(), 2);
++        let deferred = frame * snapshot_frames[1];
++        assert!(deferred >= MIN_REQUESTED_SNAPSHOT_INTERVAL);
++        assert!(deferred < MIN_REQUESTED_SNAPSHOT_INTERVAL + frame);
++    }
++
++    #[test]
++    fn single_late_miss_is_deferred_but_never_lost() {
++        let grid = TileGrid::new(128, 128, 64);
++        let mut emitter = TileEmitter::new(grid.cols, grid.rows);
++        let start = std::time::Instant::now();
++        let step = std::time::Duration::from_millis(50);
++        emitter.handle_cache_miss(0, 0, 1);
++        assert!(requested_snapshot_pass(&mut emitter, &grid, start));
++
++        // One miss just inside the interval: not served yet, and ordinary
++        // delta captures in between must not consume the pending request.
++        emitter.handle_cache_miss(1, 1, 2);
++        let pixels = vec![0xFF; 128 * 128 * 4];
++        let coords = [TileCoord::new(0, 0)];
++        let mut served_after = None;
++        for n in 1..=20u32 {
++            if requested_snapshot_pass(&mut emitter, &grid, start + step * n) {
++                served_after = Some(step * n);
++                break;
++            }
++            emitter.emit_frame(&pixels, 128 * 4, &coords, &grid, 0, None, None);
++        }
++        assert_eq!(served_after, Some(MIN_REQUESTED_SNAPSHOT_INTERVAL));
++        assert!(!requested_snapshot_pass(
++            &mut emitter,
++            &grid,
++            start + step * 40
++        ));
++
++        // A miss long after the last snapshot is repaired immediately again.
++        let much_later = start + std::time::Duration::from_secs(60);
++        emitter.handle_cache_miss(0, 0, 3);
++        assert!(requested_snapshot_pass(&mut emitter, &grid, much_later));
++    }
++
++    #[test]
++    fn gateway_snapshot_request_shares_the_limit_and_admission_survives_a_failed_capture() {
++        let grid = TileGrid::new(128, 128, 64);
++        let mut emitter = TileEmitter::new(grid.cols, grid.rows);
++        let start = std::time::Instant::now();
++        let ms = std::time::Duration::from_millis;
++        emitter.handle_cache_miss(0, 0, 1);
++        assert!(requested_snapshot_pass(&mut emitter, &grid, start));
++
++        // The reserved coordinate can also be sent by any viewer.
++        emitter.handle_cache_miss(u16::MAX, u16::MAX, 0);
++        assert!(!emitter.admit_requested_snapshot(start + ms(100)));
++        assert!(emitter.begin_admitted_snapshot(&grid, 0).is_none());
++
++        // Once admitted, a capture that fails before emitting keeps the
++        // admission, so the retry is still a forced full snapshot.
++        assert!(emitter.admit_requested_snapshot(start + ms(500)));
++        assert!(emitter.admit_requested_snapshot(start + ms(501)));
++        let prefix = emitter.begin_admitted_snapshot(&grid, 0).unwrap();
++        assert!(matches!(
++            TileMessage::decode(&prefix[0].payload).unwrap(),
++            TileMessage::GridConfig { .. }
++        ));
++        assert!(!emitter.admit_requested_snapshot(start + ms(2000)));
++    }
++
+     #[test]
+     fn detect_solid_color_not_uniform() {
+         // BGRA input

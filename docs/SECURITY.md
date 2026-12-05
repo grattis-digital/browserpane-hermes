@@ -121,6 +121,19 @@ its SHA-256 hash over the trusted HTTPS page and pins it for WebTransport. The
 gateway rotates its certificate without restarting Chromium; viewers reconnect.
 You do not install the gateway certificate into system trust or give Caddy its key.
 
+A viewer whose connection ends, for any reason, has the keys and mouse buttons
+it pressed released on the shared session by the gateway. The release is replayed
+from that connection's own forwarded input only, is bounded to 64 held inputs and
+is best effort if the host channel is closed. It can move the shared pointer to
+that viewer's last position when a button is released. This is a correctness
+measure for a shared desktop, not an access control: any viewer can still press
+and hold input while connected.
+
+Full-screen snapshots requested over the wire are rate limited by the host to
+one per 500 ms. A viewer that reports cache misses continuously can no longer
+make the host capture and compress the whole screen on every frame, but it can
+still cause two snapshots per second; viewers remain trusted.
+
 ## Private control interfaces
 
 The cgroup-v2 OOM watchdog uses read-only container-local memory counters, with

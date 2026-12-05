@@ -8,6 +8,41 @@ license.
 
 ## Patch map
 
+Patch `0037-gateway-shared-frames-and-input-release.patch` changes the gateway
+and adds one helper to the protocol crate (`Frame::encode_header`); it changes no
+wire bytes. Host frames are classified for each viewer from their tag, fixed
+prefix and declared length instead of a full decode for bulk payloads, and
+payloads of 1 KiB or more are written as header plus the host frame's own shared
+buffer instead of one copy per viewer. A differential test compares the new
+classification with the full decode over every frame kind, truncation and
+protocol mode, and a byte-equivalence test compares the written stream. A
+viewer's egress task now ends with its session instead of at the next host frame.
+The gateway also remembers, per connection and bounded to 64 entries, the keys
+and mouse buttons that connection has pressed, and releases exactly those towards
+the host when the connection ends for any reason, including task abort. This is
+the counterpart to `0033` for viewers that disappear without running script.
+Backport the tests in `transport/{egress,ingress,egress_lanes_tests}.rs` and
+`transport/negotiation/tests.rs` with it. Bitrate hints remain unrouted: the
+host treats a hint as an absolute override, which would replace the configured
+encoder rate.
+
+Patch `0036-host-bounded-recovery-and-idle-cost.patch` is host-only and changes
+no wire format. The NAL bridge's XDamage tracker is opened by the first encoded
+frame and released after a second without one, so the X server no longer queues
+damage rectangles that nothing reads while the encoder is disabled. Full
+snapshots requested over the wire (viewer cache misses and the gateway's reserved
+request) are admitted at most every 500 ms; later requests share one snapshot at
+the end of the interval and none is dropped. ScrollStats telemetry is sent only
+when a counter changed and at most once per second, with a resend after an
+admitted snapshot. Encoder backpressure still drops, but after a drop everything
+is withheld until a complete SPS/PPS/IDR group has been queued; this pairs with
+`0034`, because these drops happen before NAL ids are assigned and the viewer
+cannot see them as gaps. An invalid `BPANE_H264_MODE` falls back to
+`video_tiles` (the unset default) with a warning, and text sent through
+`Input.insertText` whose reply never arrives is treated as typed rather than
+repeated through XTEST. Backport the unit tests in the changed modules and
+`cdp_video/text_command_tests.rs`.
+
 Patch `0035-viewer-local-pointer-priority.patch` is frontend-only and changes no
 wire format. The host reports every pointer position, including the echo of the
 viewer's own motion one round trip later; drawing those pulled the local pointer
@@ -140,6 +175,11 @@ Paths below are relative to upstream `code/`. Host means
 | 0020 external X11 startup | Upstream `deploy/start-host.sh` | Opt-in DRI3 display readiness without deleting another server's socket or spawning dummy Xorg |
 | 0021 restore without extra tab | Upstream `deploy/start-host.sh` | Recheck saved session state on every supervised launch; keep initial URL only for a fresh shared profile |
 | 0022 deterministic token retry tests | Gateway tests `apps/bpane-gateway/tests/compose_api_surface/support.rs` | Use one Tokio clock for retry deadlines/sleeps; paused-clock retry, timeout and immediate-success assertions |
+| 0033 viewer input release | Client `input-controller.ts`, `session-send-runtime.ts`, `file-transfer/upload-runtime.ts` | Release held keys on focus loss, retain last pointer position, pace uploads |
+| 0034 viewer video sequencing | Client `session-video-decoder-runtime.ts`, `nal.ts` | Bounded reorder hold; no decode across a lost NAL |
+| 0035 viewer pointer priority | Client `session-cursor-runtime.ts`, `session-surface-runtime.ts` | Local pointer ahead of host echoes |
+| 0036 host recovery bounds | Host `session.rs`, `tiles/emitter.rs`, `tile_loop/{run,emit,scroll_send}.rs`, `capture/ffmpeg.rs`, `cdp_video.rs`, `config/` | Idle damage tracker, snapshot and telemetry rate limits, decodable backpressure |
+| 0037 gateway shared frames | Gateway `transport/{egress,egress_lanes,bootstrap,negotiation,session,ingress}.rs`; protocol `frame/envelope.rs` | Per-viewer copy/decode removal, egress lifetime, held-input release |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback

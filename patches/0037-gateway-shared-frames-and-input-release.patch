@@ -1,0 +1,1777 @@
+diff --git a/code/apps/bpane-gateway/src/transport/bootstrap.rs b/code/apps/bpane-gateway/src/transport/bootstrap.rs
+index 85a255b..1e60b36 100644
+--- a/code/apps/bpane-gateway/src/transport/bootstrap.rs
++++ b/code/apps/bpane-gateway/src/transport/bootstrap.rs
+@@ -7,10 +7,9 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
+ use tokio::sync::Mutex;
+ use tracing::debug;
+ 
++use super::egress::client_wire_frame;
+ use super::negotiation::ConnectionProtocol;
+-use super::policy::{
+-    adapt_control_message_for_client, adapt_frame_for_client_with_protocol, SessionTransportPolicy,
+-};
++use super::policy::{adapt_control_message_for_client, SessionTransportPolicy};
+ 
+ pub(super) struct InitialFramesContext {
+     pub joined_as_owner: bool,
+@@ -48,11 +47,8 @@ where
+         })? {
+             continue;
+         }
+-        let encoded =
+-            adapt_frame_for_client_with_protocol(frame, joined_as_owner, &policy, &protocol)
+-                .encode();
+-        stream
+-            .write_all(&encoded)
++        client_wire_frame(frame, joined_as_owner, &policy, &protocol)
++            .write_to(&mut *stream)
+             .await
+             .context("failed to send initial frames")?;
+     }
+@@ -147,6 +143,84 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn initial_frame_bytes_match_the_per_viewer_encode() {
++        use super::super::negotiation::tests::{host_frame_corpus, protocol_modes};
++        use super::super::policy::adapt_frame_for_client_with_protocol;
++        use tokio::io::AsyncWriteExt;
++
++        let corpus: Vec<_> = host_frame_corpus().into_iter().map(Arc::new).collect();
++        let locked = SessionTransportPolicy::from_project_policy_and_capabilities(
++            None,
++            SessionCapabilities {
++                browser_input: false,
++                clipboard: true,
++                audio: true,
++                microphone: true,
++                camera: true,
++                file_transfer: true,
++                resize: false,
++            },
++        );
++        let mut compared = 0;
++        for protocol in protocol_modes() {
++            for (joined_as_owner, policy) in [
++                (true, SessionTransportPolicy::default()),
++                (false, SessionTransportPolicy::default()),
++                (true, locked.clone()),
++            ] {
++                // A frame that fails validation aborts bootstrap; keep the rest.
++                let initial_frames: Vec<_> = corpus
++                    .iter()
++                    .filter(|frame| protocol.server_frame_delivery(frame).is_ok())
++                    .cloned()
++                    .collect();
++                let context = |policy: &SessionTransportPolicy| InitialFramesContext {
++                    joined_as_owner,
++                    initial_access_state: Some(ControlMessage::ClientAccessState {
++                        flags: ClientAccessFlags::RESIZE_LOCKED,
++                        width: 1280,
++                        height: 720,
++                    }),
++                    policy: policy.clone(),
++                    protocol: protocol.clone(),
++                    session_id: 1,
++                    client_id: 2,
++                };
++                let mut expected = Vec::new();
++                for frame in &initial_frames {
++                    if protocol.server_frame_delivery(frame) == Ok(true) {
++                        expected.extend_from_slice(
++                            &adapt_frame_for_client_with_protocol(
++                                frame,
++                                joined_as_owner,
++                                &policy,
++                                &protocol,
++                            )
++                            .encode(),
++                        );
++                    }
++                }
++                // The access-state tail does not depend on the initial frames.
++                let tail = Arc::new(Mutex::new(Vec::new()));
++                send_initial_frames(&tail, &[], context(&policy))
++                    .await
++                    .unwrap();
++                expected.extend_from_slice(&tail.lock().await);
++
++                let stream = Arc::new(Mutex::new(Vec::new()));
++                send_initial_frames(&stream, &initial_frames, context(&policy))
++                    .await
++                    .unwrap();
++                let mut stream = stream.lock().await;
++                stream.flush().await.unwrap();
++                assert!(*stream == expected, "{protocol:?} owner={joined_as_owner}");
++                compared += initial_frames.len();
++            }
++        }
++        assert!(compared > 1_000);
++    }
++
+     #[tokio::test]
+     async fn non_owner_receives_adapted_ready_and_initial_access_state() {
+         let (writer, mut reader) = duplex(4096);
+diff --git a/code/apps/bpane-gateway/src/transport/egress.rs b/code/apps/bpane-gateway/src/transport/egress.rs
+index 8e8a193..be225b4 100644
+--- a/code/apps/bpane-gateway/src/transport/egress.rs
++++ b/code/apps/bpane-gateway/src/transport/egress.rs
+@@ -1,3 +1,4 @@
++use std::future::Future;
+ use std::sync::Arc;
+ use std::time::Instant;
+ 
+@@ -9,7 +10,7 @@ use tracing::{debug, warn};
+ use wtransport::{Connection, SendStream};
+ 
+ use super::bitrate::DatagramStats;
+-use super::egress_lanes::EgressLanes;
++use super::egress_lanes::{EgressLanes, WireFrame};
+ use super::negotiation::ConnectionProtocol;
+ use super::policy::{
+     adapt_frame_for_client_with_protocol, client_can_receive_frame, SessionTransportPolicy,
+@@ -34,18 +35,19 @@ pub(super) fn spawn_agent_to_browser_task(
+     ctx: EgressTaskContext,
+     from_host: broadcast::Receiver<Arc<Frame>>,
+ ) -> JoinHandle<Option<ProtocolFailure>> {
+-    tokio::spawn(async move {
++    let session = ctx.session.clone();
++    tokio::spawn(until_deactivated(session, async move {
+         let (lanes, reliable, video) = EgressLanes::new();
+         let context = &ctx;
+         // Structured concurrency: returning/cancelling drops all three futures,
+         // their queued bytes and any pending write. No detached send task.
+         tokio::select! {
+             result = dispatch(&ctx, from_host, lanes) => result,
+-            _ = reliable.run(|encoded| async move {
++            _ = reliable.run(|wire| async move {
+                 let started = Instant::now();
+                 let mut stream = context.send_stream.lock().await;
+                 context.hub.record_egress_send_stream_lock_wait(started.elapsed());
+-                stream.write_all(&encoded).await.map_err(|_| ())
++                wire.write_to(&mut *stream).await.map_err(|_| ())
+             }) => None,
+             _ = video.run(|payload| {
+                 match ctx.connection.send_datagram(payload) {
+@@ -54,7 +56,23 @@ pub(super) fn spawn_agent_to_browser_task(
+                 }
+             }) => None,
+         }
+-    })
++    }))
++}
++
++/// Ends `egress` with the session. On an idle page no host frame arrives to
++/// make dispatch re-check `is_active`, so without this a disconnected viewer's
++/// task, queues, stream handle and broadcast receiver would outlive it.
++async fn until_deactivated<T>(
++    session: Arc<Session>,
++    egress: impl Future<Output = Option<T>>,
++) -> Option<T> {
++    tokio::select! {
++        // Completion first: a failure reported in the same poll that
++        // deactivated the session must not be replaced by the cancellation.
++        biased;
++        result = egress => result,
++        _ = session.deactivated() => None,
++    }
+ }
+ 
+ async fn dispatch(
+@@ -90,19 +108,14 @@ async fn dispatch(
+ 
+                 let queued = if frame.channel == ChannelId::Video {
+                     if is_video_keyframe_payload(&frame.payload) {
+-                        lanes.reliable(frame.encode(), true)
++                        lanes.reliable(WireFrame::new(&frame), true)
+                     } else {
+                         lanes.datagram(frame.payload.clone())
+                     }
+                 } else {
+-                    let encoded = adapt_frame_for_client_with_protocol(
+-                        &frame,
+-                        is_owner,
+-                        &ctx.transport_policy,
+-                        &ctx.protocol,
+-                    )
+-                    .encode();
+-                    lanes.reliable(encoded, false)
++                    let wire =
++                        client_wire_frame(&frame, is_owner, &ctx.transport_policy, &ctx.protocol);
++                    lanes.reliable(wire, false)
+                 };
+                 if queued.is_err() {
+                     ctx.hub.record_egress_lagged(1);
+@@ -140,6 +153,19 @@ async fn dispatch(
+     None
+ }
+ 
++/// Per-viewer wire bytes of a reliable non-video host frame. Only SessionReady
++/// is rewritten per client; every other payload keeps the host frame's buffer.
++pub(super) fn client_wire_frame(
++    frame: &Frame,
++    is_owner: bool,
++    policy: &SessionTransportPolicy,
++    protocol: &ConnectionProtocol,
++) -> WireFrame {
++    WireFrame::new(&adapt_frame_for_client_with_protocol(
++        frame, is_owner, policy, protocol,
++    ))
++}
++
+ fn close_lagged_session(session: &Session, close_connection: impl FnOnce()) {
+     // Deactivate first so other tasks stop producing dependent output even if
+     // transport shutdown is not observed until their next scheduling turn.
+@@ -153,7 +179,188 @@ fn is_video_keyframe_payload(payload: &[u8]) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{close_lagged_session, is_video_keyframe_payload, Session};
++    use std::sync::Arc;
++
++    use bpane_protocol::channel::ChannelId;
++    use bpane_protocol::frame::{Frame, ProtocolFailure};
++    use bpane_protocol::TileMessage;
++    use tokio::sync::broadcast;
++
++    use super::super::egress_lanes::{EgressLanes, WireFrame};
++    use super::super::negotiation::tests::{host_frame_corpus, protocol_modes};
++    use super::super::negotiation::ConnectionProtocol;
++    use super::super::policy::{
++        adapt_frame_for_client_with_protocol, SessionFileTransportPolicy, SessionTransportPolicy,
++    };
++    use super::{
++        client_wire_frame, close_lagged_session, is_video_keyframe_payload, until_deactivated,
++        Session,
++    };
++    use crate::session_control::SessionCapabilities;
++
++    fn transport_policies() -> Vec<SessionTransportPolicy> {
++        vec![
++            SessionTransportPolicy::default(),
++            // View-only, resize-locked and stripped of every optional channel.
++            SessionTransportPolicy::from_project_policy_and_capabilities(
++                None,
++                SessionCapabilities {
++                    browser_input: false,
++                    clipboard: false,
++                    audio: false,
++                    microphone: false,
++                    camera: false,
++                    file_transfer: false,
++                    resize: false,
++                },
++            ),
++            SessionTransportPolicy::with_file_transfer_policy(SessionFileTransportPolicy {
++                allow_browser_uploads: false,
++                allow_browser_downloads: true,
++            }),
++        ]
++    }
++
++    fn written(wire: &WireFrame) -> Vec<u8> {
++        [&wire.head[..], &wire.body[..]].concat()
++    }
++
++    #[tokio::test]
++    async fn shared_wire_frames_are_byte_identical_to_the_per_viewer_encode() {
++        let frames = host_frame_corpus();
++        let mut rewritten = 0;
++        let mut shared = 0;
++        for protocol in protocol_modes() {
++            for policy in transport_policies() {
++                for is_owner in [true, false] {
++                    for frame in &frames {
++                        // What egress and bootstrap wrote before sharing.
++                        let adapted = adapt_frame_for_client_with_protocol(
++                            frame, is_owner, &policy, &protocol,
++                        );
++                        let old_style = adapted.encode();
++                        let wire = client_wire_frame(frame, is_owner, &policy, &protocol);
++                        assert_eq!(written(&wire), old_style, "{protocol:?} {frame:?}");
++                        let mut stream = Vec::new();
++                        wire.write_to(&mut stream).await.unwrap();
++                        assert_eq!(stream, old_style);
++                        rewritten += usize::from(adapted != *frame);
++                        shared += usize::from(!wire.body.is_empty());
++                        // Reliable video keyframes are never adapted.
++                        assert_eq!(written(&WireFrame::new(frame)), frame.encode());
++                    }
++                }
++            }
++        }
++        assert!(
++            rewritten > 0,
++            "per-client SessionReady rewrites were covered"
++        );
++        assert!(shared > 0, "shared-payload frames were covered");
++    }
++
++    #[tokio::test]
++    async fn large_payloads_are_shared_across_viewers_not_copied() {
++        let host_frame = Arc::new(
++            TileMessage::Qoi {
++                col: 3,
++                row: 4,
++                hash: 5,
++                data: vec![0xAB; 16 * 1024],
++            }
++            .to_frame(),
++        );
++        let keyframe = Arc::new(Frame::new(ChannelId::Video, vec![1u8; 8 * 1024]));
++        assert!(is_video_keyframe_payload(&keyframe.payload));
++        let restricted = transport_policies().swap_remove(1);
++        let viewers = [
++            (
++                true,
++                SessionTransportPolicy::default(),
++                ConnectionProtocol::Legacy,
++            ),
++            (false, restricted, protocol_modes().pop().unwrap()),
++        ];
++        for (is_owner, policy, protocol) in viewers {
++            assert_eq!(protocol.server_frame_delivery(&host_frame), Ok(true));
++            let (mut lanes, reliable, _video) = EgressLanes::new();
++            lanes
++                .reliable(
++                    client_wire_frame(&host_frame, is_owner, &policy, &protocol),
++                    false,
++                )
++                .unwrap();
++            lanes.reliable(WireFrame::new(&keyframe), true).unwrap();
++            drop(lanes);
++            let mut delivered = Vec::new();
++            reliable
++                .run(|wire| {
++                    delivered.push(wire);
++                    async { Ok(()) }
++                })
++                .await
++                .unwrap();
++            assert_eq!(delivered.len(), 2);
++            for (wire, source) in delivered.iter().zip([&host_frame, &keyframe]) {
++                assert_eq!(wire.head[..], source.encode_header());
++                assert_eq!(
++                    wire.body.as_ptr(),
++                    source.payload.as_ptr(),
++                    "every viewer writes the host frame's own buffer"
++                );
++                assert_eq!(wire.body.len(), source.payload.len());
++            }
++        }
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn deactivated_session_ends_its_egress_without_another_host_frame() {
++        let session = Arc::new(Session::new(7, std::time::Duration::from_secs(10)));
++        let (host, mut from_host) = broadcast::channel::<Arc<Frame>>(8);
++        // The shape of dispatch(): parked on the next host frame and only
++        // re-checking the session once one arrives.
++        let dispatch = {
++            let session = session.clone();
++            async move {
++                while session.is_active() {
++                    if from_host.recv().await.is_err() {
++                        break;
++                    }
++                }
++                None::<ProtocolFailure>
++            }
++        };
++        let egress = tokio::spawn(until_deactivated(session.clone(), dispatch));
++        tokio::task::yield_now().await;
++        assert!(!egress.is_finished());
++        assert_eq!(host.receiver_count(), 1);
++
++        session.deactivate();
++        // The idle page never emits another frame.
++        let result = tokio::time::timeout(std::time::Duration::from_secs(60), egress).await;
++        assert_eq!(result.expect("egress outlived its session").unwrap(), None);
++        assert_eq!(
++            host.receiver_count(),
++            0,
++            "its broadcast receiver is released"
++        );
++    }
++
++    #[tokio::test]
++    async fn failure_reported_while_deactivating_survives_cancellation() {
++        let session = Arc::new(Session::new(7, std::time::Duration::from_secs(10)));
++        let failing = {
++            let session = session.clone();
++            async move {
++                session.deactivate();
++                Some(ProtocolFailure::UnexpectedProtocolFrame)
++            }
++        };
++        assert_eq!(
++            until_deactivated(session, failing).await,
++            Some(ProtocolFailure::UnexpectedProtocolFrame)
++        );
++    }
+ 
+     #[test]
+     fn lagged_viewer_is_deactivated_before_its_connection_closes() {
+diff --git a/code/apps/bpane-gateway/src/transport/egress_lanes.rs b/code/apps/bpane-gateway/src/transport/egress_lanes.rs
+index dba8856..5329e9c 100644
+--- a/code/apps/bpane-gateway/src/transport/egress_lanes.rs
++++ b/code/apps/bpane-gateway/src/transport/egress_lanes.rs
+@@ -2,16 +2,65 @@
+ //! All reliable bytes retain order; video waits for its preceding codec/IDR
+ //! writes, not unrelated tiles. Overflow fails the viewer closed, never drops
+ //! a dependent tile or a random H.264 delta and continues with corrupt history.
++use bpane_protocol::frame::Frame;
+ use bytes::Bytes;
+ use std::{future::Future, sync::Arc};
++use tokio::io::{AsyncWrite, AsyncWriteExt};
+ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+ 
+ const BYTE_LIMIT: usize = 16 * 1024 * 1024 + 5; // one maximum legal wire frame
+ const RELIABLE_PACKETS: usize = 512;
+ const VIDEO_PACKETS: usize = 256;
++// Below this a frame stays one contiguous write: copying it is cheaper than a
++// second stream write. At or above it the payload buffer is shared instead.
++const SHARED_BODY_MIN_BYTES: usize = 1024;
++
++/// The reliable wire bytes of one frame: `head` immediately followed by `body`.
++/// Their concatenation is exactly `Frame::encode()`. For a large frame `body`
++/// is the host frame's own payload buffer, shared by every viewer and never
++/// copied here; `head` is then only the 5-byte frame header.
++pub(super) struct WireFrame {
++    pub head: Bytes,
++    pub body: Bytes,
++}
++
++impl WireFrame {
++    pub fn new(frame: &Frame) -> Self {
++        if frame.payload.len() < SHARED_BODY_MIN_BYTES {
++            return frame.encode().into();
++        }
++        Self {
++            head: Bytes::copy_from_slice(&frame.encode_header()),
++            body: frame.payload.clone(),
++        }
++    }
++
++    /// Callers hold the stream lock across both parts so that no other writer
++    /// can interleave bytes between a frame's header and its payload.
++    pub async fn write_to<S>(&self, stream: &mut S) -> std::io::Result<()>
++    where
++        S: AsyncWrite + Unpin,
++    {
++        stream.write_all(&self.head).await?;
++        if !self.body.is_empty() {
++            stream.write_all(&self.body).await?;
++        }
++        Ok(())
++    }
++}
++
++impl From<Bytes> for WireFrame {
++    fn from(head: Bytes) -> Self {
++        Self {
++            head,
++            body: Bytes::new(),
++        }
++    }
++}
+ 
+ struct Packet {
+     bytes: Bytes,
++    body: Bytes,
+     barrier: u64,
+     video_sequence: u64,
+     _permit: OwnedSemaphorePermit,
+@@ -64,8 +113,10 @@ impl EgressLanes {
+         )
+     }
+ 
+-    fn packet(&self, bytes: Bytes, barrier: u64) -> Result<Packet, ()> {
+-        let count = u32::try_from(bytes.len()).map_err(|_| ())?;
++    fn packet(&self, wire: WireFrame, barrier: u64) -> Result<Packet, ()> {
++        let WireFrame { head: bytes, body } = wire;
++        let count = bytes.len().checked_add(body.len()).ok_or(())?;
++        let count = u32::try_from(count).map_err(|_| ())?;
+         let permit = self
+             .budget
+             .clone()
+@@ -73,19 +124,20 @@ impl EgressLanes {
+             .map_err(|_| ())?;
+         Ok(Packet {
+             bytes,
++            body,
+             barrier,
+             video_sequence: self.video_sequence,
+             _permit: permit,
+         })
+     }
+ 
+-    pub fn reliable(&mut self, bytes: Bytes, video_key: bool) -> Result<(), ()> {
++    pub fn reliable(&mut self, wire: impl Into<WireFrame>, video_key: bool) -> Result<(), ()> {
+         let barrier = if video_key {
+             self.barrier.checked_add(1).ok_or(())?
+         } else {
+             0
+         };
+-        let packet = self.packet(bytes, barrier)?;
++        let packet = self.packet(wire.into(), barrier)?;
+         self.reliable.try_send(packet).map_err(|_| ())?;
+         if video_key {
+             self.barrier = barrier;
+@@ -95,7 +147,7 @@ impl EgressLanes {
+ 
+     pub fn datagram(&mut self, bytes: Bytes) -> Result<(), ()> {
+         let next = self.video_sequence.checked_add(1).ok_or(())?;
+-        let mut packet = self.packet(bytes, self.barrier)?;
++        let mut packet = self.packet(bytes.into(), self.barrier)?;
+         packet.video_sequence = next;
+         self.video.try_send(packet).map_err(|_| ())?;
+         self.video_sequence = next;
+@@ -106,7 +158,7 @@ impl EgressLanes {
+ impl ReliableLane {
+     pub async fn run<F, W>(mut self, mut write: F) -> Result<(), ()>
+     where
+-        F: FnMut(Bytes) -> W,
++        F: FnMut(WireFrame) -> W,
+         W: Future<Output = Result<(), ()>>,
+     {
+         while let Some(packet) = self.input.recv().await {
+@@ -117,7 +169,11 @@ impl ReliableLane {
+                     self.video_sent.changed().await.map_err(|_| ())?;
+                 }
+             }
+-            write(packet.bytes).await?;
++            write(WireFrame {
++                head: packet.bytes,
++                body: packet.body,
++            })
++            .await?;
+             if packet.barrier != 0 {
+                 self.completed.send_replace(packet.barrier);
+             }
+diff --git a/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs b/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs
+index 513cf2c..55b9c21 100644
+--- a/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs
++++ b/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs
+@@ -47,8 +47,8 @@ async fn delta_waits_for_its_keyframe_but_not_the_following_tile() {
+     assert!(received.try_recv().is_err());
+     let (tile_started, ready) = oneshot::channel();
+     let mut tile_started = Some(tile_started);
+-    let writer = tokio::spawn(reliable.run(move |bytes| {
+-        let signal = if bytes == b"tile"[..] {
++    let writer = tokio::spawn(reliable.run(move |wire| {
++        let signal = if wire.head == b"tile"[..] {
+             tile_started.take()
+         } else {
+             None
+@@ -87,8 +87,8 @@ async fn reliable_order_and_inflight_byte_budget_are_preserved() {
+     let budget = lanes.budget.clone();
+     drop(lanes);
+     reliable
+-        .run(|bytes| {
+-            seen.push(bytes);
++        .run(|wire| {
++            seen.push(wire.head);
+             async { Ok(()) }
+         })
+         .await
+@@ -145,8 +145,8 @@ async fn a_keyframe_cannot_jump_over_preceding_queued_deltas() {
+     lanes.datagram(Bytes::from_static(b"new delta")).unwrap();
+     let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+     let writes = trace.clone();
+-    let writer = tokio::spawn(reliable.run(move |bytes| {
+-        writes.lock().unwrap().push(bytes.to_vec());
++    let writer = tokio::spawn(reliable.run(move |wire| {
++        writes.lock().unwrap().push(wire.head.to_vec());
+         async { Ok(()) }
+     }));
+     tokio::task::yield_now().await;
+@@ -169,3 +169,46 @@ async fn a_keyframe_cannot_jump_over_preceding_queued_deltas() {
+         ]
+     );
+ }
++
++#[tokio::test]
++async fn shared_body_is_budgeted_and_delivered_with_its_head_uncopied() {
++    let (mut lanes, reliable, video) = EgressLanes::new();
++    drop(video);
++    let body = Bytes::from(vec![7u8; 4096]);
++    let head = Bytes::from_static(b"head!");
++    lanes
++        .reliable(
++            WireFrame {
++                head: head.clone(),
++                body: body.clone(),
++            },
++            false,
++        )
++        .unwrap();
++    let used = head.len() + body.len();
++    assert_eq!(lanes.budget.available_permits(), BYTE_LIMIT - used);
++    // Head and body are admitted or refused as one frame.
++    let oversized = WireFrame {
++        head: head.clone(),
++        body: Bytes::from(vec![0; BYTE_LIMIT - used - head.len() + 1]),
++    };
++    assert!(lanes.reliable(oversized, false).is_err());
++    assert_eq!(lanes.budget.available_permits(), BYTE_LIMIT - used);
++    let budget = lanes.budget.clone();
++    drop(lanes);
++    let mut delivered = Vec::new();
++    reliable
++        .run(|wire| {
++            delivered.push(wire);
++            async { Ok(()) }
++        })
++        .await
++        .unwrap();
++    assert_eq!(delivered.len(), 1);
++    assert_eq!(delivered[0].body.as_ptr(), body.as_ptr());
++    let mut stream = Vec::new();
++    delivered[0].write_to(&mut stream).await.unwrap();
++    assert_eq!(stream, [&head[..], &body[..]].concat());
++    drop(delivered);
++    assert_eq!(budget.available_permits(), BYTE_LIMIT);
++}
+diff --git a/code/apps/bpane-gateway/src/transport/ingress.rs b/code/apps/bpane-gateway/src/transport/ingress.rs
+index dadea56..d25f8ba 100644
+--- a/code/apps/bpane-gateway/src/transport/ingress.rs
++++ b/code/apps/bpane-gateway/src/transport/ingress.rs
+@@ -3,6 +3,7 @@ use std::sync::Arc;
+ 
+ use bpane_protocol::channel::ChannelId;
+ use bpane_protocol::frame::{Frame, FrameDecoder, ProtocolFailure};
++use bpane_protocol::{InputMessage, Modifiers, MouseButton};
+ use tokio::sync::mpsc;
+ use tokio::task::JoinHandle;
+ use tracing::{debug, error, warn};
+@@ -51,6 +52,8 @@ pub(super) fn spawn_browser_to_agent_task(
+                 Err(failure) => return Some(failure),
+             };
+         let mut active_file_transfers = new_active_transfer_map();
++        // Dropped on every exit from this task, including abort and panic.
++        let mut host_input = HostInputLink::new(to_host);
+ 
+         loop {
+             if !session.is_active() {
+@@ -114,14 +117,11 @@ pub(super) fn spawn_browser_to_agent_task(
+                 continue;
+             }
+ 
+-            if !client_can_forward_frame(&frame, is_owner, &transport_policy) {
+-                continue;
+-            }
+-
+-            let forwarded = frame.clone();
+-            if to_host.send(frame).await.is_err() {
+-                return None;
+-            }
++            let forwarded = match host_input.forward(frame, is_owner, &transport_policy).await {
++                Ok(Some(forwarded)) => forwarded,
++                Ok(None) => continue,
++                Err(()) => return None,
++            };
+             if let Err(error) = file_recorder
+                 .observe_frame(&mut active_file_transfers, &forwarded)
+                 .await
+@@ -132,6 +132,182 @@ pub(super) fn spawn_browser_to_agent_task(
+     })
+ }
+ 
++/// Most keys and buttons one connection is remembered to hold. A keyboard and
++/// mouse hold far fewer; the bound only limits what a client can make us keep.
++const MAX_HELD_INPUTS: usize = 64;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum HeldInput {
++    /// `key_char` is `Some` when the key went down as a `KeyEventEx`.
++    Key {
++        keycode: u32,
++        modifiers: u8,
++        key_char: Option<u32>,
++    },
++    Button(MouseButton),
++}
++
++/// What this connection's own forwarded input currently leaves pressed on the
++/// shared host session, oldest first.
++#[derive(Debug, Default)]
++struct HeldInputs {
++    held: Vec<HeldInput>,
++    pointer: (u16, u16),
++}
++
++impl HeldInputs {
++    /// Reads only Input-channel frames, and of those only the fixed fields.
++    /// A payload the host decoder would reject (wrong length, unknown button)
++    /// never pressed anything and is not tracked.
++    fn observe(&mut self, frame: &Frame) {
++        if frame.channel != ChannelId::Input {
++            return;
++        }
++        let payload = &frame.payload[..];
++        let u16_at = |at: usize| u16::from_le_bytes([payload[at], payload[at + 1]]);
++        let u32_at = |at: usize| {
++            u32::from_le_bytes([
++                payload[at],
++                payload[at + 1],
++                payload[at + 2],
++                payload[at + 3],
++            ])
++        };
++        match (payload.first().copied(), payload.len()) {
++            (Some(0x01), 5) => self.pointer = (u16_at(1), u16_at(3)),
++            (Some(0x02), 7) => {
++                let Ok(button) = MouseButton::try_from(payload[1]) else {
++                    return;
++                };
++                self.pointer = (u16_at(3), u16_at(5));
++                self.set(
++                    |held| *held == HeldInput::Button(button),
++                    (payload[2] != 0).then_some(HeldInput::Button(button)),
++                );
++            }
++            (Some(tag @ 0x04), 7) | (Some(tag @ 0x05), 11) => {
++                let keycode = u32_at(1);
++                let pressed = HeldInput::Key {
++                    keycode,
++                    modifiers: payload[6],
++                    key_char: (tag == 0x05).then(|| u32_at(7)),
++                };
++                self.set(
++                    |held| matches!(held, HeldInput::Key { keycode: other, .. } if *other == keycode),
++                    (payload[5] != 0).then_some(pressed),
++                );
++            }
++            _ => {}
++        }
++    }
++
++    fn set(&mut self, same: impl Fn(&HeldInput) -> bool, pressed: Option<HeldInput>) {
++        let existing = self.held.iter().position(same);
++        match (existing, pressed) {
++            // Auto-repeat: keep its place, remember the latest press.
++            (Some(index), Some(pressed)) => self.held[index] = pressed,
++            (Some(index), None) => {
++                self.held.remove(index);
++            }
++            (None, Some(pressed)) => {
++                if self.held.len() == MAX_HELD_INPUTS {
++                    self.held.remove(0);
++                }
++                self.held.push(pressed);
++            }
++            (None, None) => {}
++        }
++    }
++
++    /// Releases for everything still held, most recently pressed first. A key
++    /// is released with the variant, modifiers and character of its press:
++    /// the host picks physical or character injection from those fields and
++    /// must take the same path to release the key it actually pressed.
++    fn release_frames(&self) -> impl Iterator<Item = Frame> + '_ {
++        let (x, y) = self.pointer;
++        self.held.iter().rev().map(move |held| {
++            match *held {
++                HeldInput::Key {
++                    keycode,
++                    modifiers,
++                    key_char: None,
++                } => InputMessage::KeyEvent {
++                    keycode,
++                    down: false,
++                    modifiers: Modifiers::new(modifiers),
++                },
++                HeldInput::Key {
++                    keycode,
++                    modifiers,
++                    key_char: Some(key_char),
++                } => InputMessage::KeyEventEx {
++                    keycode,
++                    down: false,
++                    modifiers: Modifiers::new(modifiers),
++                    key_char,
++                },
++                HeldInput::Button(button) => InputMessage::MouseButton {
++                    button,
++                    down: false,
++                    x,
++                    y,
++                },
++            }
++            .to_frame()
++        })
++    }
++}
++
++/// This connection's sender to the host. Neither the host nor the hub knows
++/// which viewer holds a key, so a viewer that vanishes mid-press would leave
++/// it down for every other viewer and the automation agent. Dropping the link
++/// (clean close, read error, protocol failure, abort or panic of the ingress
++/// task) releases exactly what this connection pressed and nothing else.
++struct HostInputLink {
++    to_host: mpsc::Sender<Frame>,
++    held: HeldInputs,
++}
++
++impl HostInputLink {
++    fn new(to_host: mpsc::Sender<Frame>) -> Self {
++        Self {
++            to_host,
++            held: HeldInputs::default(),
++        }
++    }
++
++    /// Forwards a frame the policy lets this client send and returns a copy,
++    /// or `Ok(None)` when it must not reach the host. Only input that was
++    /// really forwarded is tracked, so a restricted viewer releases nothing.
++    async fn forward(
++        &mut self,
++        frame: Frame,
++        is_owner: bool,
++        policy: &SessionTransportPolicy,
++    ) -> Result<Option<Frame>, ()> {
++        if !client_can_forward_frame(&frame, is_owner, policy) {
++            return Ok(None);
++        }
++
++        let forwarded = frame.clone();
++        self.to_host.send(frame).await.map_err(|_| ())?;
++        self.held.observe(&forwarded);
++        Ok(Some(forwarded))
++    }
++}
++
++impl Drop for HostInputLink {
++    fn drop(&mut self) {
++        for release in self.held.release_frames() {
++            // Best effort: never wait for a stalled or closed host channel
++            // while a session is shutting down.
++            if self.to_host.try_send(release).is_err() {
++                break;
++            }
++        }
++    }
++}
++
+ fn initialize_decoder(
+     initial_frames: Vec<Frame>,
+     initial_bytes: &[u8],
+@@ -158,9 +334,274 @@ fn resolution_request(frame: &Frame) -> Option<(u16, u16)> {
+ mod tests {
+     use bpane_protocol::channel::ChannelId;
+     use bpane_protocol::frame::Frame;
+-    use bpane_protocol::ControlMessage;
++    use bpane_protocol::{ControlMessage, InputMessage, Modifiers, MouseButton};
++    use tokio::sync::mpsc;
++
++    use super::super::policy::SessionTransportPolicy;
++    use super::{initialize_decoder, resolution_request, HostInputLink, MAX_HELD_INPUTS};
++    use crate::session_control::SessionCapabilities;
++
++    fn key(keycode: u32, down: bool) -> Frame {
++        InputMessage::KeyEvent {
++            keycode,
++            down,
++            modifiers: Modifiers::SHIFT,
++        }
++        .to_frame()
++    }
++
++    fn key_ex(keycode: u32, down: bool, modifiers: Modifiers, key_char: u32) -> Frame {
++        InputMessage::KeyEventEx {
++            keycode,
++            down,
++            modifiers,
++            key_char,
++        }
++        .to_frame()
++    }
++
++    fn button(button: MouseButton, down: bool, x: u16, y: u16) -> Frame {
++        InputMessage::MouseButton { button, down, x, y }.to_frame()
++    }
++
++    /// Forwards `frames` as the interactive owner, then disconnects. Returns
++    /// only what the host received after the forwarded frames themselves.
++    async fn releases_after(frames: Vec<Frame>) -> Vec<InputMessage> {
++        let (to_host, mut host) = mpsc::channel(1024);
++        let mut link = HostInputLink::new(to_host);
++        for frame in &frames {
++            let forwarded = link
++                .forward(frame.clone(), true, &SessionTransportPolicy::default())
++                .await
++                .unwrap();
++            assert_eq!(forwarded.as_ref(), Some(frame));
++            assert_eq!(host.try_recv().as_ref(), Ok(frame));
++        }
++        drop(link);
++        decoded(&mut host)
++    }
++
++    fn decoded(host: &mut mpsc::Receiver<Frame>) -> Vec<InputMessage> {
++        let mut messages = Vec::new();
++        while let Ok(frame) = host.try_recv() {
++            assert_eq!(frame.channel, ChannelId::Input);
++            messages.push(InputMessage::decode(&frame.payload).unwrap());
++        }
++        messages
++    }
++
++    #[tokio::test]
++    async fn key_held_at_disconnect_is_released_once() {
++        assert_eq!(
++            releases_after(vec![key(30, true)]).await,
++            [InputMessage::KeyEvent {
++                keycode: 30,
++                down: false,
++                modifiers: Modifiers::SHIFT,
++            }]
++        );
++        // Auto-repeat presses are still one held key.
++        assert_eq!(
++            releases_after(vec![key(30, true), key(30, true), key(30, true)])
++                .await
++                .len(),
++            1
++        );
++    }
+ 
+-    use super::{initialize_decoder, resolution_request};
++    #[tokio::test]
++    async fn released_input_is_not_released_again_at_disconnect() {
++        let frames = vec![
++            key(30, true),
++            button(MouseButton::Left, true, 5, 6),
++            key_ex(31, true, Modifiers::empty(), u32::from(b's')),
++            key(30, false),
++            button(MouseButton::Left, false, 7, 8),
++            // The up may arrive as the other key variant; it is the same key.
++            key(31, false),
++        ];
++        assert_eq!(releases_after(frames).await, []);
++    }
++
++    #[tokio::test]
++    async fn every_held_key_and_button_is_released_exactly_once() {
++        let frames = vec![
++            key(29, true),
++            key_ex(46, true, Modifiers::CTRL, u32::from(b'c')),
++            button(MouseButton::Right, true, 100, 200),
++            // A drag: the button is released where the pointer was last seen.
++            InputMessage::MouseMove { x: 640, y: 360 }.to_frame(),
++            // Neither pressed nor held.
++            InputMessage::MouseScroll { dx: 0, dy: -3 }.to_frame(),
++            key(57, true),
++            key(57, false),
++        ];
++        assert_eq!(
++            releases_after(frames).await,
++            [
++                InputMessage::MouseButton {
++                    button: MouseButton::Right,
++                    down: false,
++                    x: 640,
++                    y: 360,
++                },
++                // Same variant, modifiers and character as the press, so the
++                // host releases through the injection path that pressed it.
++                InputMessage::KeyEventEx {
++                    keycode: 46,
++                    down: false,
++                    modifiers: Modifiers::CTRL,
++                    key_char: u32::from(b'c'),
++                },
++                InputMessage::KeyEvent {
++                    keycode: 29,
++                    down: false,
++                    modifiers: Modifiers::SHIFT,
++                },
++            ]
++        );
++    }
++
++    #[tokio::test]
++    async fn input_that_was_not_forwarded_is_never_released() {
++        let view_only = SessionTransportPolicy::from_project_policy_and_capabilities(
++            None,
++            SessionCapabilities {
++                browser_input: false,
++                ..SessionCapabilities::default()
++            },
++        );
++        for (is_owner, policy) in [
++            (false, SessionTransportPolicy::default()),
++            (true, view_only),
++        ] {
++            let (to_host, mut host) = mpsc::channel(16);
++            let mut link = HostInputLink::new(to_host);
++            for frame in [key(30, true), button(MouseButton::Left, true, 1, 2)] {
++                assert_eq!(link.forward(frame, is_owner, &policy).await, Ok(None));
++            }
++            drop(link);
++            assert!(
++                host.try_recv().is_err(),
++                "a restricted viewer holds nothing"
++            );
++        }
++    }
++
++    #[tokio::test]
++    async fn only_this_connections_own_input_is_released() {
++        let (to_host, mut host) = mpsc::channel(16);
++        let policy = SessionTransportPolicy::default();
++        let mut first = HostInputLink::new(to_host.clone());
++        let mut second = HostInputLink::new(to_host);
++        first.forward(key(30, true), true, &policy).await.unwrap();
++        second.forward(key(31, true), true, &policy).await.unwrap();
++        assert_eq!(decoded(&mut host).len(), 2);
++
++        drop(first);
++        assert_eq!(
++            decoded(&mut host),
++            [InputMessage::KeyEvent {
++                keycode: 30,
++                down: false,
++                modifiers: Modifiers::SHIFT,
++            }],
++            "the other connection still holds its key"
++        );
++        drop(second);
++        assert_eq!(decoded(&mut host).len(), 1);
++    }
++
++    #[tokio::test]
++    async fn held_set_is_bounded_and_keeps_the_most_recent_presses() {
++        let extra = 10;
++        let frames = (0..(MAX_HELD_INPUTS + extra) as u32)
++            .map(|keycode| key(keycode, true))
++            .collect();
++        let released: Vec<u32> = releases_after(frames)
++            .await
++            .into_iter()
++            .map(|message| match message {
++                InputMessage::KeyEvent {
++                    keycode,
++                    down: false,
++                    ..
++                } => keycode,
++                other => panic!("unexpected release {other:?}"),
++            })
++            .collect();
++        let newest_first: Vec<u32> = (extra as u32..(MAX_HELD_INPUTS + extra) as u32)
++            .rev()
++            .collect();
++        assert_eq!(released, newest_first);
++    }
++
++    #[tokio::test]
++    async fn malformed_and_non_input_frames_are_not_tracked() {
++        let mut short_key = key(30, true).payload.to_vec();
++        short_key.pop();
++        let mut long_key = key(30, true).payload.to_vec();
++        long_key.push(0);
++        let frames = vec![
++            Frame::new(ChannelId::Input, short_key),
++            Frame::new(ChannelId::Input, long_key),
++            // Unknown mouse button 9.
++            Frame::new(ChannelId::Input, vec![0x02, 9, 1, 0, 0, 0, 0]),
++            Frame::new(ChannelId::Input, vec![]),
++            // Same bytes as a key press, but not on the input channel.
++            Frame::new(ChannelId::Control, key(30, true).payload),
++        ];
++        assert_eq!(releases_after(frames).await, []);
++    }
++
++    #[tokio::test]
++    async fn aborted_ingress_task_still_releases_held_input() {
++        let (to_host, mut host) = mpsc::channel(16);
++        let (pressed, ready) = tokio::sync::oneshot::channel();
++        let task = tokio::spawn(async move {
++            let mut link = HostInputLink::new(to_host);
++            link.forward(key(30, true), true, &SessionTransportPolicy::default())
++                .await
++                .unwrap();
++            pressed.send(()).unwrap();
++            // Parked like the ingress loop on a silent stream.
++            std::future::pending::<()>().await;
++        });
++        ready.await.unwrap();
++        assert_eq!(decoded(&mut host).len(), 1);
++        task.abort();
++        assert!(task.await.unwrap_err().is_cancelled());
++        assert_eq!(
++            decoded(&mut host),
++            [InputMessage::KeyEvent {
++                keycode: 30,
++                down: false,
++                modifiers: Modifiers::SHIFT,
++            }]
++        );
++    }
++
++    #[tokio::test]
++    async fn release_never_waits_for_a_full_or_closed_host_channel() {
++        let policy = SessionTransportPolicy::default();
++        let (to_host, mut host) = mpsc::channel(2);
++        let mut link = HostInputLink::new(to_host);
++        link.forward(key(30, true), true, &policy).await.unwrap();
++        link.forward(key(31, true), true, &policy).await.unwrap();
++        // The host is stalled: both slots are still occupied by the presses.
++        drop(link);
++        assert_eq!(
++            decoded(&mut host).len(),
++            2,
++            "nothing was queued, nothing blocked"
++        );
++
++        let (to_host, mut host) = mpsc::channel(4);
++        let mut link = HostInputLink::new(to_host);
++        link.forward(key(30, true), true, &policy).await.unwrap();
++        host.close();
++        drop(link);
++    }
+ 
+     #[test]
+     fn resolution_request_extracts_dimensions() {
+diff --git a/code/apps/bpane-gateway/src/transport/negotiation.rs b/code/apps/bpane-gateway/src/transport/negotiation.rs
+index 383e959..c1d6c3b 100644
+--- a/code/apps/bpane-gateway/src/transport/negotiation.rs
++++ b/code/apps/bpane-gateway/src/transport/negotiation.rs
+@@ -18,6 +18,11 @@ const NEGOTIATION_READ_BYTES: usize = 4 * 1024;
+ const MAX_NEGOTIATION_PENDING_BYTES: usize = MAX_NEGOTIATION_FRAME_BYTES + NEGOTIATION_READ_BYTES;
+ const PROTOCOL_REJECT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+ const AUDIO_PAYLOAD_MAGIC: &[u8; 4] = b"WRA1";
++// Message tags whose payload is bulk data behind a fixed-size prefix.
++const TILE_QOI: u8 = 0x04;
++const TILE_ZSTD: u8 = 0x0C;
++const CURSOR_SHAPE: u8 = 0x02;
++const FILE_CHUNK: u8 = 0x02;
+ 
+ #[derive(Clone, Debug)]
+ pub(super) struct ProtocolNegotiationConfig {
+@@ -96,6 +101,56 @@ impl ConnectionProtocol {
+         if matches!(self, Self::Legacy) && frame.channel != ChannelId::Tiles {
+             return Ok(true);
+         }
++        match self.bulk_frame_delivery(frame) {
++            Some(delivery) => delivery,
++            None => self.decoded_frame_delivery(frame),
++        }
++    }
++
++    /// Classifies the frames that carry bulk data (pixels, cursor images, file
++    /// chunks, media, clipboard text) from their fixed prefix and declared
++    /// length alone. Fully decoding them just to pick an arm below copied
++    /// every such payload once per viewer and frame. The structural checks
++    /// accept and reject exactly what the decoders do, so the outcome is the
++    /// one `decoded_frame_delivery` returns; a differential test pins that.
++    /// Everything else is small and fixed-size and still takes the decode.
++    fn bulk_frame_delivery(&self, frame: &Frame) -> Option<Result<bool, ProtocolFailure>> {
++        let payload = &frame.payload[..];
++        Some(match (frame.channel, payload.first().copied()) {
++            // Dependent render commands: malformed or unnegotiated fails closed.
++            (ChannelId::Tiles, Some(tag @ (TILE_QOI | TILE_ZSTD))) => {
++                let negotiated = tag == TILE_QOI || self.allows(ProtocolCapability::TileZstd);
++                // tag, col, row, hash, then the pixel bytes; like the tile
++                // decoder this tolerates trailing bytes.
++                if negotiated && length_prefixed_end(payload, 13).is_some() {
++                    Ok(true)
++                } else {
++                    Err(ProtocolFailure::UnexpectedProtocolFrame)
++                }
++            }
++            (ChannelId::Video, _) => Ok(self.allows(ProtocolCapability::H264Video)
++                && video_payload_has_tile_info(payload)
++                    .is_some_and(|tile| !tile || self.allows(ProtocolCapability::RoiVideo))),
++            (ChannelId::AudioOut, _) => Ok(length_prefixed_end(payload, 12)
++                .filter(|end| *end == payload.len())
++                .and_then(|end| audio_codec_capability(&payload[16..end]))
++                .is_some_and(|capability| self.allows(capability))),
++            (ChannelId::Cursor, Some(CURSOR_SHAPE)) => {
++                Ok(length_prefixed_end(payload, 7) == Some(payload.len()))
++            }
++            (ChannelId::FileDown, Some(FILE_CHUNK)) => Ok(length_prefixed_end(payload, 9)
++                == Some(payload.len())
++                && self.allows(ProtocolCapability::FileTransfer)),
++            // Never delivered under a negotiated protocol, valid or not.
++            (ChannelId::Clipboard, _) => Ok(false),
++            _ => return None,
++        })
++    }
++
++    fn decoded_frame_delivery(&self, frame: &Frame) -> Result<bool, ProtocolFailure> {
++        if matches!(self, Self::Legacy) && frame.channel != ChannelId::Tiles {
++            return Ok(true);
++        }
+ 
+         let Ok(message) = Message::from_frame(frame) else {
+             return if frame.channel == ChannelId::Tiles {
+@@ -460,6 +515,22 @@ fn validate_audio_codec(
+     Ok(())
+ }
+ 
++/// End of the `u32` length-prefixed byte field that follows `fixed` header
++/// bytes, when the payload holds all of it.
++fn length_prefixed_end(payload: &[u8], fixed: usize) -> Option<usize> {
++    let length = payload.get(fixed..fixed + 4)?;
++    let length = u32::from_le_bytes([length[0], length[1], length[2], length[3]]);
++    let end = (fixed + 4).checked_add(usize::try_from(length).ok()?)?;
++    (end <= payload.len()).then_some(end)
++}
++
++/// `Some(carries tile info)` for a payload `VideoDatagram::decode` accepts:
++/// 17 fixed bytes, the NAL bytes, then an optional flag byte and 12-byte tile.
++fn video_payload_has_tile_info(payload: &[u8]) -> Option<bool> {
++    let rest = &payload[length_prefixed_end(payload, 17)?..];
++    Some(rest.len() >= 13 && rest[0] & 0x01 != 0)
++}
++
+ fn audio_codec_capability(data: &[u8]) -> Option<ProtocolCapability> {
+     if data.get(..AUDIO_PAYLOAD_MAGIC.len()) != Some(AUDIO_PAYLOAD_MAGIC) {
+         return None;
+@@ -483,4 +554,4 @@ pub(super) fn map_decoder_error(error: FrameDecoderError) -> ProtocolFailure {
+ }
+ 
+ #[cfg(test)]
+-mod tests;
++pub(super) mod tests;
+diff --git a/code/apps/bpane-gateway/src/transport/negotiation/tests.rs b/code/apps/bpane-gateway/src/transport/negotiation/tests.rs
+index 03b750a..d1b224f 100644
+--- a/code/apps/bpane-gateway/src/transport/negotiation/tests.rs
++++ b/code/apps/bpane-gateway/src/transport/negotiation/tests.rs
+@@ -1,9 +1,383 @@
+ use bpane_protocol::channel::ChannelId;
+ use bpane_protocol::frame::{ClientHello, Frame, NegotiationMessage, ProtocolCapability};
+-use bpane_protocol::{AudioFrame, ControlMessage, InputMessage, SessionFlags};
++use bpane_protocol::{
++    AudioFrame, ClientAccessFlags, ClipboardMessage, ControlMessage, CursorMessage, FileMessage,
++    InputMessage, MouseButton, SessionFlags, VideoTileInfo,
++};
+ 
+ use super::*;
+ 
++/// Every protocol mode whose capability set changes a delivery decision.
++pub(in crate::transport) fn protocol_modes() -> Vec<ConnectionProtocol> {
++    let supported: Vec<u16> = gateway_protocol_support()
++        .capabilities()
++        .iter()
++        .map(|capability| capability.id())
++        .collect();
++    let mut selections = vec![vec![], supported.clone()];
++    for capability in ProtocolCapability::ALL {
++        selections.push(vec![capability.id()]);
++        selections.push(
++            supported
++                .iter()
++                .copied()
++                .filter(|id| *id != capability.id())
++                .collect(),
++        );
++    }
++    selections.push(vec![
++        ProtocolCapability::H264Video.id(),
++        ProtocolCapability::RoiVideo.id(),
++    ]);
++    selections.sort();
++    selections.dedup();
++    let mut modes = vec![ConnectionProtocol::Legacy];
++    // Combinations that violate a capability dependency are not selectable.
++    modes.extend(
++        selections
++            .into_iter()
++            .filter_map(|capabilities| ServerSelection::new(1, capabilities).ok())
++            .map(|selection| ConnectionProtocol::V1 { selection }),
++    );
++    assert!(modes.len() > 20, "capability matrix collapsed");
++    modes
++}
++
++fn video_frame(is_keyframe: bool, data: Vec<u8>, tile_info: Option<VideoTileInfo>) -> Frame {
++    Frame::new(
++        ChannelId::Video,
++        VideoDatagram {
++            nal_id: 9,
++            fragment_seq: 0,
++            fragment_total: 1,
++            is_keyframe,
++            pts_us: 1_000,
++            data,
++            tile_info,
++        }
++        .encode(),
++    )
++}
++
++/// One well-formed frame of every kind the host or hub can emit (and of the
++/// client-only kinds it must never deliver), with bulk payloads both below
++/// and above the size at which the egress path shares the payload buffer.
++pub(in crate::transport) fn host_frame_corpus() -> Vec<Frame> {
++    let bulk = |len: usize| (0..len).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
++    let audio = |data: Vec<u8>| {
++        AudioFrame {
++            seq: 3,
++            timestamp_us: 4,
++            data,
++        }
++        .to_frame_out()
++    };
++    let tagged_audio = |codec: u8, len: usize| {
++        let mut data = b"WRA1".to_vec();
++        data.push(codec);
++        data.extend(bulk(len));
++        audio(data)
++    };
++    let tile_info = VideoTileInfo {
++        tile_x: 64,
++        tile_y: 128,
++        tile_w: 640,
++        tile_h: 360,
++        screen_w: 1280,
++        screen_h: 720,
++    };
++    let mut scroll_stats = vec![7u8; 1 + 23 * 4];
++    scroll_stats[0] = 0x0A;
++    let mut frames = vec![
++        TileMessage::GridConfig {
++            tile_size: 64,
++            cols: 20,
++            rows: 12,
++            screen_w: 1280,
++            screen_h: 720,
++        }
++        .to_frame(),
++        TileMessage::CacheHit {
++            col: 1,
++            row: 2,
++            hash: 3,
++        }
++        .to_frame(),
++        TileMessage::CacheMiss {
++            frame_seq: 1,
++            col: 1,
++            row: 2,
++            hash: 3,
++        }
++        .to_frame(),
++        TileMessage::Fill {
++            col: 1,
++            row: 2,
++            rgba: 0xFF11_2233,
++        }
++        .to_frame(),
++        TileMessage::VideoRegion {
++            x: 0,
++            y: 80,
++            w: 640,
++            h: 360,
++        }
++        .to_frame(),
++        TileMessage::BatchEnd { frame_seq: 42 }.to_frame(),
++        TileMessage::ScrollCopy {
++            dx: 0,
++            dy: -13,
++            region_top: 80,
++            region_bottom: 720,
++            region_right: 1280,
++        }
++        .to_frame(),
++        TileMessage::GridOffset {
++            offset_x: 0,
++            offset_y: 13,
++        }
++        .to_frame(),
++        TileMessage::TileDrawMode { apply_offset: true }.to_frame(),
++        Frame::new(ChannelId::Tiles, scroll_stats),
++        TileMessage::GpuBegin {
++            epoch: 5,
++            frame_seq: 6,
++        }
++        .to_frame(),
++        TileMessage::GpuAck {
++            epoch: 5,
++            frame_seq: 6,
++            rejected: true,
++        }
++        .to_frame(),
++        ControlMessage::ResolutionRequest {
++            width: 1280,
++            height: 720,
++        }
++        .to_frame(),
++        ControlMessage::ResolutionAck {
++            width: 1280,
++            height: 720,
++        }
++        .to_frame(),
++        ControlMessage::SessionReady {
++            version: 1,
++            flags: SessionFlags::all(),
++        }
++        .to_frame(),
++        ControlMessage::Ping {
++            seq: 1,
++            timestamp_ms: 2,
++        }
++        .to_frame(),
++        ControlMessage::Pong {
++            seq: 1,
++            timestamp_ms: 2,
++        }
++        .to_frame(),
++        ControlMessage::KeyboardLayoutInfo {
++            layout_hint: [b'd'; 32],
++        }
++        .to_frame(),
++        ControlMessage::BitrateHint {
++            target_bps: 2_000_000,
++        }
++        .to_frame(),
++        ControlMessage::ResolutionLocked {
++            width: 1280,
++            height: 720,
++        }
++        .to_frame(),
++        ControlMessage::ClientAccessState {
++            flags: ClientAccessFlags::VIEW_ONLY | ClientAccessFlags::RESIZE_LOCKED,
++            width: 1280,
++            height: 720,
++        }
++        .to_frame(),
++        NegotiationMessage::ProtocolReject(ProtocolFailure::UnexpectedProtocolFrame).to_frame(),
++        CursorMessage::CursorMove { x: 10, y: 20 }.to_frame(),
++        FileMessage::FileHeader {
++            id: 1,
++            filename: Box::new([b'f'; 256]),
++            size: 5_000,
++            mime: Box::new([b'm'; 64]),
++        }
++        .to_frame(ChannelId::FileDown),
++        FileMessage::FileComplete { id: 1 }.to_frame(ChannelId::FileDown),
++        InputMessage::MouseMove { x: 1, y: 2 }.to_frame(),
++        InputMessage::MouseButton {
++            button: MouseButton::Left,
++            down: true,
++            x: 1,
++            y: 2,
++        }
++        .to_frame(),
++        Frame::new(ChannelId::AudioIn, tagged_audio(0x02, 8).payload),
++        Frame::new(ChannelId::VideoIn, bulk(40)),
++        audio(vec![0x02, 0xAA]),
++        audio(vec![]),
++    ];
++    for len in [0, 3, 40, 5_000] {
++        frames.extend([
++            TileMessage::Qoi {
++                col: 1,
++                row: 2,
++                hash: 3,
++                data: bulk(len),
++            }
++            .to_frame(),
++            TileMessage::Zstd {
++                col: 1,
++                row: 2,
++                hash: 3,
++                data: bulk(len),
++            }
++            .to_frame(),
++            CursorMessage::CursorShape {
++                width: 32,
++                height: 32,
++                hotspot_x: 1,
++                hotspot_y: 2,
++                data: bulk(len),
++            }
++            .to_frame(),
++            ClipboardMessage::Text { content: bulk(len) }.to_frame(),
++            FileMessage::FileChunk {
++                id: 1,
++                seq: 2,
++                data: bulk(len),
++            }
++            .to_frame(ChannelId::FileDown),
++            FileMessage::FileChunk {
++                id: 1,
++                seq: 2,
++                data: bulk(len),
++            }
++            .to_frame(ChannelId::FileUp),
++            tagged_audio(0x00, len),
++            tagged_audio(0x01, len),
++            tagged_audio(0x02, len),
++            tagged_audio(0x03, len),
++            video_frame(true, bulk(len), None),
++            video_frame(false, bulk(len), None),
++            video_frame(true, bulk(len), Some(tile_info)),
++            video_frame(false, bulk(len), Some(tile_info)),
++        ]);
++    }
++    frames
++}
++
++/// The corpus plus the malformed neighbours of every frame: each truncation,
++/// trailing bytes (including a fake video tile flag), a wrong leading tag and
++/// a declared bulk length that is off by one in either direction.
++fn host_frame_corpus_with_malformed_variants() -> Vec<Frame> {
++    let mut frames = Vec::new();
++    for frame in host_frame_corpus() {
++        let payload = frame.payload.to_vec();
++        let mut variant = |payload: Vec<u8>| frames.push(Frame::new(frame.channel, payload));
++        let cuts: Vec<usize> = if payload.len() <= 512 {
++            (0..payload.len()).collect()
++        } else {
++            (0..40).chain(payload.len() - 3..payload.len()).collect()
++        };
++        for cut in cuts {
++            variant(payload[..cut].to_vec());
++        }
++        for trailing in [&[0x00][..], &[0x01], &[0x01; 12], &[0x01; 13], &[0x00; 13]] {
++            variant([&payload[..], trailing].concat());
++        }
++        for tag in (0x00..=0x10).chain([0xFF]) {
++            if payload.first().is_some_and(|first| *first != tag) {
++                let mut retagged = payload.clone();
++                retagged[0] = tag;
++                variant(retagged);
++            }
++        }
++        // Every 4-byte window that could be a bulk length prefix.
++        for offset in [1, 7, 9, 12, 13, 17] {
++            for delta in [1u32, u32::MAX, 0x8000_0000] {
++                if let Some(field) = payload.get(offset..offset + 4) {
++                    let length = u32::from_le_bytes([field[0], field[1], field[2], field[3]]);
++                    let mut relabelled = payload.clone();
++                    relabelled[offset..offset + 4]
++                        .copy_from_slice(&length.wrapping_add(delta).to_le_bytes());
++                    variant(relabelled);
++                }
++            }
++        }
++        variant(payload);
++    }
++    frames
++}
++
++#[test]
++fn structural_bulk_classification_matches_the_full_decode_for_every_frame() {
++    let frames = host_frame_corpus_with_malformed_variants();
++    let (mut delivered, mut suppressed, mut failed, mut structural) = (0, 0, 0, 0);
++    for protocol in protocol_modes() {
++        for frame in &frames {
++            let decoded = protocol.decoded_frame_delivery(frame);
++            assert_eq!(
++                protocol.server_frame_delivery(frame),
++                decoded,
++                "{protocol:?} channel {:?} payload {:02x?}",
++                frame.channel,
++                &frame.payload[..frame.payload.len().min(40)]
++            );
++            let legacy_passthrough =
++                protocol == ConnectionProtocol::Legacy && frame.channel != ChannelId::Tiles;
++            if !legacy_passthrough {
++                if let Some(fast) = protocol.bulk_frame_delivery(frame) {
++                    assert_eq!(fast, decoded);
++                    structural += 1;
++                }
++            }
++            match decoded {
++                Ok(true) => delivered += 1,
++                Ok(false) => suppressed += 1,
++                Err(_) => failed += 1,
++            }
++        }
++    }
++    // The comparison is only meaningful if it exercised every outcome and the
++    // structural path itself, not just the decode fallback.
++    assert!(delivered > 1_000 && suppressed > 1_000 && failed > 1_000 && structural > 1_000);
++}
++
++#[test]
++fn bulk_tile_payloads_are_classified_without_decoding_them() {
++    let protocol = ConnectionProtocol::Legacy;
++    for tile in [
++        TileMessage::Qoi {
++            col: 1,
++            row: 2,
++            hash: 3,
++            data: vec![9; 4_096],
++        },
++        TileMessage::Zstd {
++            col: 1,
++            row: 2,
++            hash: 3,
++            data: vec![9; 4_096],
++        },
++    ] {
++        let frame = tile.to_frame();
++        assert_eq!(protocol.bulk_frame_delivery(&frame), Some(Ok(true)));
++        let mut truncated = frame.payload.to_vec();
++        truncated.pop();
++        assert_eq!(
++            protocol.server_frame_delivery(&Frame::new(ChannelId::Tiles, truncated)),
++            Err(ProtocolFailure::UnexpectedProtocolFrame),
++            "a pixel payload shorter than declared still fails the viewer closed"
++        );
++    }
++    // Small dependent commands keep the full decode and its field validation.
++    assert_eq!(
++        protocol.bulk_frame_delivery(&TileMessage::BatchEnd { frame_seq: 1 }.to_frame()),
++        None
++    );
++}
++
+ fn encoded_hello(required: Vec<u16>, optional: Vec<u16>) -> Vec<u8> {
+     ClientHello::new(vec![1], required, optional)
+         .unwrap()
+diff --git a/code/apps/bpane-gateway/src/transport/session.rs b/code/apps/bpane-gateway/src/transport/session.rs
+index ca49fed..739dbca 100644
+--- a/code/apps/bpane-gateway/src/transport/session.rs
++++ b/code/apps/bpane-gateway/src/transport/session.rs
+@@ -1,6 +1,7 @@
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
++use tokio::sync::Notify;
+ use tracing::warn;
+ 
+ /// Session state for a single connected client.
+@@ -11,6 +12,7 @@ pub struct Session {
+     last_heartbeat_ms: Arc<AtomicU64>,
+     session_start: Instant,
+     active: Arc<AtomicBool>,
++    deactivation: Notify,
+     heartbeat_timeout: Duration,
+ }
+ 
+@@ -22,6 +24,7 @@ impl Session {
+             last_heartbeat_ms: Arc::new(AtomicU64::new(0)),
+             session_start,
+             active: Arc::new(AtomicBool::new(true)),
++            deactivation: Notify::new(),
+             heartbeat_timeout,
+         }
+     }
+@@ -32,6 +35,21 @@ impl Session {
+ 
+     pub fn deactivate(&self) {
+         self.active.store(false, Ordering::Relaxed);
++        self.deactivation.notify_waiters();
++    }
++
++    /// Resolves once the session is inactive, however long ago that happened.
++    /// Lets a task blocked on something else (the next host frame) stop with
++    /// the session instead of at its next `is_active` poll.
++    pub async fn deactivated(&self) {
++        let notified = self.deactivation.notified();
++        tokio::pin!(notified);
++        // Register before reading the flag: `notify_waiters` stores no permit,
++        // so a deactivation between the check and the await would be missed.
++        notified.as_mut().enable();
++        if self.is_active() {
++            notified.await;
++        }
+     }
+ 
+     pub async fn update_heartbeat(&self) {
+@@ -85,6 +103,21 @@ mod tests {
+         assert!(!session.is_active());
+     }
+ 
++    #[tokio::test]
++    async fn deactivated_resolves_for_past_and_future_deactivation() {
++        let session = Arc::new(Session::new(5, Duration::from_secs(15)));
++        let waiter = tokio::spawn({
++            let session = session.clone();
++            async move { session.deactivated().await }
++        });
++        tokio::task::yield_now().await;
++        assert!(!waiter.is_finished(), "an active session must keep waiting");
++        session.deactivate();
++        waiter.await.unwrap();
++        // Already inactive: no notification will ever follow, yet it resolves.
++        session.deactivated().await;
++    }
++
+     #[tokio::test]
+     async fn session_heartbeat_expires() {
+         let session = Session::new(2, Duration::from_millis(50));
+diff --git a/code/shared/bpane-protocol/src/frame/envelope.rs b/code/shared/bpane-protocol/src/frame/envelope.rs
+index 64fe9d8..9461a5a 100644
+--- a/code/shared/bpane-protocol/src/frame/envelope.rs
++++ b/code/shared/bpane-protocol/src/frame/envelope.rs
+@@ -70,17 +70,34 @@ impl Frame {
+     /// # Panics
+     /// Panics if the payload exceeds the 16 MiB protocol limit.
+     pub fn encode(&self) -> Bytes {
++        let header = self.encode_header();
++        let mut buf = BytesMut::with_capacity(FRAME_HEADER_SIZE + self.payload.len());
++        buf.put_slice(&header);
++        buf.put_slice(&self.payload);
++        buf.freeze()
++    }
++
++    /// Encode only the wire header. [`Self::encode`] is exactly these bytes
++    /// followed by the payload, so a sender that already shares the payload
++    /// buffer can write the two parts without copying the payload.
++    ///
++    /// # Panics
++    /// Panics if the payload exceeds the 16 MiB protocol limit.
++    pub fn encode_header(&self) -> [u8; FRAME_HEADER_SIZE] {
+         let payload_len = self.payload.len();
+         assert!(
+             payload_len <= MAX_PAYLOAD_SIZE as usize,
+             "frame payload too large: {payload_len} bytes (max {MAX_PAYLOAD_SIZE})"
+         );
+ 
+-        let mut buf = BytesMut::with_capacity(FRAME_HEADER_SIZE + payload_len);
+-        buf.put_u8(self.channel.as_u8());
+-        buf.put_slice(&(payload_len as u32).to_le_bytes());
+-        buf.put_slice(&self.payload);
+-        buf.freeze()
++        let length = (payload_len as u32).to_le_bytes();
++        [
++            self.channel.as_u8(),
++            length[0],
++            length[1],
++            length[2],
++            length[3],
++        ]
+     }
+ 
+     /// Decode a frame from wire format bytes, copying the payload.
+diff --git a/code/shared/bpane-protocol/src/frame/tests/envelope.rs b/code/shared/bpane-protocol/src/frame/tests/envelope.rs
+index 8363938..337e57e 100644
+--- a/code/shared/bpane-protocol/src/frame/tests/envelope.rs
++++ b/code/shared/bpane-protocol/src/frame/tests/envelope.rs
+@@ -79,6 +79,27 @@ fn frame_encode_panics_on_oversized_payload() {
+     let _ = frame.encode();
+ }
+ 
++#[test]
++#[should_panic(expected = "frame payload too large")]
++fn frame_encode_header_panics_on_oversized_payload() {
++    let payload = vec![0u8; MAX_PAYLOAD_SIZE as usize + 1];
++    let frame = Frame::new(ChannelId::Control, payload);
++    let _ = frame.encode_header();
++}
++
++#[test]
++fn frame_encode_is_exactly_header_then_payload() {
++    for channel in (0x01..=0x0B).map(|id| ChannelId::try_from(id).unwrap()) {
++        for len in [0usize, 1, 255, 256, 65_536, 70_001] {
++            let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
++            let frame = Frame::new(channel, payload.clone());
++            let mut split = Vec::from(frame.encode_header());
++            split.extend_from_slice(&payload);
++            assert_eq!(frame.encode().as_ref(), split.as_slice());
++        }
++    }
++}
++
+ #[test]
+ fn frame_encode_max_payload_succeeds() {
+     let payload = vec![0u8; 1024];

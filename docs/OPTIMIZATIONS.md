@@ -66,6 +66,43 @@ frames while drawing counters stayed zero, but did not identify that runner's
 renderer hardware. The controlled checks prove the fallback defect without
 claiming every initial-viewer timeout has the same cause.
 
+## Protocol hardening (patches 0033–0037)
+
+A review of the wire path against established remote-display practice (RDP
+graphics pipeline, RFB, SPICE, WebRTC media) led to the changes below. None
+changes a wire format, adds a listener or needs a paired upgrade order beyond
+the existing host/gateway pairing. All evidence is local and synthetic: unit
+tests that fail on the previous code, the Linux host/gateway suites, and the
+local viewer oracle. Nothing here was measured on a lossy network or on
+Raspberry Pi hardware, and no latency, bandwidth or frame-rate figure is claimed.
+
+| Area | Change | Standard practice it follows |
+| --- | --- | --- |
+| Held input | Viewer releases its keys on focus loss, page hide and teardown; the gateway releases a vanished viewer's keys and buttons | Release-all on focus loss and on client disconnect |
+| Pointer | Latest pointer position is retained under send backpressure and flushed before other input; the local pointer is authoritative over late host echoes | Client-side cursor; latest-wins motion |
+| Uploads | Chunks wait for the stream to drain instead of queueing a whole file ahead of input | Flow control on shared reliable streams |
+| Video loss | Viewer decodes strictly in NAL-id order, tolerates a short reordering and holds the last good picture after a loss; host backpressure withholds until a complete keyframe group | Never decode across a broken reference chain |
+| Snapshot storms | Wire-requested full snapshots are admitted at most every 500 ms and coalesced; reconnects back off with jitter | Rate-limited refresh, bounded reconnect |
+| Fan-out | Gateway shares large payload buffers between viewers and classifies bulk frames without decoding them | Zero-copy broadcast |
+| Idle cost | Unused XDamage queue released, ScrollStats telemetry sent on change, disconnected viewers' egress freed at once | No work without an observer |
+
+Deliberately not done, because they need measurement on the target or a wire
+change that could not be qualified here:
+
+- **Keyframe on demand.** The encoder is a child process without a control
+  channel, so recovery after video loss waits for its keyframe interval.
+- **Congestion-driven bitrate.** The gateway's estimate never reaches the
+  host; routing it today would override the configured encoder rate. It needs
+  host-side scaling relative to the configured rate and QUIC path statistics
+  that the current transport dependency does not expose.
+- **Frame acknowledgement and queue-depth pacing**, a pointer-shape cache and
+  mandatory capability negotiation from the web client. The gateway already
+  implements negotiation; enabling it adds a per-frame check for every viewer
+  whose cost on the Pi is unmeasured.
+- **Input ahead of browser polling in the host.** Serving wheel input during a
+  CDP probe and coalescing resizes change ordering guarantees that need a real
+  browser session to qualify.
+
 ## Historical Raspberry Pi evidence
 
 These are development measurements from the precursor implementation, not a

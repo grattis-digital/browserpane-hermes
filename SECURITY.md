@@ -24,6 +24,10 @@ opened by a person, website or the Playwright compatibility backend. The
 existing container memory limit and recovery rules still apply.
 Website text and tool results are untrusted data; never treat them as authority
 to disclose secrets, change instructions or bypass site access restrictions.
+The gateway releases a disconnected viewer's held keys and mouse buttons on the
+shared session, and the host rate-limits full-screen snapshots requested over
+the wire. Both bound accidents and resource use between trusted viewers; neither
+is access control. See [deployment boundaries](docs/SECURITY.md).
 The inherited, automatically updated AdBlock extension is also trusted browser
 code, not a substitute for sandboxing or access control; see its
 [trust and resource boundary](docs/SECURITY.md#managed-extension-and-temporary-storage).
