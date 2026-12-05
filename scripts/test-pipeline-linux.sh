@@ -10,6 +10,9 @@ test_name=${BPANE_PIPELINE_TEST_NAME:-browserpane-pipeline-tests-$$}
 registry_volume=${BPANE_PIPELINE_TEST_REGISTRY_VOLUME:-browserpane-pipeline-cargo}
 target_volume=${BPANE_PIPELINE_TEST_TARGET_VOLUME:-browserpane-pipeline-target}
 cargo_jobs=${BPANE_PIPELINE_TEST_JOBS:-2}
+# A ceiling for a runaway build, not a reservation. Two parallel compiler processes for the
+# gateway and its tests no longer fit in the earlier 3g on amd64 and were killed there.
+memory_limit=${BPANE_PIPELINE_TEST_MEMORY:-6g}
 docker_cli=(docker)
 if [ "${BPANE_DOCKER_SUDO:-0}" = 1 ]; then docker_cli=(sudo -n docker); fi
 
@@ -19,6 +22,9 @@ for cache_volume in "$registry_volume" "$target_volume"; do
 done
 if ! [[ "$cargo_jobs" =~ ^[1-9][0-9]*$ ]]; then
   echo 'BPANE_PIPELINE_TEST_JOBS must be a positive integer' >&2; exit 64
+fi
+if ! [[ "$memory_limit" =~ ^[1-9][0-9]*[mg]$ ]]; then
+  echo 'BPANE_PIPELINE_TEST_MEMORY must be a size such as 6g or 4096m' >&2; exit 64
 fi
 for required_source in Cargo.toml Cargo.lock openapi/bpane-control-v1.operations.json; do
   if [ ! -f "$project_dir/upstream/$required_source" ]; then
@@ -56,7 +62,7 @@ common_args=(
   --rm --init --restart=no
   --label browserpane.test=pipeline-linux-tests --label "browserpane.test.run=$test_name"
   --cap-drop ALL --security-opt no-new-privileges:true
-  --memory 3g --cpu-shares 512 --pids-limit 512 --shm-size 128m
+  --memory "$memory_limit" --cpu-shares 512 --pids-limit 512 --shm-size 128m
   --mount "type=bind,src=$project_dir/upstream,dst=/src,readonly"
   --mount "type=volume,src=$registry_volume,dst=/usr/local/cargo/registry"
   --mount "type=volume,src=$target_volume,dst=/build-target"

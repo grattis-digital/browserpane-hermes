@@ -63,7 +63,9 @@ checkout. See [BACKPORTING.md](docs/BACKPORTING.md) for new ordered patches.
 
 `test:linux` builds a small native Linux toolchain container. Only source (read
 only) and build-cache volumes are mounted. Dependency fetching has network access;
-the actual Rust tests run with networking disabled. Seven explicitly registered,
+the actual Rust tests run with networking disabled. The container's memory ceiling
+is 6 GiB (`BPANE_PIPELINE_TEST_MEMORY`); the two gateway compiler processes need more
+than the earlier 3 GiB on amd64. Seven explicitly registered,
 ignored X11/MIT-SHM regressions run serially on a private Xvfb. A missing test is
 an error, not a successful zero-test filter. Cache volumes named
 `browserpane-pipeline-cargo` and `browserpane-pipeline-target` are retained for

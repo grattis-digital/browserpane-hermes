@@ -179,7 +179,7 @@ jobs:
           python3 scripts/check-gpu-dummy.py --software-image browserpane-gpu-dummy:fixture --gpu-image browserpane-gpu-dummy:driver
       - name: Experimental Rust probes build, lint and software oracles (no GPU, browser or hardware claim)
         run: |
-          python3 -m unittest test/gpu_compact_pilot_test.py -v
+          python3 -m unittest discover -s test -p 'gpu_compact_pilot_test.py' -v
           docker build -f native/gpu-compact/Dockerfile --target build -t browserpane-gpu-compact:check .
           docker build -f native/chromium-damage/xdamage-observer/Dockerfile --target build -t browserpane-xdamage-observer:check .
       - name: Build the actual browser image natively
