@@ -8,6 +8,17 @@ license.
 
 ## Patch map
 
+Patch `0033-viewer-input-release-and-backpressure.patch` is frontend-only and
+changes no wire format. The viewer records every key it has reported as down and
+sends the matching key-ups when the window loses focus, the page is hidden, focus
+settles on another page control, or the session is torn down; local Mac modifier
+and shortcut state is cleared with them and a late physical key-up is swallowed.
+A pointer position withheld under send backpressure is retained (latest only) and
+written before the next key, button or wheel event or when the stream drains, and
+uploads wait for the stream to drain before each chunk instead of queueing a whole
+file ahead of input. Backport the three test files with it. It cannot cover a
+viewer that disappears without running script; that case is the gateway's.
+
 Patch `0032-local-presentation-damage.patch` is frontend-only. It marks the WebGL
 canvas and emits opt-in local damage events after every visible draw, including
 video destinations, scroll regions, clear and resize. It changes no protocol,
