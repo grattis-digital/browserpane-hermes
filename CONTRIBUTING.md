@@ -7,11 +7,12 @@ deployment logs or screenshots into contributions.
 
 ## Local correctness checks
 
-Development uses Node 22, npm, Git, Docker and Docker Compose. Users building the
-bundle only need Git and Docker Compose: Docker prepares the pinned source.
+Development uses Node 22.18 or newer, npm, Git, Docker and Docker Compose. Users
+building the bundle only need Git and Docker Compose: Docker prepares the pinned source.
 
 ```sh
 npm ci
+npm run check
 npm audit --omit=dev --audit-level=high
 sh scripts/fetch-upstream.sh
 node scripts/audit-upstream.ts
@@ -22,6 +23,33 @@ docker compose --env-file .env.example config --quiet
 python3 -m unittest discover -s hermes -p 'test_*.py' -v
 npm run test:linux
 ```
+
+### TypeScript sources
+
+Wrapper code under `server/`, `scripts/` and `test/` is TypeScript, matching the
+upstream project's Rust and TypeScript split. `npm run check` type-checks all of
+it with the strict options in `tsconfig.json`; it is a required gate, because
+nothing else in the test flow rejects a type error.
+
+- Host tooling and tests run directly with `node file.ts` using Node's built-in
+  type stripping, so there is no separate build step and no extra runner. Use
+  erasable syntax only (no `enum`, `namespace` or constructor parameter
+  properties), `import type` for types and real `.ts` extensions in relative
+  imports. The compiler options reject violations.
+- A transpiling runner such as `tsx` is deliberately not used: it injects helper
+  calls into functions, and many functions here are serialized into a browser
+  page, a `vm` context or a test container, where those helpers do not exist.
+- The runtime image does not execute TypeScript. `npm run build` compiles
+  `server/` with `tsc` to `build/server/`, which the image installs as
+  `/app/server/*.js`; `server/mcp-downloads.ts` is additionally bundled to
+  CommonJS for the Playwright MCP `--init-page` hook.
+- Scripts that a harness copies or pipes into a test container are run there by
+  the image's own Node (`node /pilot/name.ts`, or
+  `node --input-type=module-typescript -` for piped text). Such files must stay
+  self-contained: only imports that are staged with them, and no local imports
+  at all for piped text.
+- Do not statically import from the generated `upstream/` snapshot; it is not
+  part of this type-check project. Load it dynamically behind a local type.
 
 The generated `upstream/` must not already contain unrelated edits. The fetch
 refuses to overwrite it. The pristine audit can read an existing local Git object

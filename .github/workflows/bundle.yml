@@ -30,6 +30,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check:playwright
+      - name: Strict TypeScript check of server, scripts and tests
+        run: npm run check
       - run: npm audit --omit=dev --audit-level=high
       - run: sh scripts/fetch-upstream.sh
       - run: node scripts/audit-upstream.ts

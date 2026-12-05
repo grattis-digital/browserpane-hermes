@@ -101,6 +101,13 @@ pinned revision. `scripts/package-source.sh` uses a public-source allowlist to
 include the derivative source and patched native/client snapshot in the runtime
 source archive without operator profiles, credentials or environment files.
 
+Wrapper code under `server/`, `scripts/` and `test/` is TypeScript, as in the
+upstream project. Type checking adds development-only pins `@types/node@22.20.7`,
+`@types/ws@8.18.2` and `@types/jsdom@21.1.7` (MIT, DefinitelyTyped) next to the
+existing `typescript@5.9.3`; none of them is installed in the runtime image.
+The runtime image runs `tsc`-compiled JavaScript; tests and host tooling use
+Node's built-in type stripping (Node 22.18 or newer) and no transpiling runner.
+
 The fork preserves upstream Git history. Removed enterprise components are not
 part of the current tree or runtime bundle. Historical private rollout artifacts
 from the development machine are not included in this repository.
