@@ -125,6 +125,13 @@ its SHA-256 hash over the trusted HTTPS page and pins it for WebTransport. The
 gateway rotates its certificate without restarting Chromium; viewers reconnect.
 You do not install the gateway certificate into system trust or give Caddy its key.
 
+The gateway completes incoming handshakes concurrently, at most 64 at a time and
+each within 10 seconds, and sends refusals the same way. A peer that can reach
+the UDP port but holds no ticket therefore can no longer keep viewers out by
+opening a connection and staying silent. This bounds one connection's effect; it
+is not rate limiting, and a peer that keeps opening connections still consumes
+handshake slots. Keep the UDP port reachable only from intended clients.
+
 A viewer whose connection ends, for any reason, has the keys and mouse buttons
 it pressed released on the shared session by the gateway. The release is replayed
 from that connection's own forwarded input only, is bounded to 64 held inputs and

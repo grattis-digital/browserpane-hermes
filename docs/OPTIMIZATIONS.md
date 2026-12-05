@@ -66,7 +66,7 @@ frames while drawing counters stayed zero, but did not identify that runner's
 renderer hardware. The controlled checks prove the fallback defect without
 claiming every initial-viewer timeout has the same cause.
 
-## Protocol hardening (patches 0033–0037)
+## Protocol hardening (patches 0033–0038)
 
 A review of the wire path against established remote-display practice (RDP
 graphics pipeline, RFB, SPICE, WebRTC media) led to the changes below. None
@@ -84,7 +84,18 @@ Raspberry Pi hardware, and no latency, bandwidth or frame-rate figure is claimed
 | Video loss | Viewer decodes strictly in NAL-id order, tolerates a short reordering and holds the last good picture after a loss; host backpressure withholds until a complete keyframe group | Never decode across a broken reference chain |
 | Snapshot storms | Wire-requested full snapshots are admitted at most every 500 ms and coalesced; reconnects back off with jitter | Rate-limited refresh, bounded reconnect |
 | Fan-out | Gateway shares large payload buffers between viewers and classifies bulk frames without decoding them | Zero-copy broadcast |
+| Connection admission | Incoming handshakes and refusals run concurrently, at most 64 at once and each under a 10 s deadline, instead of one at a time | No head-of-line blocking in an accept path; bounded handshake time |
 | Idle cost | Unused XDamage queue released, ScrollStats telemetry sent on change, disconnected viewers' egress freed at once | No work without an observer |
+
+The connection-admission change (0038) has separate evidence. Locally, a
+synthetic client that completed QUIC and then stayed silent for 25 seconds kept
+a fresh viewer at "Opening handshake failed" for those 25 seconds on the
+previous gateway; with the patch the viewer connected in the same time as
+without the silent client. On one Raspberry Pi deployment the previous gateway
+refused reconnects for about a minute after a viewer disconnected, logging
+batches of handshake timeouts 30 seconds apart; what stalled the first handshake
+there was not identified, so this is consistent with the defect, not proof of
+one cause.
 
 Deliberately not done, because they need measurement on the target or a wire
 change that could not be qualified here:

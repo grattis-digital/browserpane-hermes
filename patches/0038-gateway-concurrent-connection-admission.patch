@@ -1,0 +1,308 @@
+diff --git a/code/apps/bpane-gateway/src/transport.rs b/code/apps/bpane-gateway/src/transport.rs
+index 06093d5..bf33359 100644
+--- a/code/apps/bpane-gateway/src/transport.rs
++++ b/code/apps/bpane-gateway/src/transport.rs
+@@ -7,6 +7,7 @@ use tokio::task::JoinSet;
+ use tracing::{error, info, warn};
+ use wtransport::{Endpoint, Identity, ServerConfig};
+ 
++mod admission;
+ mod bitrate;
+ mod bootstrap;
+ mod egress;
+@@ -22,6 +23,7 @@ mod tasks;
+ /// Maximum number of concurrent WebTransport sessions.
+ const MAX_CONCURRENT_SESSIONS: u64 = 100;
+ 
++use self::admission::{PendingAdmissions, ADMISSION_TIMEOUT, MAX_PENDING_ADMISSIONS};
+ use self::request::{
+     sanitized_request_path_for_log, validate_request_path, RequestValidationError,
+ };
+@@ -109,36 +111,36 @@ impl TransportServer {
+         let mut session_counter: u64 = 0;
+         let active_sessions = Arc::new(AtomicU64::new(0));
+         let mut session_tasks = JoinSet::new();
++        // Handshakes run concurrently and under a deadline: awaiting each one here let a
++        // single stalled peer keep every later viewer out until the idle timeout.
++        let mut admissions = PendingAdmissions::new(MAX_PENDING_ADMISSIONS, ADMISSION_TIMEOUT);
+ 
+         loop {
+-            let incoming = tokio::select! {
++            let session_request = tokio::select! {
+                 _ = self.lifecycle.wait_for_draining() => break,
+                 completed = session_tasks.join_next(), if !session_tasks.is_empty() => {
+                     log_completed_session_task(completed);
+                     continue;
+                 }
+-                incoming = endpoint.accept() => incoming,
+-            };
+-            let session_request = match tokio::select! {
+-                _ = self.lifecycle.wait_for_draining() => break,
+-                request = incoming => request,
+-            } {
+-                Ok(req) => req,
+-                Err(e) => {
+-                    warn!("failed to accept incoming connection: {e}");
++                incoming = endpoint.accept(), if admissions.has_capacity() => {
++                    admissions.admit(async move { incoming.await });
+                     continue;
+                 }
++                admitted = admissions.next(), if !admissions.is_empty() => match admitted {
++                    Some(request) => request,
++                    None => continue,
++                },
+             };
+ 
+             if !self.lifecycle.accepts_new_work() {
+-                session_request.not_found().await;
++                let _ = tokio::time::timeout(ADMISSION_TIMEOUT, session_request.not_found()).await;
+                 break;
+             }
+ 
+             // Enforce session limit
+             if active_sessions.load(Ordering::Relaxed) >= MAX_CONCURRENT_SESSIONS {
+                 warn!("max concurrent sessions ({MAX_CONCURRENT_SESSIONS}) reached, rejecting");
+-                session_request.not_found().await;
++                admissions.settle(session_request.not_found());
+                 continue;
+             }
+ 
+@@ -155,43 +157,48 @@ impl TransportServer {
+                 Ok(request) => request,
+                 Err(RequestValidationError::InvalidToken(e)) => {
+                     warn!("token validation failed: {e}");
+-                    session_request.not_found().await;
++                    admissions.settle(session_request.not_found());
+                     continue;
+                 }
+                 Err(RequestValidationError::InvalidSessionTicket(e)) => {
+                     warn!("session ticket validation failed: {e}");
+-                    session_request.not_found().await;
++                    admissions.settle(session_request.not_found());
+                     continue;
+                 }
+                 Err(RequestValidationError::MissingCredential) => {
+                     warn!("no credential in request path: {safe_path}");
+-                    session_request.not_found().await;
++                    admissions.settle(session_request.not_found());
+                     continue;
+                 }
+                 Err(RequestValidationError::MissingSessionId) => {
+                     warn!("session_id missing from bearer connect path: {safe_path}");
+-                    session_request.not_found().await;
++                    admissions.settle(session_request.not_found());
+                     continue;
+                 }
+                 Err(RequestValidationError::SessionNotVisible) => {
+                     warn!("session not visible or not connectable for path: {safe_path}");
+-                    session_request.not_found().await;
++                    admissions.settle(session_request.not_found());
+                     continue;
+                 }
+                 Err(RequestValidationError::SessionLookupFailed) => {
+                     warn!("session lookup failed for path: {safe_path}");
+-                    session_request.not_found().await;
++                    admissions.settle(session_request.not_found());
+                     continue;
+                 }
+             };
+ 
+-            let connection = match session_request.accept().await {
+-                Ok(conn) => conn,
+-                Err(e) => {
+-                    warn!("failed to accept WebTransport session: {e}");
+-                    continue;
+-                }
+-            };
++            let connection =
++                match tokio::time::timeout(ADMISSION_TIMEOUT, session_request.accept()).await {
++                    Ok(Ok(conn)) => conn,
++                    Ok(Err(e)) => {
++                        warn!("failed to accept WebTransport session: {e}");
++                        continue;
++                    }
++                    Err(_) => {
++                        warn!("WebTransport session response was not taken in time; dropped");
++                        continue;
++                    }
++                };
+ 
+             session_counter += 1;
+             let session_id = session_counter;
+diff --git a/code/apps/bpane-gateway/src/transport/admission.rs b/code/apps/bpane-gateway/src/transport/admission.rs
+new file mode 100644
+index 0000000..6b716d8
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/transport/admission.rs
+@@ -0,0 +1,95 @@
++//! Bounded, concurrent admission of incoming WebTransport connections.
++//!
++//! A connection finishes its QUIC and HTTP/3 handshake in its own task and under a
++//! deadline. The accept loop used to await each handshake in turn, so a single peer
++//! that stalled (a closed tab, a lost packet, a hostile sender) kept every viewer
++//! queued behind it out until the transport idle timeout expired.
++
++use std::fmt::Display;
++use std::future::Future;
++use std::time::Duration;
++
++use tokio::task::JoinSet;
++use tracing::{error, warn};
++
++/// Handshakes and refusals in flight at once; further connections wait in the endpoint.
++pub(super) const MAX_PENDING_ADMISSIONS: usize = 64;
++/// Longest a peer may take to present its request, or to take a refusal or acceptance.
++pub(super) const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
++
++pub(super) struct PendingAdmissions<T> {
++    tasks: JoinSet<Option<T>>,
++    limit: usize,
++    timeout: Duration,
++}
++
++impl<T: Send + 'static> PendingAdmissions<T> {
++    pub(super) fn new(limit: usize, timeout: Duration) -> Self {
++        Self {
++            tasks: JoinSet::new(),
++            limit,
++            timeout,
++        }
++    }
++
++    pub(super) fn has_capacity(&self) -> bool {
++        self.tasks.len() < self.limit
++    }
++
++    pub(super) fn is_empty(&self) -> bool {
++        self.tasks.is_empty()
++    }
++
++    /// Drives one handshake to its request; drops the connection at the deadline.
++    pub(super) fn admit<F, E>(&mut self, handshake: F)
++    where
++        F: Future<Output = Result<T, E>> + Send + 'static,
++        E: Display,
++    {
++        let timeout = self.timeout;
++        self.tasks.spawn(async move {
++            match tokio::time::timeout(timeout, handshake).await {
++                Ok(Ok(request)) => Some(request),
++                Ok(Err(error)) => {
++                    warn!("failed to accept incoming connection: {error}");
++                    None
++                }
++                Err(_) => {
++                    warn!("incoming connection did not finish its handshake in time; dropped");
++                    None
++                }
++            }
++        });
++    }
++
++    /// Delivers a refusal without making the accept loop wait for that peer.
++    pub(super) fn settle<F>(&mut self, reply: F)
++    where
++        F: Future<Output = ()> + Send + 'static,
++    {
++        let timeout = self.timeout;
++        self.tasks.spawn(async move {
++            let _ = tokio::time::timeout(timeout, reply).await;
++            None
++        });
++    }
++
++    /// Waits for one admission to end. `None` means it ended without a request.
++    /// Call only while `is_empty()` is false.
++    pub(super) async fn next(&mut self) -> Option<T> {
++        match self.tasks.join_next().await {
++            Some(Ok(request)) => request,
++            Some(Err(error)) => {
++                if !error.is_cancelled() {
++                    error!("incoming connection task failed: {error}");
++                }
++                None
++            }
++            None => None,
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "admission_tests.rs"]
++mod tests;
+diff --git a/code/apps/bpane-gateway/src/transport/admission_tests.rs b/code/apps/bpane-gateway/src/transport/admission_tests.rs
+new file mode 100644
+index 0000000..456dbdc
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/transport/admission_tests.rs
+@@ -0,0 +1,70 @@
++use std::future::{pending, ready};
++use std::time::Duration;
++
++use super::PendingAdmissions;
++
++const DEADLINE: Duration = Duration::from_secs(10);
++
++fn admissions(limit: usize) -> PendingAdmissions<u32> {
++    PendingAdmissions::new(limit, DEADLINE)
++}
++
++#[tokio::test(start_paused = true)]
++async fn a_stalled_handshake_does_not_delay_the_connection_behind_it() {
++    let mut admissions = admissions(8);
++    admissions.admit(pending::<Result<u32, &str>>());
++    admissions.admit(ready(Ok::<u32, &str>(7)));
++
++    let started = tokio::time::Instant::now();
++    assert_eq!(admissions.next().await, Some(7));
++    assert_eq!(started.elapsed(), Duration::ZERO);
++    assert!(!admissions.is_empty(), "the stalled handshake is still held");
++}
++
++#[tokio::test(start_paused = true)]
++async fn a_stalled_handshake_is_dropped_at_the_deadline() {
++    let mut admissions = admissions(8);
++    admissions.admit(pending::<Result<u32, &str>>());
++
++    let started = tokio::time::Instant::now();
++    assert_eq!(admissions.next().await, None);
++    assert_eq!(started.elapsed(), DEADLINE);
++    assert!(admissions.is_empty());
++}
++
++#[tokio::test(start_paused = true)]
++async fn a_failed_handshake_yields_no_request_and_later_ones_still_arrive() {
++    let mut admissions = admissions(8);
++    admissions.admit(ready(Err::<u32, &str>("connection timed out")));
++    assert_eq!(admissions.next().await, None);
++
++    admissions.admit(ready(Ok::<u32, &str>(3)));
++    assert_eq!(admissions.next().await, Some(3));
++    assert!(admissions.is_empty());
++}
++
++#[tokio::test(start_paused = true)]
++async fn capacity_is_bounded_and_returns_when_an_admission_ends() {
++    let mut admissions = admissions(2);
++    assert!(admissions.has_capacity());
++    admissions.admit(pending::<Result<u32, &str>>());
++    assert!(admissions.has_capacity());
++    admissions.admit(ready(Ok::<u32, &str>(1)));
++    assert!(!admissions.has_capacity());
++
++    assert_eq!(admissions.next().await, Some(1));
++    assert!(admissions.has_capacity());
++}
++
++#[tokio::test(start_paused = true)]
++async fn a_refusal_the_peer_never_takes_ends_at_the_deadline_without_a_request() {
++    let mut admissions = admissions(8);
++    admissions.settle(pending::<()>());
++    admissions.admit(ready(Ok::<u32, &str>(9)));
++
++    assert_eq!(admissions.next().await, Some(9));
++    let started = tokio::time::Instant::now();
++    assert_eq!(admissions.next().await, None);
++    assert_eq!(started.elapsed(), DEADLINE);
++    assert!(admissions.is_empty());
++}

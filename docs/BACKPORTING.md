@@ -8,6 +8,16 @@ license.
 
 ## Patch map
 
+Patch `0038-gateway-concurrent-connection-admission.patch` is gateway-only and
+changes no wire format, listener or setting. The accept loop awaited each
+incoming connection's QUIC and HTTP/3 handshake, and each refusal, in turn; one
+peer that completed QUIC and then sent nothing kept every later viewer out for
+as long as it stayed connected. Handshakes and refusals now run concurrently in
+`transport/admission.rs`, at most 64 at once and each under a 10 second
+deadline; the acceptance reply has the same deadline. Request validation,
+session limits and ticket use are unchanged and still happen in arrival order
+of completed handshakes. Backport `transport/admission_tests.rs` with it.
+
 Patch `0037-gateway-shared-frames-and-input-release.patch` changes the gateway
 and adds one helper to the protocol crate (`Frame::encode_header`); it changes no
 wire bytes. Host frames are classified for each viewer from their tag, fixed
@@ -180,6 +190,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0035 viewer pointer priority | Client `session-cursor-runtime.ts`, `session-surface-runtime.ts` | Local pointer ahead of host echoes |
 | 0036 host recovery bounds | Host `session.rs`, `tiles/emitter.rs`, `tile_loop/{run,emit,scroll_send}.rs`, `capture/ffmpeg.rs`, `cdp_video.rs`, `config/` | Idle damage tracker, snapshot and telemetry rate limits, decodable backpressure |
 | 0037 gateway shared frames | Gateway `transport/{egress,egress_lanes,bootstrap,negotiation,session,ingress}.rs`; protocol `frame/envelope.rs` | Per-viewer copy/decode removal, egress lifetime, held-input release |
+| 0038 gateway connection admission | Gateway `transport.rs`, `transport/admission.rs` | Concurrent, deadline-bounded handshakes; one stalled peer no longer blocks later viewers |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback
