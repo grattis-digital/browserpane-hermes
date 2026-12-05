@@ -1,11 +1,19 @@
 import { CompactRuntime } from './main.ts';
+import { CDP_LOST_EXIT } from '../mcp-restart.ts';
 
 // Runtime/start.sh has already verified loopback CDP readiness. No separate
 // browser is launched and no operator-controlled endpoint is accepted here.
-const runtime = await CompactRuntime.create();
+let stopping = false;
+// A lost CDP link never recovers in this process, e.g. after the host script relaunched Chromium in place. Exit
+// with a dedicated status instead of answering DISCONNECTED forever: mcp-process.js starts a new engine once CDP
+// answers again, without disturbing the viewer; repeated losses end the container for a full restart.
+const runtime = await CompactRuntime.create({ onDisconnected: () => {
+  if (stopping) return;
+  console.error('Compact MCP lost its Chromium CDP connection; exiting so the supervisor restarts it.');
+  process.exit(CDP_LOST_EXIT);
+} });
 try { await runtime.start(); }
 catch (error) { await runtime.close(); throw error; }
-let stopping = false;
 const stop = async () => {
   if (stopping) return;
   stopping = true;

@@ -4,7 +4,7 @@ import type { ActResult, DownloadForwarder, PaneTab, SnapshotOptions } from './c
 import type { CoverageRecord } from './observation-types.ts';
 import type { DownloadRecord, TabMetadata } from './tool-types.ts';
 
-type TabEvents = { framenavigated: Frame; frameattached: Frame; framedetached: Frame; dialog: Dialog; download: Download };
+type TabEvents = { framenavigated: Frame; frameattached: Frame; framedetached: Frame; dialog: Dialog; download: Download; crash: Page };
 type Listener = (payload: unknown) => void;
 /** Playwright types page events only as per-event overloads; listeners here are added and removed by name. */
 type PageEvents = { on(event: string, listener: Listener): unknown; off(event: string, listener: Listener): unknown };
@@ -22,6 +22,7 @@ export class TabState implements PaneTab {
   #document = 1;
   #mutation = 0;
   #dialog: Dialog | undefined;
+  #crashed: true | undefined;
   readonly #downloads: DownloadRecord[] = [];
   readonly #listeners: [name: string, handler: Listener][] = [];
   #pendingDialogAction: Promise<ActResult> | undefined;
@@ -40,13 +41,16 @@ export class TabState implements PaneTab {
     this.#listen('frameattached', () => { this.#document++; });
     this.#listen('framedetached', () => { this.#document++; });
     this.#listen('dialog', dialog => { this.#dialog = dialog; this.#mutation++; });
+    this.#listen('crash', () => { this.#crashed = true; });
     this.#listen('download', download => {
       const record: DownloadRecord = { file: download.suggestedFilename().slice(0, 200), status: 'pending' };
       this.#downloads.push(record);
       if (this.#downloads.length > 4) this.#downloads.shift();
+      // The forwarder publishes a copy. In compact mode nothing else reads Playwright's own artifact, so drop it
+      // after either outcome: it would otherwise stay in the artifact directory until this process exits.
       void forwardDownload(download, directory).then(path => {
         record.file = path.slice(0, 512); record.status = 'complete';
-      }, () => { record.status = 'failed'; });
+      }, () => { record.status = 'failed'; }).then(() => download.delete()).catch(() => {});
     });
     this.#page.setDefaultTimeout(3000);
     this.#page.setDefaultNavigationTimeout(10000);
@@ -106,6 +110,7 @@ export class TabState implements PaneTab {
     return {
       ...(this.#dialog ? { dialog: { type: this.#dialog.type(), message: this.#dialog.message().slice(0, 1000) } } : {}),
       ...(this.#downloads.length ? { downloads: structuredClone(this.#downloads) } : {}),
+      ...(this.#crashed ? { crashed: this.#crashed } : {}),
     };
   }
 
@@ -116,13 +121,16 @@ export class TabState implements PaneTab {
     let listener!: () => void; // assigned synchronously by the Promise executor below
     const nextModal = new Promise<ActResult>(resolve => { listener = () => resolve({ modal: true }); this.#page.once('dialog', listener); });
     try {
-      if (accept) await dialog.accept(text); else await dialog.dismiss();
+      // Playwright marks a Dialog handled before it asks Chromium, so after a rejection (typically: somebody closed
+      // it in the viewer) this object can never be handled again. Forget it either way, or it poisons the tab.
+      const refused = await (accept ? dialog.accept(text) : dialog.dismiss()).then(() => undefined, (error: unknown) => ({ error }));
       if (this.#dialog === dialog) this.#dialog = undefined;
       if (pending) {
         const outcome = await Promise.race([pending, nextModal]);
         if (!outcome.modal) this.#pendingDialogAction = undefined;
-        if (outcome.error) throw new PaneError('INTERRUPTED_ACTION', 'The earlier dialog-interrupted action stopped. Observe current state.');
+        if (outcome.error && !refused) throw new PaneError('INTERRUPTED_ACTION', 'The earlier dialog-interrupted action stopped. Observe current state.');
       }
+      if (refused) throw refused.error;
     } finally { this.#page.off('dialog', listener); }
   }
 

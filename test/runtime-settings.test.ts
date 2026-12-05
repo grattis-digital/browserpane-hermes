@@ -39,3 +39,15 @@ test('isolated fixture opt-in permits only loopback HTTP viewer, never HTTP gate
     assert.throws(() => RuntimeSettings.fromEnvironment({ ...fixture(), BPANE_PIPELINE_TEST: '1', ...changes }));
   }
 });
+
+test('agent socket is one validated setting: required for the gateway, image default only where asked for', () => {
+  const socket = { ...fixture(), BPANE_SOCKET_PATH: '/run/synthetic/agent.sock' };
+  assert.equal(RuntimeSettings.agentSocket(socket), '/run/synthetic/agent.sock');
+  assert.equal(RuntimeSettings.agentSocket(socket, RuntimeSettings.defaultAgentSocket), '/run/synthetic/agent.sock');
+  assert.equal(RuntimeSettings.agentSocket(fixture(), RuntimeSettings.defaultAgentSocket), '/tmp/bpane/agent.sock');
+  for (const value of [undefined, '', 'undefined', 'relative/agent.sock']) {
+    assert.throws(() => RuntimeSettings.agentSocket({ ...fixture(), BPANE_SOCKET_PATH: value }), error =>
+      error instanceof ConfigurationError && /^BPANE_SOCKET_PATH must be set/.test(error.message) && !error.message.includes('relative'));
+  }
+  assert.throws(() => RuntimeSettings.agentSocket({ BPANE_SOCKET_PATH: 'relative' }, RuntimeSettings.defaultAgentSocket), ConfigurationError);
+});

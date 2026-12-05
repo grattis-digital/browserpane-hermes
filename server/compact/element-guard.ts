@@ -1,5 +1,6 @@
 import type { ElementHandle } from 'playwright-core';
 import { PaneError } from './errors.ts';
+import { RendererDeadline } from './renderer-deadline.ts';
 
 type GuardedHandle = ElementHandle<SVGElement | HTMLElement>;
 
@@ -18,7 +19,7 @@ export class ElementGuard {
   };
 
   async assert(): Promise<void> {
-    const current = await this.#handle.evaluate(ElementGuard.describe);
+    const current = await RendererDeadline.race(this.#handle.evaluate(ElementGuard.describe));
     if (current === null || current !== this.#signature) throw new PaneError('TARGET_CHANGED', 'Observed element changed; batch stopped. Observe again.');
   }
 

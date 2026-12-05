@@ -16,9 +16,9 @@ class FlowFixture extends CompactBrowserFixture {
     this.page(0).snapshotText = '- button "Save" [ref=e1]\n- button "Confirm" [ref=e2]';
     const tab = this.browser.tab(), snapshot = tab.snapshot.bind(tab);
     tab.snapshot = async () => { await this.onSnapshot(++this.snapshots); return snapshot(); };
-    this.page(0).locator = () => ({ elementHandle: async () => ({
+    this.page(0).$ = async () => ({
       evaluate: async () => 'same', dispose: async () => { this.disposed++; },
-    }) });
+    });
     this.actions = new ActionRunner(this.browser, {
       perform: async (_tab, step) => { this.calls.push(step.ref); await this.onInput(); },
       wait: async () => { this.waits++; await this.onWait(); },

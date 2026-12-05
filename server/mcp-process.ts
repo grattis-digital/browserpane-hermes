@@ -1,5 +1,9 @@
 import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { McpRestartPolicy } from './mcp-restart.ts';
 
 type McpCommand = { readonly command: string; readonly args: readonly string[] };
 type McpRuntime = { readonly resolvePlaywrightMcpCommand: (endpoint: string) => McpCommand };
@@ -27,8 +31,37 @@ const args = mode === 'compact' ? command.args : [
   '--output-dir', '/shared/mcp-artifacts',
   '--init-page', '/app/server/mcp-downloads.cjs', '--codegen', 'none',
 ];
-const child = spawn(command.command, args, { stdio: 'inherit', cwd: '/shared' });
-child.on('error', (error) => { console.error(error.message); process.exit(1); });
-child.on('exit', (code) => process.exit(code ?? 1));
-process.on('SIGTERM', () => child.kill('SIGTERM'));
-process.on('SIGINT', () => child.kill('SIGINT'));
+const restarts = new McpRestartPolicy();
+let child: ChildProcess;
+let terminating = false;
+// runtime/start.sh creates this marker before it closes Chromium for a container stop.
+const stopping = (): boolean => terminating || existsSync('/tmp/bpane/shutdown');
+
+/** Waits until the relaunched Chromium answers on loopback CDP; false when it does not or the container stops. */
+async function browserReady(): Promise<boolean> {
+  for (let attempt = 0; attempt < 120 && !stopping(); attempt++) {
+    try {
+      const response = await fetch('http://127.0.0.1:9222/json/version', { signal: AbortSignal.timeout(2000) });
+      if (response.ok) return true;
+    } catch { /* Chromium is still starting. */ }
+    await delay(500);
+  }
+  return false;
+}
+
+function start(): void {
+  child = spawn(command.command, args, { stdio: 'inherit', cwd: '/shared' });
+  child.on('error', (error) => { console.error(error.message); process.exit(1); });
+  child.on('exit', (code) => {
+    // Only the compact engine reports a lost CDP link with its own status; everything else ends the container.
+    if (mode !== 'compact' || !restarts.allow(code, Date.now(), stopping())) process.exit(code ?? 1);
+    void browserReady().then((ready) => {
+      if (!ready) process.exit(code ?? 1);
+      console.error('Restarting compact MCP against the relaunched Chromium.');
+      start();
+    });
+  });
+}
+start();
+process.on('SIGTERM', () => { terminating = true; child.kill('SIGTERM'); });
+process.on('SIGINT', () => { terminating = true; child.kill('SIGINT'); });

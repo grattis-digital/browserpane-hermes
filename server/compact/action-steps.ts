@@ -1,4 +1,5 @@
 import { PaneError } from './errors.ts';
+import { RendererDeadline } from './renderer-deadline.ts';
 import type { PaneBrowser, PaneSteps, PaneTab, PaneUploads, StepGuards } from './contract-types.ts';
 import type { ActionStep, WaitCondition } from './tool-types.ts';
 
@@ -38,17 +39,18 @@ export class ActionSteps implements PaneSteps {
       case 'drag': {
         // Real pointer input, not JavaScript drag events. Both pinned nodes must
         // remain actionable; never re-resolve to a replacement element.
+        // Raw mouse calls have no Playwright timeout: bound them by the step budget. A press that may still
+        // land is always followed by its release.
         await handle!.hover(options);
         ready();
-        await tab.page.mouse.down();
-        try { ready(); await guards.get(step.to)!.handle.hover(options); }
-        finally { await tab.page.mouse.up(); }
+        try { await RendererDeadline.race(tab.page.mouse.down(), timeout); ready(); await guards.get(step.to)!.handle.hover(options); }
+        finally { await RendererDeadline.race(tab.page.mouse.up(), timeout); }
         break;
       }
       case 'scroll':
         await handle!.hover(options);
         ready();
-        await tab.page.mouse.wheel(step.dx ?? 0, step.dy);
+        await RendererDeadline.race(tab.page.mouse.wheel(step.dx ?? 0, step.dy), timeout);
         break;
       case 'upload': {
         const files = await this.#uploads.resolve(step.paths);
@@ -62,7 +64,8 @@ export class ActionSteps implements PaneSteps {
     if (!condition) return;
     const timeout = condition.timeoutMs ?? 5000;
     if (condition.url !== undefined) {
-      await tab.page.waitForURL(url => url.href === condition.url, { timeout, waitUntil: 'domcontentloaded' });
+      const expected = new URL(condition.url).href; // validated input; the page reports its URL in this normalised form
+      await tab.page.waitForURL(url => url.href === expected, { timeout, waitUntil: 'domcontentloaded' });
     } else {
       await tab.page.getByText(condition.text, { exact: false }).first().waitFor({ state: 'visible', timeout });
     }

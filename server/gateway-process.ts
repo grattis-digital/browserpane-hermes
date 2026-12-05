@@ -7,6 +7,7 @@ import { RuntimeSettings } from './runtime-settings.ts';
 // Refresh the gateway (not Chromium) every 7 days, before the 10-day cert expires.
 const directory = '/tmp/bpane/gateway';
 const gatewayUrl = new URL(RuntimeSettings.fromEnvironment(process.env).gatewayUrl);
+const agentSocket = RuntimeSettings.agentSocket(process.env); // unset: fail here, not as a gateway told to use "undefined"
 let child: ChildProcess | undefined;
 let stopping = false;
 let rotation = false;
@@ -25,7 +26,7 @@ while (!stopping) {
     '--cert', `${directory}/cert.pem`, '--key', `${directory}/key.pem`,
     '--port', '4433', '--bind', '0.0.0.0', '--api-port', '8932', '--api-bind', '127.0.0.1',
     '--public-gateway-url', gatewayUrl.href,
-    '--agent-socket', String(process.env.BPANE_SOCKET_PATH), // spawn applied the same coercion to an unset value
+    '--agent-socket', agentSocket,
     '--runtime-backend', 'static_single', '--runtime-cdp-endpoint', 'http://127.0.0.1:9222',
     '--runtime-idle-timeout-secs', '3153600000', '--token-file', `${directory}/token`,
   ], { stdio: 'inherit', env: { ...process.env, RUST_LOG: 'warn' } });

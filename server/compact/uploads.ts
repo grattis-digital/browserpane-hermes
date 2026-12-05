@@ -17,7 +17,8 @@ export class SharedUploads implements PaneUploads {
       const resolved = await realpath(path);
       const inside = relative(root, resolved);
       if (inside === '..' || inside.startsWith('../') || isAbsolute(inside)) throw new PaneError('UPLOAD_PATH', 'Upload must stay inside the shared directory.');
-      const file = await open(resolved, constants.O_RDONLY | constants.O_NOFOLLOW);
+      // O_NONBLOCK: opening a FIFO without a writer must return for the isFile() refusal below, not block a thread.
+      const file = await open(resolved, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const info = await file.stat();
         const actual = process.platform === 'linux' ? await realpath(`/proc/self/fd/${file.fd}`) : await realpath(resolved);

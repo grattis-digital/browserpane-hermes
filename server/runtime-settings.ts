@@ -14,6 +14,18 @@ export class ConfigurationError extends Error {
 
 /** Validates public configuration only; never includes configured values in errors. */
 export class RuntimeSettings {
+  /** The image's BPANE_SOCKET_PATH (Dockerfile). Only a caller that names it falls back to it. */
+  static readonly defaultAgentSocket = '/tmp/bpane/agent.sock';
+
+  /** Host agent socket: one source for the gateway supervisor (required) and the health check (image default). */
+  static agentSocket(env: Environment, fallback?: string): string {
+    const path = env.BPANE_SOCKET_PATH ?? fallback;
+    if (path === undefined || !path.startsWith('/')) {
+      throw new ConfigurationError('BPANE_SOCKET_PATH', 'must be set to the absolute path of the host agent socket');
+    }
+    return path;
+  }
+
   static fromEnvironment(env: Environment): Readonly<RuntimeConfiguration> {
     const origin = this.#httpsOrigin(env.VIEWER_ORIGIN, 'VIEWER_ORIGIN', env.BPANE_PIPELINE_TEST === '1');
     const gateway = this.#httpsOrigin(env.GATEWAY_URL, 'GATEWAY_URL');

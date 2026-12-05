@@ -113,7 +113,9 @@ The selection stays stable until that tab closes, even when a popup opens,
 another tab is activated or an MCP client reconnects. A fresh untargeted
 observation then selects the next suitable existing tab. `pane_tabs` marks it
 with `default: true`; explicit tab IDs still select exactly that tab and fail
-if it disappeared. Old observations/actions are **never** retargeted to the
+if it disappeared. A tab whose renderer does not answer within three seconds is
+listed with an empty title, and a crashed tab stays listed with `crashed: true`,
+so one stuck page cannot block the listing or other sessions. Old observations/actions are **never** retargeted to the
 replacement. Tool discovery, listing and observation neither create tabs nor
 change keyboard focus. Use explicit `activate` input when focus must change.
 
@@ -207,7 +209,10 @@ more depth, or request `capture:"full"` without `root` when broad discovery is n
 
 Use the scoped refs with normal `pane_read` or `pane_act`. Ordinary action
 preflight refreshes each target's accessibility semantics and retains DOM-handle
-guards and Playwright actionability, without walking the whole page. Its final
+guards and Playwright actionability, without walking the whole page. The one
+exception is a batch with several targets on a page with more refs than the
+engine keeps addressable (4096): a target that fell out of that memory costs one
+full capture for the rest of the batch instead of failing as stale. Its final
 automatic observation is a fresh page outline, even after navigation. The option
 `observe:"full"` requests a self-contained observation, not an unbounded capture.
 Full-page `pane_flow` discovery remains available for known semantic workflows;
@@ -266,6 +271,8 @@ a later stage never resets the baseline and adopts an unexpected popup.
 Navigation accepts HTTP(S) and `about:blank`, not executable URLs, file URLs or
 embedded credentials. Closing the last shared tab is rejected. Dialog acceptance
 is explicit and follows the observed prompt; batches do not silently accept it.
+A dialog that the viewer or the page closed first makes the next `dialog` step
+fail once and is then forgotten: observe again instead of retrying it.
 File uploads use bounded owned bytes from regular files under `/shared`, never
 an arbitrary path reopened later by Playwright.
 
@@ -288,7 +295,8 @@ currency, locale-formatted or missing cells are explicitly nonnumeric, not zeros
 It is not a financial-precision calculator. `mode: "table"` returns up to 100
 rows per page with explicit continuation; `mode: "text"` reads up to 4,000
 characters. These are bounded **outputs**: Chromium still computes the selected
-element's text/layout. HTML tables above 10,000 body rows fail instead of claiming
+element's text/layout, and a read that the page does not answer within 15 seconds
+is abandoned with an error instead of holding the session. HTML tables above 10,000 body rows fail instead of claiming
 a partial aggregate is complete; ARIA-only grids require ordinary observations.
 
 ### Outcomes, waits and cancellation
@@ -304,6 +312,8 @@ recorded result without repeating input. Every stage requires nonempty `steps`;
 malformed stages fail with `INVALID_ARGUMENT` before browser work starts.
 
 `wait` supports visible literal text or an exact URL, with a bounded timeout.
+The URL is compared after normalisation, so `https://example.test` matches the
+page's `https://example.test/`.
 It expresses application readiness; action completion alone does not prove all
 future asynchronous work has finished. No network-idle requirement is imposed on
 pages with streaming or background traffic. `observe: "none"` skips snapshot work
@@ -390,6 +400,16 @@ compatibility backend when those capabilities are needed. There is no concurrent
 legacy endpoint sharing mutable browser state. No site-level authentication,
 CAPTCHA solving, fingerprint masking, proxy rotation or rate-limit bypass is added.
 When a site challenges or restricts automation, stop and hand control to a human.
+
+The engine does not own Chromium. When Chromium exits and the host script
+relaunches it in place, the engine's CDP connection cannot recover: the engine
+exits and its wrapper starts a new one as soon as CDP answers again, without
+restarting the container or the viewer. MCP sessions, observations and refs from
+before the relaunch are gone; clients reconnect and observe again. More than
+three such losses within a minute, or a browser that does not come back within a
+minute, end the container so its restart policy starts everything fresh.
+Downloads that compact mode has forwarded to `/shared/downloads` are removed from
+Playwright's private artifact directory; the legacy mode still keeps its copies.
 
 The private `_snapshotForAI` and `aria-ref` adapter is tied to
 `playwright-core@1.59.0-alpha-1771104257000`. Requalify frame/shadow references,

@@ -1,5 +1,6 @@
 import type { ElementHandle } from 'playwright-core';
 import { PaneError } from './errors.ts';
+import { RendererDeadline } from './renderer-deadline.ts';
 import type { ReadData, ReadFailure, ReadRequest, TableRead } from './tool-types.ts';
 
 export class PaneReader {
@@ -66,7 +67,8 @@ export class PaneReader {
   };
 
   static async extract(handle: ElementHandle<SVGElement | HTMLElement>, args: ReadRequest): Promise<ReadData> {
-    const result = await handle.evaluate(PaneReader.read, args);
+    // Layout work over one element: same ceiling as a full capture, so a slow read fails instead of holding the queue.
+    const result = await RendererDeadline.race(handle.evaluate(PaneReader.read, args), 15000);
     if (result.error) throw new PaneError(result.error, 'Read exceeds supported scope or limits; narrow the observation.');
     if (Buffer.byteLength(JSON.stringify(result)) > 24576) throw new PaneError('READ_LIMIT', 'Read exceeds 24 KiB; request fewer rows or text characters.');
     return result;

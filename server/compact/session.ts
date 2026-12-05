@@ -121,7 +121,7 @@ export class PaneSession {
     const tab = this.#browser.tab(args.tab);
     if (args.stages && view.coverage) throw new PaneError('SCOPED_VIEW', 'Guarded workflows require a full-page view without capture/root limits. Scoped input uses pane_act.');
     tab.assert(view.document, this.#epochs.get(args.view!)); // inspect() above only finds a string view ID
-    if (tab.page.url() !== view.url) throw new PaneError('STALE_VIEW', 'Tab URL changed. Observe again.');
+    if (ObservationCapture.url(tab) !== view.url) throw new PaneError('STALE_VIEW', 'Tab URL changed. Observe again.');
     return { tab, view };
   }
 

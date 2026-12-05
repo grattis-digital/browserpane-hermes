@@ -2,11 +2,14 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { TabState } from './tab-state.ts';
 import type { Browser, BrowserContext, Page } from 'playwright-core';
 import { PaneError } from './errors.ts';
+import { RendererDeadline } from './renderer-deadline.ts';
 import type { DownloadForwarder, PaneBrowser, TabAnchor } from './contract-types.ts';
 import type { TabRecord } from './tool-types.ts';
 
 /** The parts of the CDP connection and its shared context that this class drives. */
-export type BrowserLink = Pick<Browser, 'isConnected' | 'close'>;
+export type BrowserLink = Pick<Browser, 'isConnected' | 'close'> & {
+  on(event: 'disconnected', listener: () => void): unknown; off(event: 'disconnected', listener: () => void): unknown;
+};
 export type SharedContext = Pick<BrowserContext, 'on' | 'off' | 'pages' | 'newCDPSession' | 'newPage'>;
 
 export class SharedBrowser implements PaneBrowser {
@@ -18,6 +21,7 @@ export class SharedBrowser implements PaneBrowser {
   readonly #forward: DownloadForwarder;
   readonly #directory: string;
   #pageHandler: ((page: Page) => void) | undefined;
+  #lostHandler: (() => void) | undefined;
   #defaultTab: string | undefined;
   readonly #maxTabs: number;
 
@@ -30,10 +34,15 @@ export class SharedBrowser implements PaneBrowser {
     this.#maxTabs = maxTabs;
   }
 
-  start(): void {
+  /** `onLost` reports a CDP link that closed without disconnect(): it never recovers, so only its owner can react. */
+  start(onLost?: () => void): void {
     this.#pageHandler = page => { this.#popupVersion++; this.#register(page); };
     this.#context.on('page', this.#pageHandler);
     for (const page of this.#context.pages()) this.#register(page);
+    if (!onLost) return;
+    this.#lostHandler = onLost;
+    this.#browser.on('disconnected', onLost);
+    if (!this.connected) onLost();
   }
 
   #register(page: Page): TabState | undefined {
@@ -89,13 +98,13 @@ export class SharedBrowser implements PaneBrowser {
 
   async #title(tab: TabState): Promise<string | undefined> {
     if (tab.page.isClosed()) return undefined;
-    try { return tab.dialog ? '' : (await tab.page.title()).slice(0, 300); }
-    catch (error) {
+    try { return tab.dialog ? '' : (await RendererDeadline.race(tab.page.title())).slice(0, 300); }
+    catch {
       // The closing target's rejection may precede its close event by one turn.
       // No retries/message matching: only confirmed closure permits omission.
       if (!tab.page.isClosed()) await nextTurn();
-      if (!tab.page.isClosed()) throw error;
-      return undefined;
+      // A stuck or crashed renderer keeps its tab listed with an unavailable title; it must not fail the others.
+      return tab.page.isClosed() ? undefined : '';
     }
   }
 
@@ -144,7 +153,8 @@ export class SharedBrowser implements PaneBrowser {
   }
 
   async disconnect(): Promise<void> {
-    this.#context.off('page', this.#pageHandler!); // start() installed it; the runtime calls both
+    if (this.#pageHandler) this.#context.off('page', this.#pageHandler);
+    if (this.#lostHandler) this.#browser.off('disconnected', this.#lostHandler);
     for (const tab of this.#tabs.values()) tab.detach();
     this.#tabs.clear();
     // The pinned connectOverCDP adapter closes its connection, not Chromium.

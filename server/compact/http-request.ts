@@ -70,22 +70,23 @@ export class CompactHttpRequest {
     const chunks: Buffer[] = [];
     let size = 0;
     const body = await new Promise<Buffer>((resolve, reject) => {
-      const finish = (error?: unknown, value?: Buffer): void => {
+      // An explicit outcome: an abort reason is caller-chosen and may be falsy, so it cannot double as "no error".
+      const finish = (outcome: { readonly body: Buffer } | { readonly error: unknown }): void => {
         clearTimeout(timer);
         this.req.off('data', data).off('end', end).off('error', failure).off('aborted', aborted);
         this.controller.signal.removeEventListener('abort', cancelled);
-        if (error) { this.req.pause(); reject(error); } else resolve(value!); // only `end` passes no error, with the body
+        if ('error' in outcome) { this.req.pause(); reject(outcome.error); } else resolve(outcome.body);
       };
       const data = (chunk: Buffer): void => {
         size += chunk.length;
-        if (size > maxBytes) return finish(new CompactHttpError(413, 'Request body is too large'));
+        if (size > maxBytes) return finish({ error: new CompactHttpError(413, 'Request body is too large') });
         chunks.push(chunk);
       };
-      const end = () => finish(undefined, Buffer.concat(chunks, size));
-      const failure = () => finish(new CompactHttpError(400, 'Request body failed'));
-      const aborted = () => finish(new CompactHttpError(499, 'Client disconnected'));
-      const cancelled = () => finish(this.controller.signal.reason);
-      const timer = setTimeout(() => finish(new CompactHttpError(408, 'Request body deadline exceeded')), timeoutMs);
+      const end = () => finish({ body: Buffer.concat(chunks, size) });
+      const failure = () => finish({ error: new CompactHttpError(400, 'Request body failed') });
+      const aborted = () => finish({ error: new CompactHttpError(499, 'Client disconnected') });
+      const cancelled = () => finish({ error: this.controller.signal.reason });
+      const timer = setTimeout(() => finish({ error: new CompactHttpError(408, 'Request body deadline exceeded') }), timeoutMs);
       timer.unref();
       this.req.on('data', data).once('end', end).once('error', failure).once('aborted', aborted);
       this.controller.signal.addEventListener('abort', cancelled, { once: true });

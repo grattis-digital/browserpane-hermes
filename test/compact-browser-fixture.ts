@@ -42,8 +42,8 @@ class SyntheticPage extends EventEmitter {
   declare activations: number;
   declare snapshotText: string;
   declare snapshotCalls: number;
-  /** Installed only by tests whose input reaches an element guard. */
-  declare locator?: () => { elementHandle(): Promise<SyntheticHandle> };
+  /** Installed only by tests whose input reaches an element guard: ActionRunner pins each target with one query. */
+  declare $?: () => Promise<SyntheticHandle | null>;
   constructor(url: string, windowId = 1) { super(); this.address = url; this.windowId = windowId; this.closed = false; this.navigations = []; this.activations = 0;
     this.snapshotText = '- heading "Synthetic shared tab" [level=1]'; this.snapshotCalls = 0; }
   isClosed(): boolean { return this.closed; }
@@ -89,7 +89,8 @@ export class CompactBrowserFixture {
       const page = new SyntheticPage('about:blank', this.newWindowId ?? 1);
       this.pages.push(page); this.context.emit('page', page); return page;
     };
-    this.connection = { isConnected: () => this.connected, close: async () => { this.connected = false; } };
+    // No fixture test loses its CDP link; test/compact-hardening.test.ts drives that with its own link.
+    this.connection = { isConnected: () => this.connected, close: async () => { this.connected = false; }, on() {}, off() {} };
     // The one hand-off of the fakes: SyntheticContext and its SyntheticPages deliberately implement only the
     // BrowserContext/Page members that SharedBrowser, TabState and PaneSession call in these tests.
     const context = this.context as unknown as SharedContext;

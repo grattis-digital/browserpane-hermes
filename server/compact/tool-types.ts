@@ -85,6 +85,8 @@ export type ErrorInfo = { readonly code: string; readonly message: string };
 export type DownloadRecord = { file: string; status: 'pending' | 'complete' | 'failed' };
 export type TabMetadata = {
   readonly dialog?: { readonly type: string; readonly message: string }; readonly downloads?: DownloadRecord[];
+  /** The renderer crashed (Playwright's `crash` event): observation and input on this tab fail. */
+  readonly crashed?: true;
 };
 /** One pane_tabs entry. */
 export type TabRecord = TabMetadata & { readonly tab: string; readonly url: string; readonly title: string; readonly default?: boolean };

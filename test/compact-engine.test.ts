@@ -18,7 +18,7 @@ const deferred = <Value = void>() => {
 /** The tab members that ActionRunner reaches; tests replace `snapshot` and advance `document`. */
 type RunnerTab = {
   document: number; mutation: number; dialog: undefined; snapshot: () => Promise<string>;
-  page: { locator(): { elementHandle(): Promise<{ evaluate(): Promise<string | null>; dispose(): Promise<void> }> }; isClosed(): boolean };
+  page: { $(): Promise<{ evaluate(): Promise<string | null>; dispose(): Promise<void> }>; isClosed(): boolean };
   act(work: () => unknown): Promise<object>; releaseWhenSettled(release: () => unknown): Promise<unknown>;
 };
 type RunnerFixture = {
@@ -32,7 +32,7 @@ function runnerFixture(): RunnerFixture {
   const controller = new AbortController(), calls: ActionStep[] = [], browser = { popupVersion: 0 };
   const handle = { evaluate: async () => fixture.evaluate(++evaluations), dispose: async () => { disposed++; } };
   const tab: RunnerTab = { document: 1, mutation: 0, dialog: undefined, snapshot: async () => '- button "Save" [ref=e1]',
-    page: { locator: () => ({ elementHandle: async () => handle }), isClosed: () => false },
+    page: { $: async () => handle, isClosed: () => false },
     act: async work => { await work(); return {}; }, releaseWhenSettled: async release => release() };
   // One typed literal: the members that the untyped version attached afterwards are part of it.
   const fixture: RunnerFixture = { controller, calls, browser, evaluate: () => 'same', perform: async () => {},

@@ -50,15 +50,43 @@ test('listing keeps an existing default marker when only a non-default tab close
   assert.deepEqual((await listing).map(tab => [tab.tab, tab.default]), [['t1', true]]);
 });
 
-test('title errors on live tabs are not hidden, including messages that resemble closure', async t => {
+test('a failed title on a live tab is reported as unavailable, without retries and without failing the listing', async t => {
   const f = fixture(t);
   for (const message of ['Synthetic transport failure', 'Target page, context or browser has been closed']) {
-    const error = new Error(message); let calls = 0;
-    f.page(0).title = async () => { calls++; throw error; };
-    await assert.rejects(f.browser.list(), failure => failure === error);
+    let calls = 0;
+    f.page(0).title = async () => { calls++; throw new Error(message); };
+    const tabs = await f.browser.list();
+    assert.deepEqual(tabs.map(tab => [tab.tab, tab.title, tab.default]), [['t1', '', true], ['t2', 'Synthetic shared tab', undefined]]);
     assert.equal(calls, 1, 'Failed title requests are never retried');
     assert.equal(f.browser.tab().id, 't1'); assert.equal(f.creations, 0);
   }
+});
+
+test('a tab stuck in script cannot hold the listing: its title is unavailable after the deadline', async t => {
+  const f = fixture(t), title = deferred();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  f.page(0).title = () => title.promise;
+  const listings: Awaited<ReturnType<typeof f.browser.list>>[] = [];
+  const listing = f.browser.list().then(tabs => { listings.push(tabs); });
+  for (let turn = 0; turn < 5; turn++) await new Promise(setImmediate);
+  assert.equal(listings.length, 0, 'The deadline has not passed yet');
+  t.mock.timers.tick(3000);
+  for (let turn = 0; turn < 5; turn++) await new Promise(setImmediate);
+  assert.deepEqual(listings[0]?.map(tab => [tab.tab, tab.title]), [['t1', ''], ['t2', 'Synthetic shared tab']]);
+  // The abandoned request may still fail later; that must not become an unhandled rejection.
+  const unhandled: unknown[] = [], record = (reason: unknown) => { unhandled.push(reason); };
+  process.on('unhandledRejection', record); t.after(() => process.off('unhandledRejection', record));
+  title.reject(new Error('Target crashed'));
+  for (let turn = 0; turn < 5; turn++) await new Promise(setImmediate);
+  await listing; assert.deepEqual(unhandled, []);
+});
+
+test('a crashed tab stays listed and marked instead of failing every other tab', async t => {
+  const f = fixture(t);
+  f.page(0).title = async () => { throw new Error('Target crashed'); };
+  f.page(0).emit('crash', f.page(0));
+  const tabs = await f.browser.list();
+  assert.deepEqual(tabs.map(tab => [tab.tab, tab.title, tab.crashed]), [['t1', '', true], ['t2', 'Synthetic shared tab', undefined]]);
 });
 
 test('browser disconnection during title reads is not reported as an empty successful listing', async t => {
