@@ -1,5 +1,5 @@
-//! Exact byte fixtures: the same values as `tests/wire-fixture.c`, which checks
-//! the C header the client probes include.
+//! Exact byte fixtures for the one wire definition shared by driver and clients
+//! (the values of the former C `wire-fixture`).
 
 use crate::lease_wire::{
     LeaseReply, LeaseRequest, NAME, REPLY_SIZE, REPLY_UNITS, REQUEST_SIZE, VERSION, opcode,
@@ -74,8 +74,9 @@ fn reply_fixture() -> [u8; REPLY_SIZE] {
 }
 
 #[test]
-fn request_matches_the_c_header_bytes() {
+fn request_matches_the_exact_wire_fixture() {
     let request = LeaseRequest::parse(&REQUEST).unwrap();
+    assert_eq!(request.to_bytes(), REQUEST);
     assert_eq!(
         request,
         LeaseRequest {
@@ -91,7 +92,7 @@ fn request_matches_the_c_header_bytes() {
 }
 
 #[test]
-fn reply_matches_the_c_header_bytes() {
+fn reply_matches_the_exact_wire_fixture() {
     let mut reply = LeaseReply::new(1, 0x3456);
     assert_eq!((reply.length, reply.version), (REPLY_UNITS, VERSION));
     reply.nfd = 2;
@@ -106,6 +107,16 @@ fn reply_matches_the_c_header_bytes() {
     reply.strides[0] = 5120;
     reply.copied_pixels = 4096;
     assert_eq!(reply.to_bytes(), reply_fixture());
+    assert_eq!(LeaseReply::from_bytes(&reply_fixture()), reply);
+}
+
+#[test]
+fn every_reply_byte_round_trips() {
+    let mut bytes = [0; REPLY_SIZE];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = index as u8 + 1;
+    }
+    assert_eq!(LeaseReply::from_bytes(&bytes).to_bytes(), bytes);
 }
 
 #[test]

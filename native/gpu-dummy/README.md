@@ -34,8 +34,8 @@ repeat the [hardware qualification](#isolated-raspberry-pi-qualification) first.
   per-slot damage, the `BPANE-GPU-LEASE` request/reply layout (16 and 128 bytes,
   with compile-time size/offset assertions and exact byte fixtures), and the
   mode, screen-size, renderer and environment decisions. The core crate forbids
-  `unsafe` and has no dependencies. `abi/lease-wire.h` is the same wire format
-  for the C test clients.
+  `unsafe` and has no dependencies. `lease_wire.rs` is the only definition of
+  the wire format; the `clients/` crate re-exports it.
 - `driver/build.rs`, `driver/bindings/`: bindgen parses the installed Xorg,
   glamor, DRI3, Present, RandR, Damage, libdrm, GBM and libepoxy headers with the
   flags from `pkg-config` and emits only an explicit allowlist, with compile-time
@@ -273,7 +273,7 @@ Build pins introduced with the Rust module shell:
 
 New code retains the repository's AGPL-3.0-only terms; dependencies retain their
 original licenses, not a new project license. The V3D `CREATE_BO` argument in
-`driver/src/lease/v3d_uapi.rs` and `abi/v3d-buffer-uapi.h` keeps Mesa's MIT notice.
+`driver/src/lease/v3d_uapi.rs` keeps Mesa's MIT notice.
 
 The `clients/` crate pins `libc` 0.2.191 (MIT OR Apache-2.0), `x11` 2.21.0 (MIT)
 and `xcb` 1.7.1 (MIT) exactly and commits its `Cargo.lock`; their build-time

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Exact byte fixtures shared with the driver's wire contract.
+//! The client-facing names resolve to the shared wire definition and its exact bytes.
 
 use super::*;
 
@@ -16,7 +16,7 @@ fn request() -> LeaseRequest {
 
 fn reply() -> LeaseReply {
     LeaseReply {
-        response_type: 1,
+        kind: 1,
         nfd: 2,
         sequence: 0x3456,
         length: 24,
@@ -128,10 +128,4 @@ fn opcodes_and_statuses_keep_their_wire_values() {
     assert_eq!((STATUS_OK, STATUS_BUSY, STATUS_UNAVAILABLE), (0, 1, 2));
     assert_eq!(LEASE_NAME.to_bytes(), b"BPANE-GPU-LEASE");
     assert_eq!(LEASE_VERSION, 1);
-}
-
-#[test]
-fn v3d_create_bo_matches_the_kernel_uapi() {
-    assert_eq!(V3D_IOCTL_CREATE_BO, 0xc010_6442);
-    assert_eq!(std::mem::size_of::<V3dCreateBo>(), 16);
 }

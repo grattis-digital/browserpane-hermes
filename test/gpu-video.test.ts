@@ -21,10 +21,10 @@ test('video never starts the old CPU capture/encoding path', () => {
   const session=readFileSync('upstream/code/apps/bpane-host/src/session.rs','utf8');
   assert.match(session,/!gpu_tail && h264_mode\.starts_enabled\(\)/);
   assert.match(session,/let tile_thread = if gpu_tail \{\s*None/);
-  const video=readFileSync('native/vulkan-lease/video-buffer.c','utf8');
-  assert.match(video,/VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT/);
-  assert.doesNotMatch(video,/vkMapMemory\(/);
-  const codec=readFileSync('native/vulkan-lease/video-codec.c','utf8');
+  const video=readFileSync('native/vulkan-lease/src/video/buffer.rs','utf8');
+  assert.match(video,/ExternalMemoryHandleTypeFlags::DMA_BUF_EXT/);
+  assert.doesNotMatch(video,/vkMapMemory\(|map_memory\(/);
+  const codec=readFileSync('native/vulkan-lease/src/video/codec.rs','utf8');
   assert.match(codec,/VIDIOC_EXPBUF/);
   assert.doesNotMatch(codec,/x11grab|libx264|\/dev\/video0/);
 });

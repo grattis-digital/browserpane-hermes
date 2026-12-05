@@ -38,6 +38,8 @@ name = "xcb-damage-check"
 path = "examples/xcb_damage_check.rs"
 
 [dependencies]
+# The lease wire format has one definition, in the dependency-free core crate.
+bpane-gpu-dummy = { path = ".." }
 libc = "=0.2.191"
 x11 = { version = "=2.21.0", features = ["xlib", "xrandr"] }
 xcb = "=1.7.1"

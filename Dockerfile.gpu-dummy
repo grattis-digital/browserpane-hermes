@@ -37,9 +37,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config libdrm-dev libepoxy-dev libgbm-dev libxcb1-dev libx11-dev libxrandr-dev libxpresent-dev \
     libxext-dev libxdamage-dev \
     && rm -rf /var/lib/apt/lists/*
+# The dependency-free core crate holds the one lease wire definition.
+COPY native/gpu-dummy/Cargo.toml native/gpu-dummy/Cargo.lock /clients/gpu-dummy/
+COPY native/gpu-dummy/src /clients/gpu-dummy/src
 WORKDIR /clients/gpu-dummy/clients
 COPY native/gpu-dummy/clients ./
-# The unit tests include the exact lease wire fixture (formerly wire-fixture.c).
+# The core crate's unit tests (rust-core) hold the exact lease wire fixture, formerly wire-fixture.c.
 RUN cargo fmt --check && cargo test --locked && cargo clippy --locked --all-targets -- -D warnings \
     && cargo build --locked --release
 
@@ -69,7 +72,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libx11-dev libxrandr-dev libxpresent-dev libxext-dev libxfixes-dev libxdamage-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=rust-core /driver/bpane_drv.so /driver/bpane_test_drv.so /driver/bpane_asan_test_drv.so /build/
-COPY native/gpu-dummy/abi /build/abi
 WORKDIR /build
 COPY --from=client-build /clients/gpu-dummy/clients/target/release/probe \
      /clients/gpu-dummy/clients/target/release/egl-probe \

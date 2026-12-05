@@ -1,9 +1,9 @@
 //! `BPANE-GPU-LEASE` X11 extension wire format, version 1.
 //!
 //! Experimental, native-endian, local X11 only; every request has exact size.
-//! The layouts are this project's own contract and must stay byte-identical to
-//! `abi/lease-wire.h` (`BpLeaseRequest` 16 bytes, `BpLeaseReply` 128 bytes), which
-//! the client probes still include. The assertions below pin every offset.
+//! The layouts are this project's own contract (request 16 bytes, reply 128
+//! bytes). This module is their single definition: the Xorg driver and the
+//! `clients/` crate both use it, and the assertions below pin every offset.
 
 use core::ffi::CStr;
 use core::mem::{offset_of, size_of};
@@ -33,7 +33,7 @@ pub mod status {
     pub const UNAVAILABLE: u32 = 2;
 }
 
-/// `BpLeaseRequest`.
+/// Fixed 16-byte extension request.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LeaseRequest {
@@ -45,7 +45,7 @@ pub struct LeaseRequest {
     pub generation: u32,
 }
 
-/// `BpLeaseReply`.
+/// Fixed 128-byte extension reply.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LeaseReply {
@@ -127,6 +127,18 @@ impl LeaseRequest {
         })
     }
 
+    /// Encodes the request exactly as the wire struct lies in memory (native-endian).
+    pub fn to_bytes(&self) -> [u8; REQUEST_SIZE] {
+        let mut bytes = [0; REQUEST_SIZE];
+        bytes[0] = self.major;
+        bytes[1] = self.minor;
+        bytes[2..4].copy_from_slice(&self.length.to_ne_bytes());
+        bytes[4..8].copy_from_slice(&self.slot.to_ne_bytes());
+        bytes[8..12].copy_from_slice(&self.lease.to_ne_bytes());
+        bytes[12..16].copy_from_slice(&self.generation.to_ne_bytes());
+        bytes
+    }
+
     /// The `[slot, lease, generation]` token this request names.
     pub fn token(&self) -> [u32; 3] {
         [self.slot, self.lease, self.generation]
@@ -145,7 +157,39 @@ impl LeaseReply {
         }
     }
 
-    /// Encodes the reply exactly as the C struct lies in memory (native-endian).
+    /// Decodes a complete native-endian reply.
+    pub fn from_bytes(bytes: &[u8; REPLY_SIZE]) -> Self {
+        let word = |offset: usize| u32_at(bytes, offset);
+        let quad = |offset: usize| [0, 4, 8, 12].map(|step| word(offset + step));
+        let mut modifier = [0; 8];
+        modifier.copy_from_slice(&bytes[40..48]);
+        let mut reserved = [0; 10];
+        for (index, value) in reserved.iter_mut().enumerate() {
+            *value = word(88 + index * 4);
+        }
+        Self {
+            kind: bytes[0],
+            nfd: bytes[1],
+            sequence: u16::from_ne_bytes([bytes[2], bytes[3]]),
+            length: word(4),
+            status: word(8),
+            slot: word(12),
+            lease: word(16),
+            generation: word(20),
+            width: word(24),
+            height: word(28),
+            fourcc: word(32),
+            planes: word(36),
+            modifier: u64::from_ne_bytes(modifier),
+            strides: quad(48),
+            offsets: quad(64),
+            copied_pixels: word(80),
+            version: word(84),
+            reserved,
+        }
+    }
+
+    /// Encodes the reply exactly as the wire struct lies in memory (native-endian).
     pub fn to_bytes(&self) -> [u8; REPLY_SIZE] {
         let mut bytes = [0; REPLY_SIZE];
         bytes[0] = self.kind;
