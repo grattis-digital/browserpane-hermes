@@ -15,6 +15,10 @@ class PacingPolicy:
                   "maxWaitMs": (0, 10000)}
         for field, (low, high) in limits.items():
             require(type(value[field]) is int and low <= value[field] <= high, "INVALID_PACING_POLICY")
+        # One export needs two admissions; the second always waits out the first one's
+        # cooldown. A budget below the largest possible cooldown would spend the approval
+        # on a navigation and then defer, on every run, so reject it at review instead.
+        require(value["minIntervalMs"] + value["jitterMs"] <= value["maxWaitMs"], "INVALID_PACING_POLICY")
         require(value["origin"] == self.origin(target), "PACING_ORIGIN_MISMATCH")
         self._value = dict(value)
 

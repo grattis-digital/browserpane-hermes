@@ -57,6 +57,11 @@ human timing profile; choose limits consistent with the site's permitted usage.
 | `windowMs` | Fixed-window duration, starting with its first admission | 1,000–3,600,000 |
 | `maxWaitMs` | Total intentional wait budget across one execution | 0–10,000 |
 
+`minIntervalMs + jitterMs` must not exceed `maxWaitMs`. A smaller budget could
+never cover the cooldown between an export's two admissions, so the run would
+navigate, spend its approval and then defer every time; such a policy is rejected
+at review with `INVALID_PACING_POLICY`.
+
 One export normally consumes **two admissions**: navigation and the guarded
 fill+click operation. These are not counts of keystrokes, clicks or HTTP requests.
 An admitted attempt still consumes budget if later cancelled or rejected by a

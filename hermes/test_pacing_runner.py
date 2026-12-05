@@ -84,7 +84,7 @@ class PacingRunnerTests(unittest.TestCase):
         self.assertEqual(sum(name == "pane_flow" for name, _ in self.f.calls), 1)
 
     def test_long_quota_wait_returns_without_sleep_or_export_and_same_id_never_retries(self):
-        self.f.configure(maxActions=1, maxWaitMs=1000)
+        self.f.configure(maxActions=1, maxWaitMs=1200)
         run = self.f.approve()
         result = self.execute(run)
         self.assertEqual(result["code"], "PACING_DEFERRED")

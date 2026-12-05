@@ -117,6 +117,9 @@ class ReportRunner:
         # Do not commandeer some other task's tab. No implicit tab creation or selection.
         require(current.get("url") in ("about:blank", recipe["url"]) and not current.get("dialog"), "SHARED_TAB_BUSY")
         require(all(isinstance(current.get(key), str) and current[key] for key in ("lease", "tab", "view")), "INVALID_MCP_REPLY")
+        # Fail on an unusable download directory before the approval is spent on navigation.
+        # The export baseline itself is still taken after navigation, below.
+        self._artifacts.snapshot()
         self._checkpoint(run, "navigating", "NAVIGATION_INTENT")
         self._check_cancel(run)
         value = await self._input(client, "pane_act", {"lease": current["lease"], "tab": current["tab"], "view": current["view"],

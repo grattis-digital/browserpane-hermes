@@ -30,6 +30,17 @@ class PacingPolicyTests(unittest.TestCase):
             with self.assertRaises(WorkflowError):
                 PacingPolicy(value, self.f.recipe["url"])
 
+    def test_wait_budget_must_cover_the_largest_cooldown_between_two_admissions(self):
+        for changes in ({"minIntervalMs": 10001, "jitterMs": 0, "maxWaitMs": 10000},
+                        {"minIntervalMs": 60000, "jitterMs": 0, "maxWaitMs": 10000},
+                        {"minIntervalMs": 9000, "jitterMs": 5000, "maxWaitMs": 10000},
+                        {"minIntervalMs": 1, "jitterMs": 0, "maxWaitMs": 0}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(WorkflowError, "INVALID_PACING_POLICY"):
+                PacingPolicy({**self.f.policy, **changes}, self.f.recipe["url"])
+        for changes in ({"minIntervalMs": 0, "jitterMs": 0, "maxWaitMs": 0},
+                        {"minIntervalMs": 5000, "jitterMs": 5000, "maxWaitMs": 10000}):
+            PacingPolicy({**self.f.policy, **changes}, self.f.recipe["url"])
+
     def test_origin_is_explicit_and_canonical_not_a_url_prefix(self):
         for origin in ("https://fixture.invalid.evil", "http://fixture.invalid", "https://fixture.invalid/",
                        "https://fixture.invalid:443", "*", None, ["https://fixture.invalid"]):

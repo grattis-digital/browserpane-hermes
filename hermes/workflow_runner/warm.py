@@ -40,7 +40,10 @@ class WarmLoop:
                 try:
                     job = await asyncio.wait_for(queue.get(), self._idle) if self._client else await queue.get()
                 except asyncio.TimeoutError:
-                    await self._release()
+                    try:
+                        await self._release()
+                    except Exception:
+                        pass  # The peer may already be gone; a failed idle close must not stop the worker.
                     continue
                 if job is None:
                     return

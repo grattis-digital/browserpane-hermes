@@ -28,6 +28,12 @@ class RunnerTests(unittest.TestCase):
             self.f.journal.begin(run, "another-version")
         self.assertEqual(self.f.calls, [])
 
+    def test_unusable_download_directory_stops_before_navigation_is_sent(self):
+        (self.f.downloads / "nested").mkdir()
+        result = self.execute(self.f.approve())
+        self.assertEqual(result["code"], "UNSAFE_ARTIFACT_ENTRY", result)
+        self.assertEqual([name for name, _ in self.f.calls], ["pane_view"])
+
     def test_expired_approval_does_not_start(self):
         run = self.f.approve()
         self.f.now += 600
