@@ -117,20 +117,45 @@ impl DamageWatch {
     }
 }
 
-/// Takes one queued event or error and returns `response_type & 127`.
+/// Frees a libxcb event and returns its `response_type & 127`, if any.
 ///
-/// X errors arrive with code zero. Like `xcb_poll_for_event`, this reads
-/// from the socket without blocking and returns `None` when nothing is queued.
-pub fn poll_event_code(connection: &xcb::Connection) -> Option<u8> {
-    // SAFETY: the connection is live; a non-null result is a malloc'd event
-    // of at least 32 bytes whose first byte is the response type.
+/// # Safety
+///
+/// `event` must be null or an event just returned by libxcb, which is a
+/// malloc'd block of at least 32 bytes that the caller owns.
+unsafe fn take_code(event: *mut std::ffi::c_void) -> Option<u8> {
+    if event.is_null() {
+        return None;
+    }
+    // SAFETY: per the contract the first byte is the response type and the
+    // block is freed exactly once, here.
     unsafe {
-        let event = raw::xcb_poll_for_event(connection.get_raw_conn());
-        if event.is_null() {
-            return None;
-        }
         let code = event.cast::<u8>().read() & 127;
         libc::free(event);
         Some(code)
     }
 }
+
+/// Takes one queued event or error and returns `response_type & 127`.
+///
+/// X errors arrive with code zero. Like `xcb_poll_for_event`, this reads
+/// from the socket without blocking and returns `None` when nothing is queued.
+pub fn poll_event_code(connection: &xcb::Connection) -> Option<u8> {
+    // SAFETY: the connection is live and the result is null or a new event.
+    unsafe { take_code(raw::xcb_poll_for_event(connection.get_raw_conn())) }
+}
+
+/// Like [`poll_event_code`], but only takes an event libxcb has already read.
+///
+/// Waiting for a reply reads whatever else the server sent and queues those
+/// events inside libxcb, on any thread sharing the connection. The socket is
+/// then no longer readable, so call this before sleeping in `poll` on it.
+/// Like `xcb_poll_for_queued_event`, this never touches the socket.
+pub fn queued_event_code(connection: &xcb::Connection) -> Option<u8> {
+    // SAFETY: the connection is live and the result is null or a new event.
+    unsafe { take_code(raw::xcb_poll_for_queued_event(connection.get_raw_conn())) }
+}
+
+#[cfg(test)]
+#[path = "xcb_damage_tests.rs"]
+mod tests;

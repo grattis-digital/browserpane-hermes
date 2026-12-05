@@ -98,16 +98,18 @@ unsafe fn copy_damage(
         if gc.is_null() {
             return false;
         }
-        let Some(copy) = (*(*gc).ops).CopyArea else {
-            sys::FreeScratchGC(gc);
-            return false;
-        };
         let mut exposures = sys::ChangeGCVal {
             val: FALSE as sys::CARD32,
         };
         sys::ChangeGC(null_mut(), gc, sys::GCGraphicsExposures, &mut exposures);
         let (source, target) = (&raw mut (*root).drawable, &raw mut (*target).drawable);
         sys::ValidateGC(target, gc);
+        // Read the ops only now: layers such as damage install theirs when a
+        // GC is first validated.
+        let Some(copy) = (*(*gc).ops).CopyArea else {
+            sys::FreeScratchGC(gc);
+            return false;
+        };
         let mut cursor = 0;
         loop {
             let run = capture.borrow().pool.rectangle(reply.slot, &mut cursor);

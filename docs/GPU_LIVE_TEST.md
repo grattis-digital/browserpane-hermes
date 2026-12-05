@@ -72,8 +72,21 @@ guarantee recovery from a wedged kernel/device requiring a host reboot. In-memor
 page state can be lost during recovery; persisted browser profile data remains.
 
 Fault regressions cover clean exit, abnormal exit, killed/stopped worker, healthy
-idle progress and a socket whose server does not reply. Hardware qualification
-must use an isolated display and synthetic content, never a live profile.
+idle progress, a receiver that closes mid-packet or with output unread, and a
+socket whose server does not reply. Hardware qualification must use an isolated
+display and synthetic content, never a live profile.
+
+A receiver that closes or resets the tail socket ends that session normally:
+leases are released, the worker exits with status 0 and the listener accepts the
+next receiver. Earlier it counted as a worker failure and restarted the display
+generation, which a reconnecting host could trigger at will. A receiver that
+stays connected without reading for five seconds, a malformed command and every
+internal failure still exit with status 1 and restart the generation. Output is
+sent with `send`, so a standalone `--serve` needs a stream socket as stdout.
+While a video lease is active the consumer wakes every 4 ms to notice damage
+events that the video worker's round trips moved into the X client queue; idle
+polling is unchanged. These paths ran only against software fixtures and socket
+pairs, not on Pi/V3D hardware.
 
 ## Optional Pi 4 hardware video regions
 

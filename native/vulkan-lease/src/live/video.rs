@@ -8,7 +8,7 @@ use bpane_gpu_clients::clock::now_ms;
 use bpane_gpu_clients::lease::LeaseConnection;
 use bpane_gpu_clients::lease_wire::OP_QUERY;
 
-use super::io::live_write;
+use super::io::{Disconnected, live_write};
 use super::video_worker::video_worker;
 use super::{Live, VideoControl, VideoShared, VideoStats, locked};
 use crate::require;
@@ -154,10 +154,14 @@ pub(super) fn video_header(size: usize, frame: VideoControl, pts: u64) -> [u8; 2
 }
 
 /// Writes one access unit; the caller holds the output lock.
-pub(super) fn video_write(access_unit: &[u8], frame: VideoControl, pts: u64) {
+pub(super) fn video_write(
+    access_unit: &[u8],
+    frame: VideoControl,
+    pts: u64,
+) -> Result<(), Disconnected> {
     require!(!access_unit.is_empty() && access_unit.len() <= VIDEO_MAX_BYTES);
-    live_write(&video_header(access_unit.len(), frame, pts));
-    live_write(access_unit);
+    live_write(&video_header(access_unit.len(), frame, pts))?;
+    live_write(access_unit)
 }
 
 #[cfg(test)]

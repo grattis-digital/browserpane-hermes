@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bpane_gpu_clients::clock::now_ms;
 use bpane_gpu_clients::lease::LeaseConnection;
-use bpane_gpu_clients::xcb_damage::{DamageWatch, poll_event_code};
+use bpane_gpu_clients::xcb_damage::{DamageWatch, poll_event_code, queued_event_code};
 
 use super::io::{errno, live_read};
 use super::video::{HINT_LIFETIME_MS, video_start};
@@ -21,6 +21,28 @@ use crate::{require, require_some};
 const CAPTURE_SPACING_MS: f64 = 16.0;
 /// A packet unacknowledged for this long parks the sender.
 const ACK_TIMEOUT_MS: f64 = 5000.0;
+/// Sleep while a capture is only waiting for its spacing.
+const SPACING_POLL_MS: i32 = 1;
+/// Sleep while the video worker may read the shared X connection.
+const SHARED_POLL_MS: i32 = 4;
+/// Sleep with nothing to do: only a descriptor or this timeout wakes the loop.
+const IDLE_POLL_MS: i32 = 50;
+
+/// How long one loop iteration may sleep in `poll`.
+///
+/// The video worker's round trips can move a `DamageNotify` from the socket
+/// into libxcb's queue at any moment, where `poll` cannot see it; the short
+/// bound is then what notices it. Without the worker the queue is drained
+/// right before sleeping, so the full interval is safe.
+fn poll_timeout_ms(capture_due: bool, worker_on_connection: bool) -> i32 {
+    if capture_due {
+        SPACING_POLL_MS
+    } else if worker_on_connection {
+        SHARED_POLL_MS
+    } else {
+        IDLE_POLL_MS
+    }
+}
 
 /// A non-zero random stream identifier.
 fn random_epoch() -> u64 {
@@ -97,16 +119,30 @@ impl<'p> Live<'p> {
         }
     }
 
-    /// Drains X events; any X error is fatal, damage marks the screen dirty.
+    /// Any X error is fatal, damage marks the screen dirty.
+    fn event(&mut self, code: u8) {
+        require!(code != 0);
+        if code == self.damage.event_code() {
+            self.dirty = true;
+        }
+    }
+
+    /// Drains X events from the socket and libxcb's queue.
     fn drain_events(&mut self) {
         require!(self.x.xcb().has_error().is_ok());
-        let damage_event = self.damage.event_code();
         while let Some(code) = poll_event_code(self.x.xcb()) {
-            require!(code != 0);
-            if code == damage_event {
-                self.dirty = true;
-            }
+            self.event(code);
         }
+    }
+
+    /// Takes the events libxcb has already read; `true` if there were any.
+    fn drain_queued(&mut self) -> bool {
+        let mut any = false;
+        while let Some(code) = queued_event_code(self.x.xcb()) {
+            self.event(code);
+            any = true;
+        }
+        any
     }
 
     /// One loop iteration; `false` when the receiver closed the stream.
@@ -119,8 +155,11 @@ impl<'p> Live<'p> {
             require!(self.command(&command));
         }
         let now = now_ms();
-        let video_failed = locked(&self.shared.control).failed;
-        if self.active_video.w != 0 && (video_failed || now - self.video_hint_at > HINT_LIFETIME_MS)
+        let video = *locked(&self.shared.control);
+        if video.stop {
+            return false; // the video worker found the receiver gone
+        }
+        if self.active_video.w != 0 && (video.failed || now - self.video_hint_at > HINT_LIFETIME_MS)
         {
             self.dirty = true;
         }
@@ -132,19 +171,25 @@ impl<'p> Live<'p> {
         }
         let idle = !self.parked && !self.tail.pending() && self.dirty;
         if idle && now - self.captured_at >= CAPTURE_SPACING_MS {
-            self.capture();
+            return self.capture().is_ok();
+        }
+        // The round trips above (an ACK releases a lease) may have queued a
+        // `DamageNotify` that the descriptor poll below would sleep through.
+        if self.drain_queued() {
             return true;
         }
         let display = self.x.xcb().as_raw_fd();
         poll(
             &mut [readable(libc::STDIN_FILENO), readable(display)],
-            if idle { 1 } else { 50 },
+            poll_timeout_ms(idle, video.authorized || video.leasing),
         );
         true
     }
 }
 
-/// Runs the live consumer on stdin/stdout until the receiver disconnects.
+/// Runs the live consumer on stdin/stdout, one stream socket, until the
+/// receiver disconnects; that is the normal end and returns 0 with every
+/// lease released. Internal failures and a stuck receiver exit with status 1.
 ///
 /// `heartbeat` is the supervisor's pipe, absent for a standalone `--serve`.
 pub fn live_main(pipeline: &mut Pipeline, heartbeat: Option<BorrowedFd<'_>>) -> i32 {
@@ -181,3 +226,7 @@ pub fn live_main(pipeline: &mut Pipeline, heartbeat: Option<BorrowedFd<'_>>) -> 
     );
     0
 }
+
+#[cfg(test)]
+#[path = "main_tests.rs"]
+mod tests;

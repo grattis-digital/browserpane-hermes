@@ -107,3 +107,30 @@ fn abort_preserves_damage_and_bounds_clip() {
     pool.damage(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
     assert_eq!(pixels(&pool, retry), 65 * 65);
 }
+
+#[test]
+fn serial_wraps_past_zero_and_held_leases() {
+    let mut pool = Pool::new();
+    assert!(pool.resize(1280, 720));
+    pool.set_serial(u32::MAX - 1);
+    let last = pool.begin().unwrap();
+    assert_eq!(last[1], u32::MAX);
+    // Zero would read as a free slot and can never match a token.
+    let wrapped = pool.begin().unwrap();
+    assert_eq!(wrapped[1], 1);
+    assert!(pool.matches(last) && pool.matches(wrapped));
+    // A long-held lease keeps its serial across the next wrap.
+    pool.set_serial(u32::MAX);
+    let third = pool.begin().unwrap();
+    assert_eq!(third[1], 2);
+    assert_ne!(third[0], wrapped[0]);
+    assert!(pool.begin().is_none());
+    assert!(pool.release(wrapped));
+    assert!(!pool.release(wrapped));
+    assert!(pool.matches(last) && pool.matches(third));
+    // Serial 1 is free again, 2 and `u32::MAX` are not.
+    pool.set_serial(u32::MAX - 1);
+    let reused = pool.begin().unwrap();
+    assert_eq!(reused[1], 1);
+    assert!(pool.release(last) && pool.release(third) && pool.release(reused));
+}

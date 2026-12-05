@@ -4,7 +4,7 @@
 use bpane_gpu_clients::clock::now_ms;
 use bpane_gpu_clients::lease_wire::STATUS_OK;
 
-use super::io::{live_begin, live_u32, live_u64, live_write};
+use super::io::{Disconnected, live_begin, live_u32, live_u64, live_write};
 use super::{Live, LiveImage, locked};
 use crate::require;
 use crate::tail::Previous;
@@ -82,7 +82,10 @@ impl Live<'_> {
     }
 
     /// Leases the current frame, encodes it and writes the packet.
-    pub(super) fn capture(&mut self) {
+    ///
+    /// On [`Disconnected`] the packet stays pending and its leases held, as
+    /// for any unacknowledged packet, until the caller's final `reset`.
+    pub(super) fn capture(&mut self) -> Result<(), Disconnected> {
         require!(!self.tail.pending() && !self.current.image.is_held());
         self.captured_at = now_ms();
         // Acknowledge XDamage before acquisition; later changes remain pending.
@@ -118,12 +121,13 @@ impl Live<'_> {
             .encode(self.pipeline, previous, &mut self.current.image, (w, h), 16);
         {
             let _output = locked(&self.shared.output);
-            live_begin(self.epoch, packet.serial);
+            live_begin(self.epoch, packet.serial)?;
             // Only final encoded bytes cross the process boundary. The GPU span stays
             // owned and immutable until a matching applied-frame ACK or explicit reset.
-            live_write(self.tail.packet_bytes(&packet));
+            live_write(self.tail.packet_bytes(&packet))?;
         }
         self.sent_at = now_ms();
         self.frames += 1;
+        Ok(())
     }
 }

@@ -156,12 +156,31 @@ struct Messenger {
     handle: vk::DebugUtilsMessengerEXT,
 }
 
+/// Loaders of the two descriptor-import device extensions.
+///
+/// Their entry points are resolved once per device. Only hardware devices
+/// enable the extensions; on llvmpipe the loaders exist but are never called.
+struct External {
+    memory_fd: ash::khr::external_memory_fd::Device,
+    semaphore_fd: ash::khr::external_semaphore_fd::Device,
+}
+
+impl External {
+    fn load(instance: &ash::Instance, device: &ash::Device) -> Self {
+        Self {
+            memory_fd: ash::khr::external_memory_fd::Device::new(instance, device),
+            semaphore_fd: ash::khr::external_semaphore_fd::Device::new(instance, device),
+        }
+    }
+}
+
 /// The compute context. All handles belong to `device` and are used only by
 /// the thread that opened it.
 pub struct Pipeline {
     pub(crate) instance: ash::Instance,
     pub physical: vk::PhysicalDevice,
     pub device: ash::Device,
+    external: External,
     memory: vk::PhysicalDeviceMemoryProperties,
     pub queue: vk::Queue,
     pub family: u32,

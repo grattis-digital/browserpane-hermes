@@ -47,10 +47,6 @@ unsafe fn clear_and_copy(
         if gc.is_null() {
             return false;
         }
-        let (Some(fill), Some(copy)) = ((*(*gc).ops).PolyFillRect, (*(*gc).ops).CopyArea) else {
-            sys::FreeScratchGC(gc);
-            return false;
-        };
         let mut values = [
             sys::ChangeGCVal { val: 0 },
             sys::ChangeGCVal {
@@ -61,6 +57,12 @@ unsafe fn clear_and_copy(
         sys::ChangeGC(null_mut(), gc, mask, values.as_mut_ptr());
         let target = &raw mut (*fresh).drawable;
         sys::ValidateGC(target, gc);
+        // Read the ops only now: layers such as damage install theirs when a
+        // GC is first validated.
+        let (Some(fill), Some(copy)) = ((*(*gc).ops).PolyFillRect, (*(*gc).ops).CopyArea) else {
+            sys::FreeScratchGC(gc);
+            return false;
+        };
         // Clear before publication; never reveal recycled GPU memory after resize.
         let mut everything = sys::xRectangle {
             x: 0,

@@ -61,24 +61,7 @@ fn descriptor_bytes(fd: BorrowedFd<'_>) -> i64 {
     }
 }
 
-/// Loaders of the two descriptor-import device extensions.
-struct External {
-    memory_fd: ash::khr::external_memory_fd::Device,
-    semaphore_fd: ash::khr::external_semaphore_fd::Device,
-}
-
 impl Pipeline {
-    /// Resolves the import entry points; hardware devices enable both extensions.
-    fn external(&self) -> External {
-        External {
-            memory_fd: ash::khr::external_memory_fd::Device::new(&self.instance, &self.device),
-            semaphore_fd: ash::khr::external_semaphore_fd::Device::new(
-                &self.instance,
-                &self.device,
-            ),
-        }
-    }
-
     fn view_create(&self, image: vk::Image, format: vk::Format) -> vk::ImageView {
         let view = vk::ImageViewCreateInfo::default()
             .image(image)
@@ -195,7 +178,7 @@ impl Pipeline {
                 .flags(vk::SemaphoreImportFlags::TEMPORARY)
                 .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
                 .fd(duplicate.into_raw_fd());
-            vk_ok!(self.external().semaphore_fd.import_semaphore_fd(&import));
+            vk_ok!(self.external.semaphore_fd.import_semaphore_fd(&import));
             ready
         }
     }
@@ -236,7 +219,7 @@ impl Pipeline {
             }
             require!(fd_size > 0 && fd_size as u64 >= required.size);
             let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
-            vk_ok!(self.external().memory_fd.get_memory_fd_properties(
+            vk_ok!(self.external.memory_fd.get_memory_fd_properties(
                 vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
                 plane_fd.as_raw_fd(),
                 &mut fd_properties

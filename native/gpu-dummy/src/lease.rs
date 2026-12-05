@@ -48,6 +48,12 @@ impl Pool {
         }
     }
 
+    /// Places the serial counter, to reach the wrap without 2^32 leases.
+    #[cfg(test)]
+    pub(crate) fn set_serial(&mut self, serial: u32) {
+        self.serial = serial;
+    }
+
     /// Starts a new generation; `false` (capture unavailable) outside 32–1920 by 32–1080.
     pub fn resize(&mut self, width: u32, height: u32) -> bool {
         // Unsupported sizes invalidate capture, never silently crop the display.
@@ -87,13 +93,25 @@ impl Pool {
         }
     }
 
-    /// Leases a free slot, or `None` when unsized, all slots are busy or serials ran out.
+    /// The serial after `self.serial`, wrapping past `u32::MAX`.
+    ///
+    /// Zero marks a free slot and a held serial still names its lease, so both
+    /// are skipped: at most `SLOTS` candidates, as the caller found a free slot.
+    fn next_serial(&self) -> u32 {
+        let mut serial = self.serial.wrapping_add(1);
+        while serial == 0 || self.slots.iter().any(|slot| slot.lease == serial) {
+            serial = serial.wrapping_add(1);
+        }
+        serial
+    }
+
+    /// Leases a free slot, or `None` when unsized or all slots are busy.
     pub fn begin(&mut self) -> Option<Token> {
         if self.width == 0 || self.height == 0 {
             return None;
         }
         let index = self.slots.iter().position(|slot| slot.lease == 0)?;
-        let serial = self.serial.checked_add(1)?;
+        let serial = self.next_serial();
         self.serial = serial;
         let slot = &mut self.slots[index];
         slot.lease = serial;

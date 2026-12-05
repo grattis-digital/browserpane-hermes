@@ -101,6 +101,15 @@ kernels of `../gpu-dummy/clients`; V4L2, DAMAGE and the process plumbing are
 small hand-declared interfaces with compile-time layout assertions. The GLSL
 programs in `shaders/` are unchanged.
 
+One exit status differs on purpose. The C worker treated a receiver that closed
+or reset the tail socket during output as a failure (status 1 or `SIGPIPE`),
+which made the listener stop and the display generation restart. The worker now
+ends that session like any other disconnect: leases released, status 0, and the
+listener accepts the next receiver. A receiver that stays connected but does
+not read for five seconds, a malformed command and every internal failure still
+exit with status 1. Output uses `send`, so `--serve` needs a stream socket as
+stdout.
+
 The `vulkan-client-build` stage runs `cargo fmt --check`, clippy with warnings
 as errors and the unit tests, then `vulkan-build` compiles GLSL into SPIR-V, validates
 SPIR-V, and runs the complete owned-image fixture matrix on software Vulkan with
@@ -119,8 +128,8 @@ the Docker build's outer 110/180-second limits remain active. The unit test
 `pipeline::fence::tests::fence_policy` checks both deadlines, single-call
 behavior and error propagation against a fake wait under a five-second limit;
 `tests/watch.rs` supervises real worker processes (clean exit, crash, SIGKILL,
-a stopped worker, idle progress, health replies, stale sockets) under a
-fifteen-second limit.
+a stopped worker, idle progress, a receiver that closes mid-packet or with
+output unread, health replies, stale sockets) under a fifteen-second limit.
 
 Only the llvmpipe (`--software`) paths, the supervision code and the argument
 and exit-status handling run in this build. **The Rust port has not been run on

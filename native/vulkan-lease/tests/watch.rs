@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Worker supervision against real processes: clean exit, crash, SIGKILL,
-//! a stopped worker, idle progress, the health protocol and stale sockets.
+//! a stopped worker, idle progress, a receiver that disconnects mid-stream,
+//! the health protocol and stale sockets.
 //!
 //! A plain `main` (`harness = false`): it forks, so it must stay
 //! single-threaded.
@@ -8,7 +9,9 @@
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
+use bpane_gpu_clients::process::restore_default_sigpipe;
 use bpane_vulkan_lease::live::watch::{health_check, health_open, health_reply, pulse, supervise};
+use bpane_vulkan_lease::live::{live_read, live_write};
 
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
@@ -75,6 +78,71 @@ fn worker_case(health: BorrowedFd<'_>, mode: u32) {
     assert!(reaped == -1 && errno() == libc::ECHILD, "mode {mode}");
 }
 
+/// The forked worker of a disconnect case: `stream` becomes stdin and stdout
+/// and `SIGPIPE` keeps its default action, as in the real probe. Exits 0 only
+/// if the vanished receiver is reported as the end of the session, also by a
+/// later write.
+fn disconnecting_worker(stream: OwnedFd, mid_write: bool) -> ! {
+    restore_default_sigpipe();
+    // SAFETY: plain descriptor calls in the single-threaded child; `stream`
+    // is open and 0/1 are valid dup2 targets.
+    let wired = unsafe {
+        libc::dup2(stream.as_raw_fd(), libc::STDIN_FILENO) >= 0
+            && libc::dup2(stream.as_raw_fd(), libc::STDOUT_FILENO) >= 0
+    };
+    drop(stream);
+    // Far more than a socket buffer holds, or a small packet the receiver
+    // then leaves unread while this worker waits for its ACK.
+    let packet = vec![0x5au8; if mid_write { 4 << 20 } else { 4096 }];
+    let written = live_write(&packet);
+    let status = if !wired {
+        2
+    } else if written.is_ok() == mid_write {
+        3
+    } else if live_read().is_some() {
+        4
+    } else if live_write(&packet).is_ok() {
+        5 // Writing to the dead socket must fail without raising SIGPIPE.
+    } else {
+        0
+    };
+    // SAFETY: ends the child without unwinding into the parent's state.
+    unsafe { libc::_exit(status) }
+}
+
+/// The receiver closes without reading while the worker is inside a packet
+/// write (`mid_write`) or waiting for a command with its output unread. Both
+/// must look like a clean exit to the supervisor, which otherwise restarts
+/// the display generation.
+fn disconnect_case(health: BorrowedFd<'_>, mid_write: bool) {
+    let (worker, receiver) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+    let mut ends = [-1; 2];
+    // SAFETY: `ends` is a writable array of two descriptors.
+    let piped = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    assert_eq!(piped, 0);
+    // SAFETY: pipe2 succeeded, so both descriptors are open and unowned.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    // SAFETY: this test process is single-threaded.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        drop((receiver, read));
+        disconnecting_worker(worker.into(), mid_write);
+    }
+    drop((worker, write));
+    let mut arrived = libc::pollfd {
+        fd: receiver.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `arrived` is one live, writable pollfd.
+    assert!(unsafe { libc::poll(&raw mut arrived, 1, 2000) } > 0);
+    pause(100); // The worker is now blocked in its write or its read.
+    drop(receiver); // Nothing was read.
+    let result = supervise(child, read.as_fd(), health, 1500);
+    assert_eq!(result, 0, "receiver disconnect, mid_write {mid_write}");
+}
+
 /// A separate process asks for health and must see exactly `healthy`.
 fn health_case(health: BorrowedFd<'_>, path: &str, healthy: bool) {
     // SAFETY: this test process is single-threaded.
@@ -113,6 +181,9 @@ fn main() {
     for mode in 0..5 {
         worker_case(health.as_fd(), mode);
     }
+    for mid_write in [true, false] {
+        disconnect_case(health.as_fd(), mid_write);
+    }
     for healthy in [false, true] {
         health_case(health.as_fd(), &path, healthy);
     }
@@ -132,6 +203,6 @@ fn main() {
     std::fs::remove_file(&path).expect("unlink symlink");
     std::fs::remove_dir(&dir).expect("rmdir");
     println!(
-        "GPU watchdog: clean exit, crash, SIGKILL, stuck worker, idle progress, live health and stale socket passed"
+        "GPU watchdog: clean exit, crash, SIGKILL, stuck worker, idle progress, receiver disconnect, live health and stale socket passed"
     );
 }

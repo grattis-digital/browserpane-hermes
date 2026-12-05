@@ -102,10 +102,12 @@ The finite probes (`bpane-display-probe`, `bpane-egl-probe`, `bpane-lease-probe`
 `bpane-compare-probe`, and the uninstalled `video-cadence-probe`) and the lease
 client they share are the Rust crate `clients/`, built, tested and linted by the
 `client-build` stage of `Dockerfile.gpu-dummy`. The Vulkan consumer in
-`../vulkan-lease` links the same library by path. `src/lease_wire.rs` is the
-client's own copy of the 16-byte request, 128-byte reply and V3D BO uapi layouts,
-with compile-time size/offset assertions and the exact byte fixture as a unit
-test. Xlib/RandR/MIT-SHM/Present and XCB go through the `x11` and `xcb` crates;
+`../vulkan-lease` links the same library by path. The clients hold no copy of
+the wire layouts: `clients/src/lease_wire.rs` only re-exports the core crate's
+`src/lease_wire.rs` (16-byte request, 128-byte reply, compile-time size/offset
+assertions) under client-facing names, and its unit test checks that those names
+resolve to the same exact byte fixture. The V3D `CREATE_BO` argument is used by
+the driver alone. Xlib/RandR/MIT-SHM/Present and XCB go through the `x11` and `xcb` crates;
 libepoxy, XDamage, libdrm, GBM and the XCB extension-request entry points are
 small hand-declared prototypes behind RAII wrappers. A failed check still aborts
 the process (`panic = "abort"`), so harnesses see the same nonzero status.

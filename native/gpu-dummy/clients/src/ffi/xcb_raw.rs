@@ -80,6 +80,7 @@ unsafe extern "C" {
         cookie: c_uint,
     ) -> *mut xcb_generic_error_t;
     pub(crate) fn xcb_poll_for_event(connection: *mut xcb_connection_t) -> *mut c_void;
+    pub(crate) fn xcb_poll_for_queued_event(connection: *mut xcb_connection_t) -> *mut c_void;
 }
 
 /// A process-global extension record; libxcb fills `global_id` under its own lock.

@@ -72,6 +72,9 @@ fn next_frame(shared: &VideoShared, deadline: f64) -> VideoControl {
         let now = now_ms();
         let ready = eligible(*control, now);
         if control.stop || (ready && now >= deadline) {
+            // From here until `video_worker` clears it, this thread may make
+            // round trips on the X connection it shares with the tile thread.
+            control.leasing = !control.stop;
             return *control;
         }
         let delay = if ready { deadline - now } else { IDLE_WAIT_MS };
@@ -140,14 +143,19 @@ impl Worker<'_> {
             return false;
         }
         {
-            let control = locked(&self.shared.control);
+            let mut control = locked(&self.shared.control);
             if eligible(*control, now_ms()) && control.revision == frame.revision {
                 // Lock order is control -> output. Tile writes never take control
                 // while holding output. Revocation cannot overtake an accepted old AU.
                 let _output = locked(&self.shared.output);
-                video_write(codec.access_unit(), frame, pts);
-                self.stats.frames += 1;
-                self.stats.bytes += codec.access_unit().len() as u64;
+                if video_write(codec.access_unit(), frame, pts).is_ok() {
+                    self.stats.frames += 1;
+                    self.stats.bytes += codec.access_unit().len() as u64;
+                } else {
+                    // The receiver is gone: a normal session end, not an encoder
+                    // failure. The tile thread sees the flag and shuts down.
+                    control.stop = true;
+                }
             } else {
                 self.stats.discarded += 1;
             }
@@ -172,14 +180,18 @@ pub(super) fn video_worker(x: &LeaseConnection, shared: &VideoShared) -> VideoSt
             break;
         }
         let start = now_ms();
-        if !worker.encode(frame, (start * 1000.0) as u64) {
+        let encoded = worker.encode(frame, (start * 1000.0) as u64);
+        if !encoded {
             worker.encoder.close();
-            {
-                let mut control = locked(&shared.control);
-                if control.revision == frame.revision {
-                    control.failed = true;
-                }
+        }
+        {
+            let mut control = locked(&shared.control);
+            control.leasing = false;
+            if !encoded && control.revision == frame.revision {
+                control.failed = true;
             }
+        }
+        if !encoded {
             eprintln!(
                 "GPU video: hardware encoder failed; repairing with lossless tiles, no CPU encoding"
             );
@@ -200,3 +212,7 @@ pub(super) fn video_worker(x: &LeaseConnection, shared: &VideoShared) -> VideoSt
     );
     stats
 }
+
+#[cfg(test)]
+#[path = "video_worker_tests.rs"]
+mod tests;

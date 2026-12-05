@@ -20,7 +20,7 @@ use crate::pipeline::{FrameImage, Pipeline};
 use crate::tail::Tail;
 use crate::video::VideoRect;
 
-pub use io::{live_begin, live_read, live_u32, live_u64, live_write};
+pub use io::{Disconnected, live_begin, live_read, live_u32, live_u64, live_write};
 pub use listener::live_listen;
 pub use main::live_main;
 
@@ -42,6 +42,10 @@ pub(crate) struct VideoControl {
     hint_at: f64,
     authorized: bool,
     failed: bool,
+    /// The worker holds a frame and may be using the shared X connection.
+    leasing: bool,
+    /// Set by the tile thread to end the worker, and by the worker when the
+    /// receiver disconnected during its write, which ends the session.
     stop: bool,
 }
 

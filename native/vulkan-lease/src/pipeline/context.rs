@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use ash::vk;
 
-use super::{Messenger, OUTPUT_BYTES, Pipeline};
+use super::{External, Messenger, OUTPUT_BYTES, Pipeline};
 use crate::{require, vk_ok};
 
 unsafe extern "system" fn debug_message(
@@ -188,6 +188,7 @@ impl Pipeline {
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let family = compute_family(&instance, physical);
         let device = create_device(&instance, physical, family, software);
+        let external = External::load(&instance, &device);
         let pool_info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(family);
@@ -208,6 +209,7 @@ impl Pipeline {
             instance,
             physical,
             device,
+            external,
             memory,
             queue,
             family,
