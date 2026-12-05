@@ -8,6 +8,14 @@ license.
 
 ## Patch map
 
+Patch `0035-viewer-local-pointer-priority.patch` is frontend-only and changes no
+wire format. The host reports every pointer position, including the echo of the
+viewer's own motion one round trip later; drawing those pulled the local pointer
+back along its path. For 250 ms after a local pointer move the viewer keeps its
+own position and defers the newest host report, applying it once local motion
+rests so a pointer moved by another viewer or the agent still appears. Viewers
+that send no input are unaffected. Backport `session-cursor-runtime.test.ts`.
+
 Patch `0034-viewer-video-sequence-gating.patch` is frontend-only and changes no
 wire format. It uses the existing consecutive `nal_id` of video datagrams: a delta
 that arrives ahead of a missing NAL waits at most 100 ms and six NALs for it, so a
