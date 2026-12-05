@@ -15,8 +15,8 @@ class PilotAgent:
         self._buffer = b""
         command = ["-e", "HERMES_HOME=/opt/data/" + home, identifier, "python", "-u", "/pilot/agent.py"]
         if home == "stress":
-            source = "\n".join((owner.code / name).read_text() for name in ("cdp.mjs", "stress.mjs"))
-            command = [identifier, "node", "--input-type=module", "-e", source + "\nawait new PilotStress().serve();"]
+            source = "\n".join((owner.code / name).read_text() for name in ("cdp.ts", "stress.ts"))
+            command = [identifier, "node", "--input-type=module-typescript", "-e", source + "\nawait new PilotStress().serve();"]
         self.child = subprocess.Popen(["docker", "exec", "-i", *command],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         assert self.read().get("ready") is True

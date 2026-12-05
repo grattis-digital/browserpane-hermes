@@ -2,7 +2,7 @@
 # Lifecycle only: capture, browser flags, display and audio use the pinned startup script.
 set -euo pipefail
 umask 077
-node /app/server/check-settings.mjs
+node /app/server/check-settings.js
 # MCP shares this network namespace and uses loopback CDP directly.
 export BPANE_CDP_PROXY_ENABLE=0 BPANE_CHROMIUM_DEBUG_ADDRESS=127.0.0.1
 mkdir -p "$XDG_RUNTIME_DIR" /data/profile /shared/downloads /tmp/bpane
@@ -12,7 +12,7 @@ shutdown() {
   trap - TERM INT EXIT
   touch /tmp/bpane/shutdown
   # Keep Xorg alive while CDP closes Chromium and flushes its profile.
-  node /app/server/close-browser.mjs || true
+  node /app/server/close-browser.js || true
   if [ -f /tmp/bpane/chromium.pid ]; then
     browser_pid=$(</tmp/bpane/chromium.pid)
     for attempt in $(seq 1 60); do
@@ -45,7 +45,7 @@ curl -fsS http://127.0.0.1:9222/json/version >/dev/null
 if [ "${BPANE_X11_BACKEND:-dummy}" = gpu-dummy ]; then
   gpu_ready=0
   for attempt in $(seq 1 10); do
-    if node /app/server/check-gpu.mjs; then gpu_ready=1; break; fi
+    if node /app/server/check-gpu.js; then gpu_ready=1; break; fi
     sleep 1
   done
   [ "$gpu_ready" = 1 ] || exit 1
@@ -54,11 +54,11 @@ if [ "${BPANE_X11_BACKEND:-dummy}" = gpu-dummy ]; then
   bash /app/runtime/watch-gpu.sh &
   children+=("$!")
 fi
-node /app/server/gateway-process.mjs &
+node /app/server/gateway-process.js &
 children+=("$!")
-node /app/server/mcp-process.mjs &
+node /app/server/mcp-process.js &
 children+=("$!")
-node /app/server/main.mjs &
+node /app/server/main.js &
 children+=("$!")
 wait -n "${children[@]}"
 exit 1

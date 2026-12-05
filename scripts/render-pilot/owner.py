@@ -217,7 +217,7 @@ class RenderOwner:
         self.ready("browser")
         self.owned("browser")
         custom = CustomChromium.verify(self)
-        self.docker("exec", "-d", self.containers["browser"], "node", "/pilot/proxy.mjs")
+        self.docker("exec", "-d", self.containers["browser"], "node", "/pilot/proxy.ts")
         return {"token": self.token, "mode": config["mode"], "images": self.images,
                 "features": self.features,
                 "customChromium": custom,

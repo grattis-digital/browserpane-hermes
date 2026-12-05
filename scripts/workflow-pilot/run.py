@@ -39,7 +39,7 @@ def recovery(owner, safety, pending, cancelled):
     safety.agent.close()
     owner.restart("browser")
     assert safety.probe("restored")["profileVerified"]
-    owner.execute("browser", "node", "/app/server/check-gpu.mjs")
+    owner.execute("browser", "node", "/app/server/check-gpu.js")
     safety.agent = PilotAgent(owner, "safety")
     assert safety.agent.execute(pending)["state"] == "uncertain"
     result = safety.agent.execute(pending, op="reconcile")
@@ -56,7 +56,7 @@ def recovery(owner, safety, pending, cancelled):
     assert safety.agent.execute(cancelled)["state"] == "stopped"
     evidence = safety.probe("restored")
     assert evidence["profileVerified"] and evidence["files"] == files
-    owner.execute("browser", "node", "/app/server/check-gpu.mjs")
+    owner.execute("browser", "node", "/app/server/check-gpu.js")
     return {"agentRestart": True, "browserRestart": True, "browserAndAgentRecreation": True,
             "profileCookieAndLocalStorage": True, "exactTabCount": 1, "v3dSandboxRetained": True,
             "cancelAndCatalogPersisted": True, "uncertainRunNeverReplayed": True,
@@ -92,7 +92,7 @@ def main():
     try:
         owner.prepare()
         print(json.dumps({"phase": "ready", "isolated": True}), flush=True)
-        owner.execute("browser", "node", "/app/server/check-gpu.mjs")
+        owner.execute("browser", "node", "/app/server/check-gpu.js")
         report["browserVersion"] = owner.execute("browser", "/usr/bin/chromium", "--version")
         metrics = PilotMetrics(owner)
         metrics.start()

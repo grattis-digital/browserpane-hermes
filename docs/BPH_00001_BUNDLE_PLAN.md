@@ -128,7 +128,7 @@ Runnable checks (see CONTRIBUTING.md for isolated browser selection):
 ```sh
 npm ci
 sh scripts/fetch-upstream.sh
-node scripts/audit-upstream.mjs
+node scripts/audit-upstream.ts
 npm test
 npm run test:client
 npm run build
@@ -139,10 +139,10 @@ npm run test:linux
 npm run test:webgl
 docker build --tag browserpane-hermes:test .
 npm run test:runtime
-node scripts/test-viewer.mjs browserpane-hermes:test
+node scripts/test-viewer.ts browserpane-hermes:test
 docker build --tag browserpane-hermes-agent:test ./hermes
 python3 hermes/check-container.py --image browserpane-hermes-agent:test
-node scripts/test-compose.mjs browserpane-hermes:test browserpane-hermes-agent:test
+node scripts/test-compose.ts browserpane-hermes:test browserpane-hermes-agent:test
 ```
 
 The fetch intentionally refuses an existing generated snapshot; run that step

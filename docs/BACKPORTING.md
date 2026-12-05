@@ -239,7 +239,7 @@ timer, preserving 0024's cancellation/release ownership. See
 ```sh
 npm ci
 sh scripts/fetch-upstream.sh
-node scripts/audit-upstream.mjs
+node scripts/audit-upstream.ts
 npm test
 npm run test:client
 npm run test:linux

@@ -16,7 +16,7 @@ docker build --tag browserpane-hermes:test .
 BPANE_PIPELINE_IMAGE=browserpane-hermes:test \
   BPANE_PIPELINE_NAME=browserpane-pipeline-viewer BPANE_PIPELINE_VIEWER=1 \
   bash scripts/start-pipeline-probe.sh
-node scripts/capture-demo.mjs
+node scripts/capture-demo.ts
 ```
 
 The launcher refuses an existing named container. The capture script verifies

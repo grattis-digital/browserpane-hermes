@@ -33,10 +33,10 @@ authority or proof of general real-site/endurance behavior.
   `mktemp -d /tmp/bph-workflow-pilot.XXXXXXXX`. Keep that parent mode `0700`.
   Stage the eleven runtime helpers from this directory into its `code/` child:
   `run.py`, `owned.py`, `metrics.py`, `driver.py`, `agent.py`, `trials.py`,
-  `fixture.mjs`, `probe.mjs`, `diagnostics.py`, `inspect-agent.py`, `seed.py`.
+  `fixture.ts`, `probe.ts`, `diagnostics.py`, `inspect-agent.py`, `seed.py`.
   The child must be `0755`, files `0644`, so the
   unprivileged test containers can read the read-only bind mount.
-- Also stage `scripts/runtime-test/cdp.mjs`, `scripts/gpu-devices.sh`,
+- Also stage `scripts/runtime-test/cdp.ts`, `scripts/gpu-devices.sh`,
   `runtime/chromium-seccomp.json` and `runtime/host-runtime.env` into `code/`,
   retaining their basenames. Do not copy `.env`, credentials or live data.
 
@@ -136,7 +136,7 @@ name-glob or production-volume cleanup commands.
 ### Browser-only diagnostic repetition
 
 For an explicitly authorized investigation, also stage `stress.py` and
-`stress.mjs`. Invoke `stress.py` with the same three image arguments and
+`stress.ts`. Invoke `stress.py` with the same three image arguments and
 `--exports 100` (maximum 100). It creates its own fresh labelled resources and
 repeats the fixed fixture's guarded MCP export without Python SDK startup between
 exports. Exact CSV contents, one trusted click/request and one tab are checked;
@@ -154,7 +154,7 @@ Fast checks (no Pi or Docker required):
 
 ```sh
 python3 -m unittest discover -s scripts/workflow-pilot -p 'test_*.py'
-node --test test/workflow-pilot-fixture.test.mjs
+node --test test/workflow-pilot-fixture.test.ts
 ```
 
 The separate `probe-journal.py` characterizes the status-read contention found

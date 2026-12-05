@@ -6,7 +6,7 @@ test -f upstream/Cargo.lock || { echo 'Run scripts/fetch-upstream.sh first.' >&2
 set -- .dockerignore .gitignore .gitattributes .env.example .github AGENTS.md Dockerfile \
   Dockerfile.pipeline-test Dockerfile.gpu Dockerfile.gpu-dummy Dockerfile.gpu-decode \
   compose.yaml compose.gpu.yaml compose.gpu-video.yaml compose.gpu-decode.yaml compose.gpu-dummy-test.yaml package.json package-lock.json \
-  vitest.config.mjs LICENSE README.md UPSTREAM.md UPSTREAM_COMMIT \
+  vitest.config.ts tsconfig.json LICENSE README.md UPSTREAM.md UPSTREAM_COMMIT \
   NODEJS_STANDARDS.md RUST_STANDARDS.md client config docs hermes native patches \
   runtime scripts server test upstream
 if [ -d assets ]; then set -- "$@" assets; fi

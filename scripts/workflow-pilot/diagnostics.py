@@ -30,7 +30,7 @@ class PilotDiagnostics:
             except Exception as error:
                 result["containers"][role] = {"captureError": type(error).__name__}
         for role, name, command in (("hermes", "journalState", ("python", "-B", "/pilot/inspect-agent.py")),
-                                    ("browser", "gpuReadiness", ("node", "/app/server/check-gpu.mjs"))):
+                                    ("browser", "gpuReadiness", ("node", "/app/server/check-gpu.js"))):
             if role not in owner.containers:
                 continue
             try:

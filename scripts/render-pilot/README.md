@@ -89,8 +89,8 @@ see [the follow-up evidence](../../docs/DAMAGE_DIRECTED_ANALYSIS.md).
 
 `nativeDamageTrace` is a separate default-false boolean. It replaces the normal
 latency phases with six finite CDP inputs on the token-checked synthetic page,
-recording Chromium compositor/EGL events. Copy `diagnostic-cdp.mjs`,
-`native-damage-trace.mjs`, `native-damage-summary.mjs` and `xdamage-observer.mjs` into the same `code/`
+recording Chromium compositor/EGL events. Copy `diagnostic-cdp.ts`,
+`native-damage-trace.ts`, `native-damage-summary.ts` and `xdamage-observer.ts` into the same `code/`
 directory before starting. Geometry summaries retain no arbitrary layer args;
 raw traces are private, bounded to 32 MiB/200,000 events and exported exclusively
 through the owned container's mount namespace. Missing/malformed/buffer-lost
@@ -111,11 +111,11 @@ and hash; change only the boolean. This requires `mode: "gpu-tail"`. The custom 
 test-only launcher preserves other flags, defaults the feature off and refuses
 ordinary non-test startup. No normal product image or Compose setting uses it.
 
-Copy `custom_chromium.py`, `custom-chromium-check.mjs` and `diagnostic-cdp.mjs` into
+Copy `custom_chromium.py`, `custom-chromium-check.ts` and `diagnostic-cdp.ts` into
 the owned `code/` directory. Before measurements, the pilot verifies the actual
 running executable path/hash, pinned build/version and effective feature flag;
 an installed but unused binary fails. `nativeDamageTrace` additionally requires
-`xdamage-observer.mjs` and the compiled `bph-xdamage-observer` in the custom package.
+`xdamage-observer.ts` and the compiled `bph-xdamage-observer` in the custom package.
 This bounded observer reads XDamage rectangles only, never pixels, and runs only
 during diagnostics. Its millisecond times are relative to its own start, **not**
 a causal join with Chromium trace timestamps. The enabled diagnostic must contain
@@ -124,10 +124,10 @@ Both custom diagnostic modes must also yield non-empty XDamage evidence.
 Missing markers fail qualification rather than being reported as no improvement.
 
 ```sh
-node --test test/render-pilot.test.mjs
+node --test test/render-pilot.test.ts
 python3 scripts/render-pilot/test_firewall.py
 python3 scripts/render-pilot/test_owner.py
-node scripts/render-pilot/benchmark.mjs /PRIVATE/config.json /PRIVATE/new-report.json
+node scripts/render-pilot/benchmark.ts /PRIVATE/config.json /PRIVATE/new-report.json
 ```
 
 Reports are created exclusively, not overwritten. They contain host addresses,

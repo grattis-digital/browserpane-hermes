@@ -36,10 +36,10 @@ class RenderServer:
             assert len(logs) <= 2 * 1024 * 1024, "Timing log response bound"
             return logs
         if op in ("install", "inspect", "gpu"):
-            return json.loads(owner.execute("node", "/pilot/cdp.mjs", json.dumps({"op": op, "token": owner.token})))
+            return json.loads(owner.execute("node", "/pilot/cdp.ts", json.dumps({"op": op, "token": owner.token})))
         if op == "native-damage-trace":
             assert owner.features["nativeDamageTrace"], "Native tracing requires explicit opt-in"
-            result = json.loads(owner.execute("node", "/pilot/native-damage-trace.mjs", owner.token, timeout=25))
+            result = json.loads(owner.execute("node", "/pilot/native-damage-trace.ts", owner.token, timeout=25))
             source = "/tmp/bpane/native-damage-" + owner.token + ".json"
             assert result["path"] == source
             target = owner.code.parent / ("native-damage-" + owner.token + ".json")

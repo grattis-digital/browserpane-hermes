@@ -32,7 +32,7 @@ jobs:
       - run: npm run check:playwright
       - run: npm audit --omit=dev --audit-level=high
       - run: sh scripts/fetch-upstream.sh
-      - run: node scripts/audit-upstream.mjs
+      - run: node scripts/audit-upstream.ts
       - run: npm test
       - run: npm run test:client
       - run: npm run build
@@ -67,15 +67,15 @@ jobs:
       - name: Install isolated test Chromium
         run: npx playwright install --with-deps chromium
       - name: Allow sandbox user namespaces for the exact isolated Chromium binary
-        run: node scripts/ci-chromium-sandbox.mjs install
+        run: node scripts/ci-chromium-sandbox.ts install
       - name: Real compact MCP input, references and replay correctness
         run: npm run test:mcp
       - name: Scoped MCP paired business-outcome smoke (one tab, no timing threshold or model)
         run: npm run bench:scoped -- 1
       - name: Paired MCP performance fixture smoke (no timing threshold or paid model)
         run: |
-          node scripts/benchmark-mcp-baseline.mjs ci-playwright 1 0 batched playwright
-          node scripts/benchmark-mcp-baseline.mjs ci-compact 1 0 batched compact
+          node scripts/benchmark-mcp-baseline.ts ci-playwright 1 0 batched playwright
+          node scripts/benchmark-mcp-baseline.ts ci-compact 1 0 batched compact
       - name: Workflow business-outcome and false-success fixture (no model calls)
         run: npm run bench:workflow -- 1
       - name: Isolated pinned Python SDK for recipe fixtures
@@ -108,7 +108,7 @@ jobs:
           npm run test:webgl
       - name: Remove owned temporary Chromium AppArmor profile
         if: always()
-        run: node scripts/ci-chromium-sandbox.mjs remove
+        run: node scripts/ci-chromium-sandbox.ts remove
 
   linux:
     needs: javascript
@@ -172,7 +172,7 @@ jobs:
           docker build -f Dockerfile.gpu-dummy --target gpu-live-display -t browserpane-gpu-dummy:live-check .
           tail_evidence_dir=$(mktemp -d)
           docker build -f Dockerfile.gpu-dummy --target vulkan-tail-evidence --output "type=local,dest=$tail_evidence_dir" .
-          node scripts/check-gpu-tail-wire.mjs "$tail_evidence_dir/tail-wire.bin"
+          node scripts/check-gpu-tail-wire.ts "$tail_evidence_dir/tail-wire.bin"
           test "$(docker image inspect browserpane-gpu-dummy:driver --format '{{.Architecture}}')" = "$ARCHITECTURE"
           python3 scripts/check-gpu-dummy.py --software-image browserpane-gpu-dummy:fixture --gpu-image browserpane-gpu-dummy:driver
       - name: Build the actual browser image natively
@@ -186,12 +186,12 @@ jobs:
           docker run --rm -i --label io.browserpane.test=decode-package-check \
             --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
             --pids-limit 32 --memory 192m --entrypoint node \
-            browserpane-hermes:decode-package-check --input-type=module \
-            < scripts/check-gpu-decode-package.mjs
+            browserpane-hermes:decode-package-check --input-type=module-typescript \
+            < scripts/check-gpu-decode-package.ts
       - name: Real MCP, downloads and persistent profile across restart/recreate
         run: npm run test:runtime
       - name: Explicit legacy MCP fallback and profile compatibility
-        run: node scripts/test-runtime.mjs browserpane-hermes:test playwright
+        run: node scripts/test-runtime.ts browserpane-hermes:test playwright
       - name: Build lean Hermes image natively
         run: docker build --tag browserpane-hermes-agent:test ./hermes
       - name: Assert both image architectures match the native runner
@@ -201,7 +201,7 @@ jobs:
       - name: Real Hermes gateway/MCP and persistence, no paid model
         run: python3 hermes/check-container.py --image browserpane-hermes-agent:test
       - name: Actual three-service Compose ingress and shared Hermes MCP
-        run: node scripts/test-compose.mjs browserpane-hermes:test browserpane-hermes-agent:test
+        run: node scripts/test-compose.ts browserpane-hermes:test browserpane-hermes-agent:test
       - name: Install isolated test Chromium
         if: matrix.architecture == 'amd64'
         run: npx playwright install --with-deps chromium
@@ -210,7 +210,7 @@ jobs:
         run: |
           BPANE_TEST_BROWSER_PATH="$(node --input-type=module -e "import {chromium} from 'playwright';process.stdout.write(chromium.executablePath())")"
           export BPANE_TEST_BROWSER_PATH
-          BPANE_CAPTURE_TIMINGS=1 node scripts/test-viewer.mjs browserpane-hermes:test
+          BPANE_CAPTURE_TIMINGS=1 node scripts/test-viewer.ts browserpane-hermes:test
       - name: Synthetic failure/checkpoint reports
         if: always() && matrix.architecture == 'amd64'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

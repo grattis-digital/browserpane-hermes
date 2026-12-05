@@ -10,7 +10,7 @@ import time
 class PilotTrials:
     def __init__(self, owner, agent, metrics):
         self.owner, self.agent, self.metrics = owner, agent, metrics
-        self.source = (owner.code / "cdp.mjs").read_text() + "\n" + (owner.code / "probe.mjs").read_text()
+        self.source = (owner.code / "cdp.ts").read_text() + "\n" + (owner.code / "probe.ts").read_text()
         self.previous = set()
 
     def control(self, op=None, **args):
@@ -21,7 +21,7 @@ class PilotTrials:
         return json.loads(self.owner.execute("fixture", *request, address))
 
     def probe(self, mode="inspect"):
-        return json.loads(self.owner.execute("browser", "node", "--input-type=module", "-", mode, input=self.source))
+        return json.loads(self.owner.execute("browser", "node", "--input-type=module-typescript", "-", mode, input=self.source))
 
     def verify(self, period, rows, result):
         assert result.get("verified") is True, result

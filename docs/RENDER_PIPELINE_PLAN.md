@@ -86,7 +86,7 @@ runs because logging and pixel oracles have overhead.
 
 ## Instrumentation added in this increment
 
-`scripts/viewer-pipeline-metrics.mjs` records **real-client** counter deltas at
+`scripts/viewer-pipeline-metrics.ts` records **real-client** counter deltas at
 the existing scroll-integrity checkpoints: payload bytes, batches, Fill/QOI/Zstd,
 cache reuse/misses, scroll copies/savings/exposed/interior repairs, snapshot
 headers and video counters. New sessions and counter resets are explicit; cold
@@ -102,8 +102,8 @@ overhead, so neither elapsed time nor bytes per batch is advertised as latency/F
 Run locally with fresh labelled resources and loopback-only ports:
 
 ```sh
-node --test test/viewer-pipeline-metrics.test.mjs
-BPANE_CAPTURE_TIMINGS=1 node scripts/test-viewer.mjs browserpane-hermes:YOUR_BUILT_IMAGE
+node --test test/viewer-pipeline-metrics.test.ts
+BPANE_CAPTURE_TIMINGS=1 node scripts/test-viewer.ts browserpane-hermes:YOUR_BUILT_IMAGE
 ```
 
 This currently validates the CPU/X11 bundle and a fresh local Chrome viewer.

@@ -30,8 +30,10 @@ COPY scripts/playwright-patch scripts/playwright-patch
 RUN npm ci
 COPY --from=source-fetcher /source/upstream/code/web/bpane-client/js upstream/code/web/bpane-client/js
 COPY --from=source-fetcher /source/upstream/code/integrations/mcp-bridge/src/playwright-mcp-runtime.ts upstream/code/integrations/mcp-bridge/src/playwright-mcp-runtime.ts
-COPY scripts/build.mjs scripts/build.mjs
+COPY tsconfig.json ./
+COPY scripts/build.ts scripts/build-server-hooks.ts scripts/
 COPY client client
+COPY server server
 RUN npm run build && npm prune --omit=dev
 
 FROM node:22-bookworm-slim AS runtime-base
@@ -63,7 +65,8 @@ COPY runtime/chromium-policy.json /etc/chromium/policies/managed/browserpane-her
 COPY runtime/wireplumber-headless.lua /etc/wireplumber/bluetooth.lua.d/51-headless.lua
 COPY runtime/start.sh runtime/healthcheck.sh runtime/watch-x11.sh runtime/watch-gpu.sh runtime/watch-memory.sh /app/runtime/
 COPY runtime/chromium-wrapper.sh /usr/local/bin/chromium
-COPY server server
+# TypeScript is compiled in web-builder; the runtime executes plain JavaScript.
+COPY --from=web-builder /app/build/server server
 COPY scripts/playwright-patch scripts/playwright-patch
 COPY LICENSE UPSTREAM.md /app/
 COPY --from=source-builder /source/source.tar.gz /app/source.tar.gz

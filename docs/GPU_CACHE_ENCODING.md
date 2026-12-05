@@ -115,7 +115,7 @@ python3 scripts/test-vulkan-tail-results.py
 docker build -f Dockerfile.gpu-dummy --target vulkan-check -t browserpane-vulkan:check .
 tail_evidence_dir=$(mktemp -d)
 docker build -f Dockerfile.gpu-dummy --target vulkan-tail-evidence --output "type=local,dest=$tail_evidence_dir" .
-node scripts/check-gpu-tail-wire.mjs "$tail_evidence_dir/tail-wire.bin"
+node scripts/check-gpu-tail-wire.ts "$tail_evidence_dir/tail-wire.bin"
 ```
 
 The build runs software Vulkan with Khronos validation; that proves correctness,

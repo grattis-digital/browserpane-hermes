@@ -109,7 +109,7 @@ Verify binary provenance and the new trace marker before comparing behavior.
 
 ```sh
 python3 -m unittest discover -s native/chromium-damage -p 'test_*.py' -v
-node --test test/native-damage-summary.test.mjs
+node --test test/native-damage-summary.test.ts
 chromium_damage_test_dir=$(mktemp -d /tmp/bph-chromium-policy.XXXXXXXX)
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic \
   -Inative/chromium-damage/overlay \

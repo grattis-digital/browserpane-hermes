@@ -109,7 +109,7 @@ npm run build             # Includes strict enhancement TypeScript checks
 npm test                 # Deterministic queues, lifecycle, fallback and scope guards
 npm run test:client       # Upstream renderer and damage-notification regressions
 npm run test:enhancement  # Also requires local Chrome with real hardware WebGPU
-node scripts/audit-upstream.mjs
+node scripts/audit-upstream.ts
 ```
 
 The browser check runs both models sequentially in one disposable browser and
@@ -129,7 +129,7 @@ deterministic tests and type checks without requiring hardware or adding model
 pacing delays.
 
 For a labelled synthetic Original/Balanced/Quality PNG, set `BPANE_UPSCALE_PROOF_PATH` to an owned
-scratch destination when running `scripts/check-smart-upscale.mjs`. Screenshots
+scratch destination when running `scripts/check-smart-upscale.ts`. Screenshots
 and raw benchmark output are not tracked. The separate container-backed display
 suite requires its disposable pipeline-viewer fixture; this local check does
 not substitute for live deployment/capture qualification.

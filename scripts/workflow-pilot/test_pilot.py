@@ -108,7 +108,7 @@ class StressDriverTests(unittest.TestCase):
         PilotAgent(owner, "stress")
         owner.owned.assert_called_once_with("container", "owned-browser")
         command = spawn.call_args.args[0]
-        self.assertEqual(command[:7], ["docker", "exec", "-i", "owned-browser", "node", "--input-type=module", "-e"])
+        self.assertEqual(command[:7], ["docker", "exec", "-i", "owned-browser", "node", "--input-type=module-typescript", "-e"])
         self.assertIn("await new PilotStress().serve();", command[7])
         self.assertNotIn("owned-hermes", command)
 

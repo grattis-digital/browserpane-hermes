@@ -93,15 +93,15 @@ intentional bounded execution contract, not a limit to remove for long workflows
 Non-final stages require a postcondition; workflow completion needs an additional
 business-level verifier, including for the final stage.
 
-The [request ledger](../server/compact/request-ledger.mjs) retains at most 64
+The [request ledger](../server/compact/request-ledger.ts) retains at most 64
 outcomes in memory per MCP session. It protects duplicate requests within that
 contract. It is not persistent cross-restart idempotency. Saved leases, refs,
 view/state handles, tab identifiers, and request numbers are not reusable
 workflow selectors.
 
-The [HTTP server](../server/compact/http-session.mjs) advertises tools only.
+The [HTTP server](../server/compact/http-session.ts) advertises tools only.
 There is no workflow registry, durable run API, resource/prompt surface, or MCP
-Tasks implementation there. [Timing instrumentation](../server/compact/metrics.mjs)
+Tasks implementation there. [Timing instrumentation](../server/compact/metrics.ts)
 is deliberately content-free; it cannot establish what a business task achieved.
 
 ## 2. Market comparison: patterns worth adopting

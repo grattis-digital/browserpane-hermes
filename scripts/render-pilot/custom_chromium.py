@@ -25,5 +25,5 @@ class CustomChromium:
         if owner.custom_chromium is None:
             return None
         import json
-        return json.loads(owner.execute("node", "/pilot/custom-chromium-check.mjs",
+        return json.loads(owner.execute("node", "/pilot/custom-chromium-check.ts",
             owner.token, json.dumps(owner.custom_chromium), timeout=30))

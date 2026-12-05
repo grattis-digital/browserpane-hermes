@@ -312,7 +312,7 @@ and load them onto it. Build browser, gateway, client and display from the
    ```sh
    docker compose stop hermes browserpane
    docker compose -f compose.yaml -f compose.gpu.yaml up -d
-   docker compose -f compose.yaml -f compose.gpu.yaml exec browserpane node server/check-gpu.mjs
+   docker compose -f compose.yaml -f compose.gpu.yaml exec browserpane node server/check-gpu.js
    docker compose -f compose.yaml -f compose.gpu.yaml ps
    ```
 

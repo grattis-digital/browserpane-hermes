@@ -139,7 +139,7 @@ BPANE_PIPELINE_IMAGE=browserpane-hermes:YOUR_IMAGE \
   BPANE_EXPERIMENTAL_DAMAGE_READBACK=1 BPANE_CAPTURE_TIMINGS=1 \
   BPANE_CDP_SCROLL_SNAP_CSS_PX=0 BPANE_SCROLL_COPY_QUANTUM_PX=0 \
   bash scripts/start-pipeline-probe.sh
-node scripts/check-scroll-integrity.mjs damage-unsnapped
+node scripts/check-scroll-integrity.ts damage-unsnapped
 ```
 
 Keep feature-off controls and diagnostic runs separate from clean latency samples.

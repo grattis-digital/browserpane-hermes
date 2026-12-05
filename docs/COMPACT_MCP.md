@@ -412,7 +412,7 @@ It also runs a two-stage semantic flow through a real DOM transition, checks the
 exact three-input result, proves request replay adds no input, and proves an
 ambiguous role/name target causes no input.
 
-`scripts/benchmark-mcp-baseline.mjs` uses fresh sandboxed Chromium 146, synthetic
+`scripts/benchmark-mcp-baseline.ts` uses fresh sandboxed Chromium 146, synthetic
 loopback content, actual MCP HTTP, identical state/event oracles, and no paid
 model calls. See the [benchmark results and tradeoffs](benchmarks/README.md) for
 raw samples, warmups, median/p95, exact schema and result bytes, and an explicitly

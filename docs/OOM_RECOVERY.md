@@ -45,7 +45,7 @@ Repeated memory-heavy workloads can still cause repeated restarts.
 The explicit, finite local fault-injection check is:
 
 ```sh
-node scripts/check-oom-recovery.mjs --induce-oom YOUR_LOCAL_BROWSER_IMAGE
+node scripts/check-oom-recovery.ts --induce-oom YOUR_LOCAL_BROWSER_IMAGE
 ```
 
 Use a Linux Docker engine with cgroup v2 and sufficient host headroom. This creates

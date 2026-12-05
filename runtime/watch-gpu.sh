@@ -3,6 +3,6 @@
 set -euo pipefail
 failures=0
 while sleep 5; do
-  if node /app/server/check-gpu.mjs; then failures=0; else failures=$((failures + 1)); fi
+  if node /app/server/check-gpu.js; then failures=0; else failures=$((failures + 1)); fi
   [ "$failures" -lt 3 ] || exit 1
 done

@@ -82,7 +82,7 @@ docker run --rm -i --label io.browserpane.test=decode-package-check \
   --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   --pids-limit 32 --memory 192m --entrypoint node \
   browserpane-hermes-browser:gpu-decode-candidate --input-type=module \
-  < scripts/check-gpu-decode-package.mjs
+  < scripts/check-gpu-decode-package.ts
 ```
 
 It checks installed package versions, dynamic libraries, source inclusion and

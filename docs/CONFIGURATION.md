@@ -46,7 +46,7 @@ a captured scope. See [progressive capture](COMPACT_MCP.md#progressive-capture-f
 
 `npm ci` installs the pinned, hash-verified Playwright snapshot extension; Docker
 includes the same install hook. If installing with lifecycle scripts disabled,
-explicitly run `node scripts/playwright-patch/apply.mjs` before starting the server.
+explicitly run `node scripts/playwright-patch/apply.ts` before starting the server.
 `npm run check:playwright` checks all four patched files. Dependency drift requires
 requalification, not bypassing the hash check.
 

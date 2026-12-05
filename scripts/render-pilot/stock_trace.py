@@ -37,7 +37,7 @@ class StockTrace:
         path = self.owner.code.parent / ("stock-gpu-" + self.owner.token + "-" + str(self.number) + ".stderr")
         self.errors = path.open("xb")
         self.process = subprocess.Popen(["docker", "exec", "-i", self.owner.containers["browser"],
-            "node", "/pilot/stock-gpu-trace.mjs", self.owner.token, str(self.number)],
+            "node", "/pilot/stock-gpu-trace.ts", self.owner.token, str(self.number)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errors)
         result = self._line(20)
         assert result["ready"] is True and result["number"] == self.number

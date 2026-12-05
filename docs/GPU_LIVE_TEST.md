@@ -211,7 +211,7 @@ with a finite deadline, never by changing the running browser. The fixture can
 then be checked with one disposable local browser:
 
 ```sh
-node scripts/check-gpu-video-playback.mjs /path/to/synthetic-probe.h264
+node scripts/check-gpu-video-playback.ts /path/to/synthetic-probe.h264
 ```
 
 This checks actual WebCodecs decode, crop dimensions, decoded colour tolerance,

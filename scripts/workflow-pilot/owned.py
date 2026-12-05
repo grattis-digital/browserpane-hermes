@@ -79,7 +79,7 @@ class OwnedPilot:
         assert self.docker("wait", seed) == "0"
         self.create("fixture", self.images["browser"], ["--network", self.network,
             "--memory=128m", "--pids-limit=64", "--cpu-shares=128", "--init", "--no-healthcheck", "--entrypoint=node",
-            "--mount", f"type=bind,src={self.code},dst=/pilot,readonly"], ["/pilot/fixture.mjs"])
+            "--mount", f"type=bind,src={self.code},dst=/pilot,readonly"], ["/pilot/fixture.ts"])
         self.execute("fixture", "curl", "--retry", "5", "--retry-connrefused", "--retry-delay", "1",
                      "-fsS", "--max-time", "5", "http://127.0.0.1:9130/" + self.token + "/report")
         self.create("display", self.images["display"], ["--network=none", "--ipc=shareable", "--shm-size=512m",

@@ -14,7 +14,7 @@ bundle only need Git and Docker Compose: Docker prepares the pinned source.
 npm ci
 npm audit --omit=dev --audit-level=high
 sh scripts/fetch-upstream.sh
-node scripts/audit-upstream.mjs
+node scripts/audit-upstream.ts
 npm test
 npm run test:client
 npm run build
@@ -44,12 +44,12 @@ export BPANE_TEST_BROWSER_PATH="$(node --input-type=module -e "import {chromium}
 npm run test:webgl
 docker build --tag browserpane-hermes:test .
 npm run test:runtime
-node scripts/test-runtime.mjs browserpane-hermes:test playwright
+node scripts/test-runtime.ts browserpane-hermes:test playwright
 npm run test:mcp
-node scripts/test-viewer.mjs browserpane-hermes:test
+node scripts/test-viewer.ts browserpane-hermes:test
 docker build --tag browserpane-hermes-agent:test ./hermes
 python3 hermes/check-container.py --image browserpane-hermes-agent:test
-node scripts/test-compose.mjs browserpane-hermes:test browserpane-hermes-agent:test
+node scripts/test-compose.ts browserpane-hermes:test browserpane-hermes-agent:test
 ```
 
 `test:webgl` starts its own browser/profile and checks real WebGL pixels, texture
@@ -65,7 +65,7 @@ two fresh named volumes. It checks health and internal listener policy, shared
 viewer bootstrap, actual MCP downloads/console isolation, and restored
 tab/cookie/localStorage/shared files after disconnect, restart and container
 recreation. It does not accept an existing container or profile path. Helpers
-`verify-profile.mjs` and `verify-mcp-downloads.mjs` are launcher internals, not
+`verify-profile.ts` and `verify-mcp-downloads.ts` are launcher internals, not
 commands for diagnosing a live deployment. Cleanup verifies exact IDs and labels
 before removing only these test resources. Interrupted/killed jobs may leave
 labelled test resources; inspect them before deliberate cleanup, never run a
@@ -80,10 +80,10 @@ For latency and context-size evidence, run the same synthetic workflow through
 both separate-process MCP backends (samples and warmups are explicit):
 
 ```sh
-node scripts/benchmark-mcp-baseline.mjs playwright-separate 12 2 separate playwright
-node scripts/benchmark-mcp-baseline.mjs playwright-batched 12 2 batched playwright
-node scripts/benchmark-mcp-baseline.mjs compact-separate 12 2 separate compact
-node scripts/benchmark-mcp-baseline.mjs compact-batched 12 2 batched compact
+node scripts/benchmark-mcp-baseline.ts playwright-separate 12 2 separate playwright
+node scripts/benchmark-mcp-baseline.ts playwright-batched 12 2 batched playwright
+node scripts/benchmark-mcp-baseline.ts compact-separate 12 2 separate compact
+node scripts/benchmark-mcp-baseline.ts compact-batched 12 2 batched compact
 ```
 
 Do not run competing builds during performance samples. All-row observation
@@ -91,7 +91,7 @@ includes every pagination response; targeted table summaries are measured
 separately. Reports contain exact bytes and a labelled chars/4 token heuristic,
 not billed-token counts or Pi hardware results. See [Pane MCP v1](docs/COMPACT_MCP.md).
 
-`test-viewer.mjs` owns a separate tmpfs-only container and fixed loopback ports
+`test-viewer.ts` owns a separate tmpfs-only container and fixed loopback ports
 18090/TCP and 24433/UDP. It refuses an existing `browserpane-pipeline-viewer`
 container. It checks complete settled RGBA against direct X11 capture, including
 scroll reversals, cache loss, decode faults and actual display geometry. Retained
@@ -116,7 +116,7 @@ deterministic fake MCP service. It verifies discovery/tool exclusions and
 persistence without provider keys or paid model calls. MCP exclusions are a
 usability guard, not a security boundary.
 
-`test-compose.mjs` separately checks the actual three-service Compose bundle with
+`test-compose.ts` separately checks the actual three-service Compose bundle with
 unique project/token-labelled resources and dynamic loopback ports. It trusts the
 disposable Caddy root only inside its Node TLS request, not in your host/browser
 trust store; it checks protected routes, bootstrap, private listeners and real

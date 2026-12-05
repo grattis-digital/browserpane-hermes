@@ -16,7 +16,7 @@ managed policies and Playwright MCP resolver. The host startup script additional
 gets the private-listener patch. Tracked `runtime/host-runtime.env` retains the
 upstream capture/audio/codec values; single-browser display, startup URL and logging
 are explicit Compose overrides.
-`scripts/build.mjs` bundles the patched client with no transport substitution.
+`scripts/build.ts` bundles the patched client with no transport substitution.
 The audio worklet is copied unchanged alongside the bundle.
 
 The gateway uses its existing static_single runtime and in-memory state. Its
