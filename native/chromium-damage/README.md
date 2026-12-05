@@ -116,7 +116,13 @@ c++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic \
   native/chromium-damage/tests/surface-damage-test.cc \
   -o "$chromium_damage_test_dir/policy-test"
 "$chromium_damage_test_dir/policy-test"
+docker build -f native/chromium-damage/xdamage-observer/Dockerfile .
 ```
+
+The last command builds the diagnostic XDamage observer, a small Rust program
+outside the Chromium tree, and checks it against a disposable software Xvfb.
+See [the harness notes](BUILD.md#test-harness-preparation) for its artifact and
+what that check does and does not qualify.
 
 Local checks passed:
 
@@ -177,7 +183,8 @@ of this local source checkpoint.
 Chromium originals and modifications retain Chromium's BSD-style terms and
 notices; [LICENSE.chromium](LICENSE.chromium) is copied from the exact pin.
 The new policy header and its standalone C++ test are BSD-3-Clause under
-[LICENSE.policy](LICENSE.policy). This narrow dependency contribution does not
+[LICENSE.policy](LICENSE.policy). The XDamage observer keeps the BSD-3-Clause
+identifier its original C source carried. This narrow dependency contribution does not
 change the BrowserPane derivative's root AGPL-3.0 license or other dependencies'
 licenses. Preserve the full dependency notices when distributing a custom build.
 

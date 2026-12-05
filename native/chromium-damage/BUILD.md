@@ -136,9 +136,33 @@ flags. The enabled trace must show selective EGL swaps; silently ignoring an
 unknown feature is a failure. See [pilot setup](../../scripts/render-pilot/README.md).
 
 A bounded native XDamage observer collects geometry without reading pixels.
-It cross-compiles with the pinned Clang/sysroot and passed a disposable local
-CPU/X11 check: three marker updates yielded three damage events. This qualifies
-the observer only, not the custom Chromium, Raspberry Pi or a performance gain.
+It is the standalone Rust crate in [xdamage-observer](xdamage-observer), with no
+third-party crates; it calls libX11 and libXdamage through hand-declared FFI and
+is not compiled inside the Chromium tree. Build and check it from the repository
+root, then take `bph-xdamage-observer` from the output directory for the custom
+package's `/opt/browserpane-chromium/`:
+
+```sh
+observer_dir=$(mktemp -d /tmp/bph-xdamage-observer.XXXXXXXX)
+docker build -f native/chromium-damage/xdamage-observer/Dockerfile \
+  --target artifacts --output "type=local,dest=$observer_dir" .
+```
+
+The build runs rustfmt, unit tests, Clippy and rustdoc, then starts a disposable
+software Xvfb: bad token/display arguments must abort, and three synthetic root
+repaints must yield exactly three expected rectangles. The binary targets the
+build platform (run it on ARM64 for the Pi), links `libX11.so.6`,
+`libXdamage.so.1` and `libgcc_s.so.1`, and as built on Debian bookworm needs
+glibc 2.34 or newer in the runtime image.
+
+This observer replaced an earlier C program that was cross-compiled with the
+pinned Clang/sysroot by the private package recipe; update that recipe to copy
+the Rust binary instead. Attached to one Xvfb with the same synthetic stimulus,
+both emitted identical records apart from the timing-dependent `ms` values, and
+they exited with the same status on the refusal, deadline, lost-reader and
+lost-server paths. Assertion text on stderr differs. This qualifies
+the observer only, in software: not the custom Chromium, Raspberry Pi or a
+performance gain, and the Rust binary has not run inside a custom package.
 It is enabled only for custom diagnostic runs, never clean latency runs.
 All 314 repository Node tests and 15 render-pilot Python tests pass locally;
 hosted CI has not run. No custom browser has been installed on the live Pi.

@@ -1,0 +1,19 @@
+[package]
+name = "bph-xdamage-observer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "BSD-3-Clause"
+description = "Disposable XDamage geometry observer for the custom Chromium diagnostic, never a pixel reader"
+repository = "https://github.com/grattis-digital/browserpane-hermes"
+publish = false
+
+[profile.release]
+lto = true
+panic = "abort"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
