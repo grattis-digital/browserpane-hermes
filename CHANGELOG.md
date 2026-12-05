@@ -23,6 +23,10 @@ lossy network or on Raspberry Pi hardware.
 - Gateway (patch 0037): large payloads are shared between viewers instead of
   copied and decoded per viewer; a disconnected viewer's egress ends at once;
   a vanished viewer's held keys and buttons are released on the shared session.
+- Dependencies: `@modelcontextprotocol/sdk` 1.30.0 to 1.32.2 and `ws` 8.21.3 to
+  8.23.1, plus in-range lockfile updates of their transitive packages, for
+  published advisories; the production `npm audit` gate passes again. The
+  development-only `vitest` 3 advisories need a major upgrade and remain.
 - Compact MCP: recovers when Chromium is relaunched in place by restarting only
   the engine; a dialog closed elsewhere no longer poisons its tab; renderer
   calls are bounded so a hung tab cannot hold the engine; crashed tabs are

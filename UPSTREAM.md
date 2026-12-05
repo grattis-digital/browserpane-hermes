@@ -59,7 +59,7 @@ Corresponding source is served on the private LAN at `/browser/source`.
 
 The compact MCP experiment adds original wrapper code under `server/compact/`.
 It directly pins `playwright-core@1.59.0-alpha-1771104257000` (Apache-2.0) and
-`@modelcontextprotocol/sdk@1.30.0` (MIT), while keeping
+`@modelcontextprotocol/sdk@1.32.2` (MIT), while keeping
 `@playwright/mcp@0.0.68` selectable for compatibility. The private accessibility
 adapter uses the same pinned Playwright implementation. The scoped-observation
 follow-up applies an original four-file dependency extension from

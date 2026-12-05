@@ -55,7 +55,7 @@ export class McpBaselineSession {
     assert.equal(require('@playwright/mcp/package.json').version, '0.0.68', 'Requalify the benchmark when updating MCP');
     const manifest: { version?: unknown } = JSON.parse(await readFile(new URL('../node_modules/@modelcontextprotocol/sdk/package.json', import.meta.url), 'utf8'));
     const sdk = manifest.version;
-    assert.equal(sdk, '1.30.0', 'Requalify the benchmark when updating the MCP client SDK');
+    assert.equal(sdk, '1.32.2', 'Requalify the benchmark when updating the MCP client SDK');
     // start() and restart() establish #temporary before calling #launch().
     const profile = join(this.#temporary!, 'profile'), output = join(this.#temporaryReal, 'artifacts');
     const args = ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--disable-background-networking'];
