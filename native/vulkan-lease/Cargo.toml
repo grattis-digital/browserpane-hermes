@@ -1,0 +1,42 @@
+[package]
+name = "bpane-vulkan-lease"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "AGPL-3.0-only"
+description = "Default-off Vulkan compute consumer for BrowserPane GPU frame leases"
+repository = "https://github.com/grattis-digital/browserpane-hermes"
+readme = "README.md"
+publish = false
+
+[lib]
+name = "bpane_vulkan_lease"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vulkan-probe"
+path = "src/main.rs"
+
+# Plain `main`, like the C watch-test: it forks workers and must stay
+# single-threaded, which the libtest harness is not.
+[[test]]
+name = "watch"
+path = "tests/watch.rs"
+harness = false
+
+[dependencies]
+ash = { version = "=0.38.0", default-features = false, features = ["linked", "std"] }
+bpane-gpu-clients = { path = "../gpu-dummy/clients" }
+libc = "=0.2.191"
+
+# `REQUIRE` failures exit with status 1; a failed lease-client assertion
+# still aborts like the C `assert` did.
+[profile.release]
+panic = "abort"
+lto = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

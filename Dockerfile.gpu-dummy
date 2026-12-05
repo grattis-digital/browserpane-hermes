@@ -43,6 +43,26 @@ COPY native/gpu-dummy/clients ./
 RUN cargo fmt --check && cargo test --locked && cargo clippy --locked --all-targets -- -D warnings \
     && cargo build --locked --release
 
+# Default-off Vulkan consumer (installed as bpane-vulkan-probe). It links the
+# client library above by path, so both crates keep their repository layout.
+FROM client-build AS vulkan-client-build
+RUN apt-get update && apt-get install -y --no-install-recommends libvulkan-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /clients/vulkan-lease
+COPY native/vulkan-lease/Cargo.toml native/vulkan-lease/Cargo.lock ./
+COPY native/vulkan-lease/src ./src
+COPY native/vulkan-lease/tests ./tests
+RUN cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings \
+    && cargo test --locked --no-run && cargo build --locked --release
+# The fence policy and watchdog tests (formerly fence-test and watch-test)
+# keep their own outer limits; each must report its pass line.
+RUN timeout 5 cargo test --locked --lib -- --exact pipeline::fence::tests::fence_policy --nocapture \
+      > /tmp/fence-test.log 2>&1; status=$?; cat /tmp/fence-test.log; test "$status" -eq 0 \
+    && grep -q "exact result propagation passed" /tmp/fence-test.log
+RUN timeout 15 cargo test --locked --test watch > /tmp/watch-test.log 2>&1; status=$?; \
+    cat /tmp/watch-test.log; test "$status" -eq 0 && grep -q "stale socket passed" /tmp/watch-test.log
+RUN cargo test --locked --lib
+
 FROM debian:trixie-slim@sha256:d7e12182ce18b85b93007c1dedf31f2d29e01ccf3182cc4017c709b6259bc132 AS abi-build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential pkg-config xserver-xorg-dev libdrm-dev libepoxy-dev libgbm-dev libxcb1-dev \
@@ -107,23 +127,15 @@ COPY --from=abi-build /build/compare-probe /bpane-compare-probe
 # component target; the normal display image does not gain a Vulkan dependency.
 FROM abi-build AS vulkan-build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libvulkan-dev libxcb-damage0-dev glslang-tools spirv-tools mesa-vulkan-drivers vulkan-validationlayers \
+    libvulkan1 glslang-tools spirv-tools mesa-vulkan-drivers vulkan-validationlayers \
     && rm -rf /var/lib/apt/lists/*
-COPY native/vulkan-lease /build/vulkan
-# Lease client sources still linked by the C consumer below.
-COPY native/gpu-dummy/tests /build/lease
-RUN cc -std=c11 -O2 -Wall -Wextra -Werror -Iabi -Ilease -Ivulkan \
-      vulkan/fence.c vulkan/tests/fence-test.c -o fence-test && timeout 5 ./fence-test
-RUN cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Ivulkan \
-      vulkan/live-watch.c vulkan/tests/watch-test.c -o watch-test && timeout 15 ./watch-test
+COPY native/vulkan-lease/shaders /build/vulkan/shaders
 RUN mkdir -p /usr/share/bpane-vulkan && for shader in vulkan/shaders/*.comp; do \
       name=$(basename "$shader" .comp); \
       glslangValidator -V --target-env vulkan1.2 "$shader" -o "/usr/share/bpane-vulkan/$name.spv" \
       && spirv-val --target-env vulkan1.2 "/usr/share/bpane-vulkan/$name.spv" || exit 1; \
     done
-RUN cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Iabi -Ilease vulkan/*.c \
-      lease/compare-kernel.c lease/lease-client.c lease/lease-import.c lease/lease-diff.c \
-      $(pkg-config --cflags --libs vulkan xcb xcb-damage x11 xrandr gbm libdrm epoxy) -lm -pthread -o vulkan-probe
+COPY --from=vulkan-client-build /clients/vulkan-lease/target/release/vulkan-probe /build/vulkan-probe
 # Software waits have a separate bounded allowance; outer job limits stay fixed.
 RUN timeout 110 ./vulkan-probe --software --validate
 RUN timeout 180 ./vulkan-probe --software --validate --audit > /build/vulkan-audit-software.json
@@ -132,7 +144,7 @@ RUN timeout 180 ./vulkan-probe --software --validate --tail-export > /build/vulk
 FROM gpu-check AS vulkan-check
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libvulkan1 libxcb-damage0 mesa-vulkan-drivers vulkan-validationlayers && rm -rf /var/lib/apt/lists/*
+    libvulkan1 mesa-vulkan-drivers vulkan-validationlayers && rm -rf /var/lib/apt/lists/*
 COPY --from=vulkan-build /build/vulkan-probe /usr/local/bin/bpane-vulkan-probe
 COPY --from=vulkan-build /usr/share/bpane-vulkan /usr/share/bpane-vulkan
 USER 10000:10000

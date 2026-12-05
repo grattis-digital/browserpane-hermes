@@ -82,6 +82,7 @@ fn resize(width: u32, height: u32) {
 }
 
 fn main() {
+    bpane_gpu_clients::process::restore_default_sigpipe();
     let gpu = LeaseGpu::open();
     let kernels = compare_init(gpu.gl());
     let connection = LeaseConnection::connect();

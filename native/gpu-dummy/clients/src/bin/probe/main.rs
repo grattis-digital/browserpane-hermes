@@ -97,6 +97,7 @@ fn reject_size(display: &XDisplay, root: xlib::Window, width: c_int, height: c_i
 }
 
 fn main() {
+    bpane_gpu_clients::process::restore_default_sigpipe();
     let display = XDisplay::open();
     assert!(display.is_some(), "dpy");
     let display = display.expect("checked above");

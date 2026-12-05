@@ -33,6 +33,10 @@ path = "src/bin/compare_probe.rs"
 name = "video-cadence-probe"
 path = "src/bin/video_cadence_probe.rs"
 
+[[example]]
+name = "xcb-damage-check"
+path = "examples/xcb_damage_check.rs"
+
 [dependencies]
 libc = "=0.2.191"
 x11 = { version = "=2.21.0", features = ["xlib", "xrandr"] }

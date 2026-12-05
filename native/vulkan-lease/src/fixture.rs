@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The synthetic frame pair: its CPU definition, its X11 construction on the
+//! leased display and the full-image check of a leased frame.
+
+use bpane_gpu_clients::gles::Gles;
+use bpane_gpu_clients::lease::{LeaseFrame, read_frame_rgba};
+use bpane_gpu_clients::painter::RootPainter;
+
+use crate::{require, require_never};
+
+fn original_color(x: u32, y: u32) -> u32 {
+    let mut color = 0x123456;
+    if y % 37 < 17 {
+        color = 0x315779;
+    }
+    if x % 83 < 11 {
+        color = 0x84a2c6;
+    }
+    if y < 48 {
+        color = 0x223344;
+    }
+    color
+}
+
+fn in_patch(x: u32, y: u32) -> bool {
+    (128..192).contains(&x) && (128..192).contains(&y)
+}
+
+fn noise(x: u32, y: u32, width: u32) -> u32 {
+    let mut v = x.wrapping_add(y.wrapping_mul(width));
+    v ^= v >> 16;
+    v = v.wrapping_mul(0x7feb_352d);
+    v ^= v >> 15;
+    v = v.wrapping_mul(0x846c_a68b);
+    (v ^ (v >> 16)) & 0xff_ffff
+}
+
+/// The 0xRRGGBB color of one pixel of `scenario` (scenario 0 is the base frame).
+pub fn fixture_color(x: u32, y: u32, width: u32, height: u32, scenario: u32) -> u32 {
+    let color = original_color(x, y);
+    let last = x == width.wrapping_sub(1) && y == height.wrapping_sub(1);
+    match scenario {
+        0 => color,
+        1 if (4..28).contains(&x) && (8..32).contains(&y) => 0xabcdef,
+        2 => 0xfedcba,
+        3 if last => color ^ 1,
+        4 if y >= 48 => {
+            if (100..132).contains(&x) && (100..132).contains(&y) {
+                0xaccdef
+            } else if y + 13 < height {
+                original_color(x, y + 13)
+            } else {
+                0x365478
+            }
+        }
+        5 if in_patch(x, y) => original_color(x - 64, y),
+        6 if in_patch(x, y) => noise(x, y, width),
+        7 if in_patch(x, y) => ((x - 128) << 16) | ((y - 128) << 8) | (x + y - 256),
+        8 => 0xfedcba ^ u32::from(last),
+        1 | 3..=7 => color,
+        _ => require_never!("Unknown fixture"),
+    }
+}
+
+/// Draws `scenario` onto the root window: scenario 0 paints the base frame,
+/// the others modify it in place.
+pub fn fixture_x11(painter: &RootPainter<'_>, width: u32, height: u32, scenario: u32) {
+    match scenario {
+        0 => {
+            painter.paint(0x123456, 0, 0, width, height);
+            for y in (0..height).step_by(37) {
+                painter.paint(0x315779, 0, y, width, (height - y).min(17));
+            }
+            for x in (0..width).step_by(83) {
+                painter.paint(0x84a2c6, x, 0, (width - x).min(11), height);
+            }
+            painter.paint(0x223344, 0, 0, width, 48);
+        }
+        1 => painter.paint(0xabcdef, 4, 8, 24, 24),
+        2 => painter.paint(0xfedcba, 0, 0, width, height),
+        3 => painter.paint(
+            original_color(width - 1, height - 1) ^ 1,
+            width - 1,
+            height - 1,
+            1,
+            1,
+        ),
+        4 => {
+            // Keep header fixed, scroll by 13 (not a tile multiple), move an overlay.
+            painter.copy_area((0, 61), (0, 48), width as u16, (height - 61) as u16);
+            painter.paint(0x365478, 0, height - 13, width, 13);
+            painter.paint(0xaccdef, 100, 100, 32, 32);
+        }
+        5 => painter.copy_area((64, 128), (128, 128), 64, 64),
+        6 | 7 => {
+            // Synthetic fixture construction is outside candidate timing.
+            for y in 128..192 {
+                for x in 128..192 {
+                    painter.paint(fixture_color(x, y, width, height, scenario), x, y, 1, 1);
+                }
+            }
+        }
+        8 => {
+            painter.paint(0xfedcba, 0, 0, width, height);
+            painter.paint(0xfedcba ^ 1, width - 1, height - 1, 1, 1);
+        }
+        _ => require_never!("Unknown X11 fixture"),
+    }
+}
+
+/// Reads the whole leased frame back through GL and compares every pixel.
+pub fn frame_check(gl: &Gles, frame: &LeaseFrame, scenario: u32) {
+    let (width, height) = (frame.wire.width, frame.wire.height);
+    let pixels = read_frame_rgba(gl, frame);
+    for y in 0..height {
+        for x in 0..width {
+            let q = &pixels[((y * width + x) * 4) as usize..][..4];
+            let actual = (u32::from(q[0]) << 16) | (u32::from(q[1]) << 8) | u32::from(q[2]);
+            let expected = fixture_color(x, y, width, height, scenario);
+            if actual != expected {
+                eprintln!(
+                    "source mismatch scenario={scenario} x={x} y={y} actual={actual:06x} expected={expected:06x}"
+                );
+                require!(false);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "fixture_tests.rs"]
+mod tests;

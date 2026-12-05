@@ -53,7 +53,7 @@ Patch `0028-experimental-gpu-video.patch` adds stable/expiring CDP video-region
 hints, bounded GPU-worker H.264 output forwarding and screen-geometry validation
 for late viewer frames. It requires `0027` and the matching native Vulkan/V4L2
 worker, shaders and optional video Compose layer. The native conversion/encoder
-is in `native/vulkan-lease/video-*.c` and `shaders/video-nv12.comp`; no FFmpeg
+is in `native/vulkan-lease/src/video/` and `shaders/video-nv12.comp`; no FFmpeg
 screen-capture path is re-enabled. See the [video setup and verification
 boundaries](GPU_LIVE_TEST.md#optional-pi-4-hardware-video-regions).
 

@@ -181,9 +181,7 @@ fn run(painter: &RootPainter<'_>, stream: &mut UnixStream) -> Cadence {
 }
 
 fn main() {
-    // SAFETY: restores the default SIGPIPE action before any other thread or
-    // socket exists, so a vanished peer ends this probe as it ended the C one.
-    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    bpane_gpu_clients::process::restore_default_sigpipe();
     assert!(std::env::var("BPANE_GPU_VIDEO_TEST").is_ok_and(|value| value == "1"));
     // SAFETY: getuid has no preconditions and cannot fail.
     assert!(unsafe { libc::getuid() } == 10000);

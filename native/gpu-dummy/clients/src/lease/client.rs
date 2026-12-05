@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! `BPANE-GPU-LEASE` requests over a shared XCB connection.
 
-use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::os::fd::{FromRawFd, OwnedFd};
 
@@ -12,17 +11,7 @@ use crate::lease_wire::{LEASE_NAME, LEASE_VERSION, LeaseReply, OP_ACQUIRE, OP_RE
 
 use super::LeaseFrame;
 
-/// Process-global extension record; libxcb fills `global_id` under its own lock.
-struct ExtensionRecord(UnsafeCell<raw::XcbExtension>);
-
-// SAFETY: the record is only ever handed to libxcb, which serializes its one
-// write (`global_id`) with an internal global mutex; Rust never reads it.
-unsafe impl Sync for ExtensionRecord {}
-
-static EXTENSION: ExtensionRecord = ExtensionRecord(UnsafeCell::new(raw::XcbExtension {
-    name: LEASE_NAME.as_ptr(),
-    global_id: 0,
-}));
+static EXTENSION: raw::ExtensionRecord = raw::ExtensionRecord::new(LEASE_NAME);
 
 /// An XCB connection on which the lease extension is present.
 pub struct LeaseConnection {
@@ -60,14 +49,10 @@ impl LeaseConnection {
             connection.has_error().is_ok(),
             "connection && !xcb_connection_has_error(connection)"
         );
-        // SAFETY: the connection is live and `EXTENSION` is a static record
-        // with a NUL-terminated name; libxcb returns null or a reply it owns
-        // for the lifetime of the connection.
-        let present = unsafe {
-            let info = raw::xcb_get_extension_data(connection.get_raw_conn(), EXTENSION.0.get());
-            !info.is_null() && (*info).present != 0
-        };
-        assert!(present, "info && info->present");
+        assert!(
+            EXTENSION.query(&connection).is_some(),
+            "info && info->present"
+        );
         Self { connection }
     }
 
@@ -82,41 +67,20 @@ impl LeaseConnection {
 
     fn round_trip(&self, minor: u8, token: Option<&LeaseReply>, bytes: usize) -> RoundTrip {
         assert!(bytes <= 20 && bytes % 4 == 0);
-        // Header word is filled by libxcb (major opcode, minor, length).
-        let mut request = [0u32; 5];
+        // The four header bytes are filled by libxcb (major opcode, minor, length).
+        let mut request = [0u8; 20];
         if let Some(token) = token {
-            request[1] = token.slot;
-            request[2] = token.lease;
-            request[3] = token.generation;
+            request[4..8].copy_from_slice(&token.slot.to_ne_bytes());
+            request[8..12].copy_from_slice(&token.lease.to_ne_bytes());
+            request[12..16].copy_from_slice(&token.generation.to_ne_bytes());
         }
-        let empty = libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        };
-        let mut parts = [empty; 4];
-        parts[2] = libc::iovec {
-            iov_base: request.as_mut_ptr().cast(),
-            iov_len: bytes,
-        };
-        let protocol = raw::XcbProtocolRequest {
-            count: 2,
-            ext: EXTENSION.0.get(),
-            opcode: minor,
-            isvoid: 0,
-        };
+        let flags = raw::XCB_REQUEST_CHECKED | raw::XCB_REQUEST_REPLY_FDS;
+        let sequence = EXTENSION.send(&self.connection, minor, flags, true, &mut request[..bytes]);
         let connection = self.connection.get_raw_conn();
         let mut failure = std::ptr::null_mut();
-        // SAFETY: libxcb requires two scratch iovecs before the passed vector,
-        // provided by `parts[0..2]`; `request` outlives the call and covers
-        // `bytes` (at most 20) bytes. Reply and error are malloc'd by libxcb,
-        // decoded by `take_reply` and freed exactly once here.
+        // SAFETY: the connection is live. Reply and error are malloc'd by
+        // libxcb, decoded by `take_reply` and freed exactly once here.
         unsafe {
-            let sequence = raw::xcb_send_request(
-                connection,
-                raw::XCB_REQUEST_CHECKED | raw::XCB_REQUEST_REPLY_FDS,
-                parts.as_mut_ptr().add(2),
-                &protocol,
-            );
             let reply = raw::xcb_wait_for_reply(connection, sequence, &mut failure);
             let error = (!failure.is_null()).then(|| (*failure).error_code);
             libc::free(failure.cast());

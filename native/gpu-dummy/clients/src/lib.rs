@@ -20,6 +20,8 @@ mod gles_compute;
 pub mod lease;
 pub mod lease_wire;
 pub mod painter;
+pub mod process;
+pub mod xcb_damage;
 pub mod xdisplay;
 pub mod xdraw;
 pub mod ximage;

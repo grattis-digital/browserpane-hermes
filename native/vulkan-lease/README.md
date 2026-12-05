@@ -93,7 +93,16 @@ python3 scripts/test-vulkan-lease-results.py
 docker build -f Dockerfile.gpu-dummy --target vulkan-check -t browserpane-vulkan:check .
 ```
 
-The build compiles C with warnings as errors, compiles GLSL into SPIR-V, validates
+The consumer is the Rust crate in this directory (`src/`, binary `vulkan-probe`,
+installed as `bpane-vulkan-probe`); it replaced a C program with the same
+flags, environment variables, output, exit statuses, sockets and wire formats.
+It uses `ash` for Vulkan and the lease client, X11 painter and GLES comparison
+kernels of `../gpu-dummy/clients`; V4L2, DAMAGE and the process plumbing are
+small hand-declared interfaces with compile-time layout assertions. The GLSL
+programs in `shaders/` are unchanged.
+
+The `vulkan-client-build` stage runs `cargo fmt --check`, clippy with warnings
+as errors and the unit tests, then `vulkan-build` compiles GLSL into SPIR-V, validates
 SPIR-V, and runs the complete owned-image fixture matrix on software Vulkan with
 Khronos validation enabled. Software results establish correctness only, never
 Pi GPU performance. The default `gpu-display` target does not acquire Vulkan
@@ -106,8 +115,23 @@ slow CI scheduling. This is a maximum, not a sleep or retry. Hardware probes and
 live Pi rendering retain the two-second limit, including video conversion.
 There is no environment override, and a live context cannot select the longer
 deadline. Timeout/device errors still fail; all pixel/cache/video checks and
-the Docker build's outer 110/180-second limits remain active. A native fake-driver
-regression checks both deadlines, single-call behavior and error propagation.
+the Docker build's outer 110/180-second limits remain active. The unit test
+`pipeline::fence::tests::fence_policy` checks both deadlines, single-call
+behavior and error propagation against a fake wait under a five-second limit;
+`tests/watch.rs` supervises real worker processes (clean exit, crash, SIGKILL,
+a stopped worker, idle progress, health replies, stale sockets) under a
+fifteen-second limit.
+
+Only the llvmpipe (`--software`) paths, the supervision code and the argument
+and exit-status handling run in this build. **The Rust port has not been run on
+a Raspberry Pi**: V3DV device selection, DMA-BUF lease import, producer-fence
+semaphores, the live listener/worker against a real display, the V3D engine
+counters and the `bcm2835-codec` video path are compiled and reviewed against
+the C original but unexecuted. Pi results recorded in this repository were
+produced by the C predecessor and must be repeated before relying on the port.
+`ash` 0.38.0 (MIT OR Apache-2.0) is pinned exactly and linked against the system
+loader (`libvulkan.so.1`); `Cargo.lock` is committed and the stage builds with
+`--locked`.
 
 The explicit hardware entry point is `scripts/vulkan-lease-pilot.py`. Supply
 `--image`, `--render`, `--render-gid` and a private existing `--output-dir`, as for

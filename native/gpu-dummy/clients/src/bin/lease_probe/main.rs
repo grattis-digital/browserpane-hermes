@@ -169,6 +169,7 @@ fn disconnect_recovery(connection: LeaseConnection, gpu: &LeaseGpu) {
 }
 
 fn main() {
+    bpane_gpu_clients::process::restore_default_sigpipe();
     let connection = LeaseConnection::connect();
     let screen = connection
         .screen()

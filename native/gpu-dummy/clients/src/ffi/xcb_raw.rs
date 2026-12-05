@@ -4,7 +4,8 @@
 //! The `xcb` crate keeps these entry points private, and the lease extension
 //! is not part of any generated protocol binding.
 
-use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::cell::UnsafeCell;
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::mem::{offset_of, size_of};
 
 use xcb::ffi::{xcb_connection_t, xcb_generic_error_t};
@@ -74,4 +75,81 @@ unsafe extern "C" {
         reply: *mut c_void,
         reply_size: usize,
     ) -> *mut c_int;
+    pub(crate) fn xcb_request_check(
+        connection: *mut xcb_connection_t,
+        cookie: c_uint,
+    ) -> *mut xcb_generic_error_t;
+    pub(crate) fn xcb_poll_for_event(connection: *mut xcb_connection_t) -> *mut c_void;
+}
+
+/// A process-global extension record; libxcb fills `global_id` under its own lock.
+pub(crate) struct ExtensionRecord(UnsafeCell<XcbExtension>);
+
+// SAFETY: the record is only ever handed to libxcb, which serializes its one
+// write (`global_id`) with an internal global mutex; Rust never reads it.
+unsafe impl Sync for ExtensionRecord {}
+
+impl ExtensionRecord {
+    pub(crate) const fn new(name: &'static CStr) -> Self {
+        Self(UnsafeCell::new(XcbExtension {
+            name: name.as_ptr(),
+            global_id: 0,
+        }))
+    }
+
+    /// The extension's first event code, or `None` if the server lacks it.
+    pub(crate) fn query(&'static self, connection: &xcb::Connection) -> Option<u8> {
+        // SAFETY: the connection is live and the record is static with a
+        // NUL-terminated name; libxcb returns null or a reply it owns for the
+        // lifetime of the connection.
+        unsafe {
+            let info = xcb_get_extension_data(connection.get_raw_conn(), self.0.get());
+            (!info.is_null() && (*info).present != 0).then(|| (*info).first_event)
+        }
+    }
+
+    /// Queues one extension request and returns its sequence number.
+    ///
+    /// `request` is the whole request including the four header bytes, which
+    /// libxcb overwrites with the major opcode, `minor` and the length.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the request is not a whole number of four-byte units.
+    pub(crate) fn send(
+        &'static self,
+        connection: &xcb::Connection,
+        minor: u8,
+        flags: c_int,
+        has_reply: bool,
+        request: &mut [u8],
+    ) -> c_uint {
+        assert!(request.len() >= 4 && request.len() % 4 == 0);
+        let empty = libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        };
+        let mut parts = [empty; 4];
+        parts[2] = libc::iovec {
+            iov_base: request.as_mut_ptr().cast(),
+            iov_len: request.len(),
+        };
+        let protocol = XcbProtocolRequest {
+            count: 2,
+            ext: self.0.get(),
+            opcode: minor,
+            isvoid: u8::from(!has_reply),
+        };
+        // SAFETY: libxcb requires two scratch iovecs before the passed vector,
+        // provided by `parts[0..2]`; `request` and `protocol` outlive the
+        // call, which copies the bytes into the connection's output buffer.
+        unsafe {
+            xcb_send_request(
+                connection.get_raw_conn(),
+                flags,
+                parts.as_mut_ptr().add(2),
+                &protocol,
+            )
+        }
+    }
 }

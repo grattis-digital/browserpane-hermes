@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Recording and submission of one tail packet.
+
+use ash::vk;
+use bpane_gpu_clients::clock::now_ms;
+
+use super::{Previous, TAIL_OUTPUT_BYTES, Tail, TailPacket, TailParams};
+use crate::pipeline::{FrameImage, Pipeline, bytes_of, process_now};
+use crate::video::{VideoRect, rect_valid};
+use crate::{require, vk_ok};
+
+const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    base_mip_level: 0,
+    level_count: 1,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+/// Acquires an imported image from, or releases it to, its foreign owner.
+fn image_boundary(pipeline: &Pipeline, image: &FrameImage, release: bool) {
+    if !image.external {
+        return;
+    }
+    let (ours, foreign) = (pipeline.family, vk::QUEUE_FAMILY_FOREIGN_EXT);
+    let read = vk::AccessFlags::SHADER_READ;
+    let barrier = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_access_mask(if release {
+            read
+        } else {
+            vk::AccessFlags::empty()
+        })
+        .dst_access_mask(if release {
+            vk::AccessFlags::empty()
+        } else {
+            read
+        })
+        .src_queue_family_index(if release { ours } else { foreign })
+        .dst_queue_family_index(if release { foreign } else { ours })
+        .image(image.handle)
+        .subresource_range(COLOR_RANGE)];
+    let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
+    let (from, to) = if release {
+        (compute, vk::PipelineStageFlags::BOTTOM_OF_PIPE)
+    } else {
+        (vk::PipelineStageFlags::TOP_OF_PIPE, compute)
+    };
+    // SAFETY: the command buffer is recording; the image belongs to this device.
+    unsafe {
+        pipeline.device.cmd_pipeline_barrier(
+            pipeline.command,
+            from,
+            to,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &barrier,
+        );
+    }
+}
+
+impl Tail {
+    fn bind(&self, pipeline: &Pipeline, old: &FrameImage, current: &FrameImage) {
+        let images = [old, current].map(|image| {
+            [vk::DescriptorImageInfo::default()
+                .image_view(image.view)
+                .image_layout(vk::ImageLayout::GENERAL)]
+        });
+        let buffers = [&self.state, &self.encoded, &self.output].map(|buffer| {
+            [vk::DescriptorBufferInfo {
+                buffer: buffer.handle,
+                offset: 0,
+                range: buffer.size,
+            }]
+        });
+        let writes: [vk::WriteDescriptorSet<'_>; 5] = std::array::from_fn(|index| {
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(self.set)
+                .dst_binding(index as u32);
+            if index < 2 {
+                write
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&images[index])
+            } else {
+                write
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buffers[index - 2])
+            }
+        });
+        // SAFETY: set, views and buffers belong to this device and the set is
+        // not in use by a pending command buffer.
+        unsafe { pipeline.device.update_descriptor_sets(&writes, &[]) };
+    }
+
+    /// Records all seven stages; `old` is `None` when it is the current image.
+    fn record(
+        &self,
+        pipeline: &Pipeline,
+        old: Option<&FrameImage>,
+        current: &FrameImage,
+        params: TailParams,
+    ) {
+        self.bind(pipeline, old.unwrap_or(current), current);
+        pipeline.begin();
+        image_boundary(pipeline, current, false);
+        if let Some(old) = old {
+            image_boundary(pipeline, old, false);
+        }
+        // SAFETY: the command buffer is recording; layout and set belong to
+        // this device.
+        unsafe {
+            pipeline.device.cmd_bind_descriptor_sets(
+                pipeline.command,
+                vk::PipelineBindPoint::COMPUTE,
+                self.layout,
+                0,
+                &[self.set],
+                &[],
+            );
+            pipeline.device.cmd_push_constants(
+                pipeline.command,
+                self.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytes_of(&params),
+            );
+        }
+        let (x, y) = (params.width.div_ceil(64), params.height.div_ceil(64));
+        for (stage, program) in self.stages.iter().enumerate() {
+            pipeline.storage_barrier();
+            let (columns, rows) = match stage {
+                0 => (129, 1),
+                2 => (x, y),
+                3 | 6 => (x * y, 1),
+                _ => (1, 1),
+            };
+            pipeline.dispatch(*program, columns, rows);
+        }
+        image_boundary(pipeline, current, true);
+        if let Some(old) = old {
+            image_boundary(pipeline, old, true);
+        }
+        pipeline.host_barrier();
+        pipeline.end();
+    }
+
+    /// Advances the serial and bank and builds the packet's push constants.
+    fn begin_packet(&mut self, retained: bool, (w, h): (u32, u32), flags: u32) -> TailParams {
+        let valid = self.valid && retained && self.width == w && self.height == h;
+        (self.width, self.height) = (w, h);
+        self.serial += 1;
+        self.pending_bank = 1 - self.bank;
+        let none = VideoRect::default();
+        self.pending_video = if flags & 16 != 0 { self.video } else { none };
+        let mut params = TailParams {
+            width: w,
+            height: h,
+            serial: self.serial,
+            flags: flags | if valid { 1 } else { 2 },
+            read_bank: self.bank,
+            write_bank: self.pending_bank,
+            spare0: 0,
+            spare1: 0,
+            video: self.pending_video,
+            previous_video: if valid { self.acked_video } else { none },
+        };
+        // Video pixels are not a lossless cache source. Do not translate them into
+        // static content; motion reuse can resume after the repaired exit is ACKed.
+        if params.video.w != 0 || params.previous_video.w != 0 {
+            params.flags |= 8;
+        }
+        params
+    }
+
+    /// Validates the final header and marks the packet pending.
+    fn finish_packet(&mut self, pipeline: &Pipeline, (w, h): (u32, u32)) -> TailPacket {
+        let mut out = [0u32; 10];
+        out.copy_from_slice(self.output.words(0, 10));
+        let sized = out[2] >= 10 && out[2] <= TAIL_OUTPUT_BYTES - 64;
+        require!(out[0] == 0x4250_4754 && out[1] == 1 && sized && out[3] == self.serial);
+        let counted = out[4..8]
+            .iter()
+            .fold(0u32, |sum, count| sum.wrapping_add(*count));
+        require!(out[9] == w.div_ceil(64) * h.div_ceil(64) && counted == out[9]);
+        require!(pipeline.validation_errors() == 0);
+        self.pending = true;
+        // The CPU obtains only a final size/header and an opaque encoded byte span.
+        // No raw pixels, hashes, candidate list or encoder scratch are read back.
+        TailPacket {
+            size: out[2],
+            serial: out[3],
+            skipped: out[4],
+            fills: out[5],
+            refs: out[6],
+            qoi: out[7],
+            scroll: out[8] as i32,
+            ..TailPacket::default()
+        }
+    }
+
+    /// Encodes `current` against the acknowledged `previous` image and leaves
+    /// the packet pending its ACK.
+    pub fn encode(
+        &mut self,
+        pipeline: &Pipeline,
+        previous: Previous<'_>,
+        current: &mut FrameImage,
+        (w, h): (u32, u32),
+        flags: u32,
+    ) -> TailPacket {
+        let sized = w >= 32 && h >= 32 && w <= 1920 && h <= 1080;
+        require!(!self.pending && sized && self.serial < u32::MAX);
+        require!((flags & !28) == 0); // diagnostics plus explicit video-region integration
+        require!(rect_valid(self.video, w, h));
+        let retained = !matches!(previous, Previous::None);
+        let mut old = match previous {
+            Previous::Image(image) => Some(image),
+            Previous::None | Previous::Same => None,
+        };
+        let params = self.begin_packet(retained, (w, h), flags);
+        let (cpu, start) = (process_now(), now_ms());
+        self.record(pipeline, old.as_deref(), current, params);
+        let recorded = now_ms();
+        let waits: Vec<vk::Semaphore> = std::iter::once(&*current)
+            .chain(old.as_deref())
+            .filter(|frame| frame.ready != vk::Semaphore::null() && !frame.ready_consumed)
+            .map(|frame| frame.ready)
+            .collect();
+        pipeline.submit(&waits);
+        vk_ok!(pipeline.wait());
+        let (done, cpu) = (now_ms(), process_now() - cpu);
+        current.ready_consumed = true;
+        if let Some(old) = old.as_mut() {
+            old.ready_consumed = true;
+        }
+        TailPacket {
+            record_ms: recorded - start,
+            completion_ms: done - recorded,
+            cpu_ms: cpu,
+            ..self.finish_packet(pipeline, (w, h))
+        }
+    }
+}

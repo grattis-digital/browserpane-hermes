@@ -64,6 +64,7 @@ fn swap_frames(display: &XDisplay, window: xlib::Window, session: &EglSession<'_
 }
 
 fn main() {
+    bpane_gpu_clients::process::restore_default_sigpipe();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let only = |flag: &str| arguments.len() == 1 && arguments[0] == flag;
     if only("--check-runtime") {

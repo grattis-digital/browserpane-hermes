@@ -101,7 +101,8 @@ reference shader and production stack unchanged.
 The finite probes (`bpane-display-probe`, `bpane-egl-probe`, `bpane-lease-probe`,
 `bpane-compare-probe`, and the uninstalled `video-cadence-probe`) and the lease
 client they share are the Rust crate `clients/`, built, tested and linted by the
-`client-build` stage of `Dockerfile.gpu-dummy`. `src/lease_wire.rs` is the
+`client-build` stage of `Dockerfile.gpu-dummy`. The Vulkan consumer in
+`../vulkan-lease` links the same library by path. `src/lease_wire.rs` is the
 client's own copy of the 16-byte request, 128-byte reply and V3D BO uapi layouts,
 with compile-time size/offset assertions and the exact byte fixture as a unit
 test. Xlib/RandR/MIT-SHM/Present and XCB go through the `x11` and `xcb` crates;

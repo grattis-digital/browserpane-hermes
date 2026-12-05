@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The live consumer: leases frames from the display driver, encodes them on
+//! the GPU and streams the result to one receiver behind an ACK gate.
+
+mod io;
+mod listener;
+mod main;
+mod state;
+mod video;
+mod video_worker;
+pub mod watch;
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+
+use bpane_gpu_clients::lease::{LeaseConnection, LeaseFrame};
+use bpane_gpu_clients::xcb_damage::DamageWatch;
+
+use crate::pipeline::{FrameImage, Pipeline};
+use crate::tail::Tail;
+use crate::video::VideoRect;
+
+pub use io::{live_begin, live_read, live_u32, live_u64, live_write};
+pub use listener::live_listen;
+pub use main::live_main;
+
+/// One leased frame and its imported image.
+#[derive(Default)]
+pub(crate) struct LiveImage {
+    image: FrameImage,
+    lease: Option<LeaseFrame>,
+}
+
+/// What the video worker may currently encode; guarded by the control mutex.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct VideoControl {
+    rect: VideoRect,
+    width: u32,
+    height: u32,
+    generation: u32,
+    revision: u64,
+    hint_at: f64,
+    authorized: bool,
+    failed: bool,
+    stop: bool,
+}
+
+/// Counters owned by the video worker and returned when it is joined.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct VideoStats {
+    frames: u32,
+    discarded: u32,
+    bytes: u64,
+    capture_ms: f64,
+    convert_ms: f64,
+    encode_ms: f64,
+    write_ms: f64,
+}
+
+/// State shared between the tile thread and the one video worker thread.
+///
+/// Lock order is `control` then `output`. Tile writes take only `output`.
+#[derive(Default)]
+pub(crate) struct VideoShared {
+    control: Mutex<VideoControl>,
+    wake: Condvar,
+    output: Mutex<()>,
+}
+
+/// Locks a mutex; a poisoned lock still yields its data, as the process
+/// aborts on panic and never observes a half-updated state.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The tile processor's state.
+pub(crate) struct Live<'p> {
+    pipeline: &'p Pipeline,
+    tail: Tail,
+    x: Arc<LeaseConnection>,
+    damage: DamageWatch,
+    acknowledged: LiveImage,
+    current: LiveImage,
+    epoch: u64,
+    dirty: bool,
+    parked: bool,
+    sent_at: f64,
+    captured_at: f64,
+    frames: u32,
+    resets: u32,
+    shared: Arc<VideoShared>,
+    worker: Option<JoinHandle<VideoStats>>,
+    desired_video: VideoRect,
+    active_video: VideoRect,
+    video_width: u32,
+    video_height: u32,
+    video_hint_at: f64,
+    video_enabled: bool,
+}
