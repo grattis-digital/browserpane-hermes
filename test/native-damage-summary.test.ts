@@ -9,7 +9,7 @@ const swap = { name: 'NativeViewGLSurfaceEGL:RealSwapBuffers', ts: 200, args: { 
 
 test('extracts only bounded geometry; never invents causal frame mapping', () => {
   const summary = summarizeNativeDamage([swap, draw(), { name: 'private layer snapshot', args: { secret: 1 } }]);
-  assert.equal(summary.rootDamage[0].pixels, 576);
+  assert.equal(summary.rootDamage[0]?.pixels, 576);
   assert.equal(summary.fullSurfacePixels, 921600);
   assert.equal(summary.eglSwaps.length, 1);
   assert(!JSON.stringify(summary).includes('private'));
@@ -61,11 +61,11 @@ test('rejects malformed, empty, overflowing or excessive KHR geometry rather tha
 });
 
 class Socket extends EventTarget {
-  messages = [];
+  messages: { id?: unknown; method?: unknown }[] = [];
   closed = false;
-  send(text) { this.messages.push(JSON.parse(text)); }
+  send(text: string) { this.messages.push(JSON.parse(text)); }
   close() { this.closed = true; this.dispatchEvent(new Event('close')); }
-  receive(data) { this.dispatchEvent(new MessageEvent('message', { data })); }
+  receive(data: string) { this.dispatchEvent(new MessageEvent('message', { data })); }
 }
 
 test('diagnostic CDP rejects malformed messages and pending calls without leaking timers', async () => {

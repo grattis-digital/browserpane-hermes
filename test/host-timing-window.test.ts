@@ -22,7 +22,7 @@ test('per-process CPU counts retain start-time identity, expose churn and reject
   const before = { '1:10': { role: 'gpu', cpuUsec: 100 }, '2:12': { role: 'host', cpuUsec: 10 } };
   const after = { '1:10': { role: 'gpu', cpuUsec: 1000100 }, '2:15': { role: 'host', cpuUsec: 99 } };
   const result = RenderOracle.processDelta(before, after, 2);
-  assert.equal(result.meanCpuCoresByRole.gpu, .5); assert.equal(result.started, 1); assert.equal(result.exited, 1);
+  assert.equal(result?.meanCpuCoresByRole.gpu, .5); assert.equal(result?.started, 1); assert.equal(result?.exited, 1);
   after['1:10'].cpuUsec = 0;
   assert.throws(() => RenderOracle.processDelta(before, after, 2), /counter/);
 });

@@ -1,11 +1,16 @@
+type StockCounters = { wheels: number; scrolls: number; animations: number; animationActive: boolean };
+// Page-side view of `window` inside the serialized function; erased at runtime.
+// RenderFixture installs __renderPilot first; only the fields read here are named.
+declare const window: Window & { __renderPilot?: { readonly token: string; readonly sequence: number; stock?: StockCounters } };
+
 // Additional synthetic observers only, installed equally in trace-on/off runs.
 export class StockFixture {
-  static install = ({ token }) => {
+  static install = ({ token }: { readonly token: string }): boolean => {
     const state = window.__renderPilot;
     if (state?.token !== token || state.stock) throw new Error('Unowned/occupied stock fixture');
-    const stock = { wheels: 0, scrolls: 0, animations: 0, animationActive: false };
+    const stock: StockCounters = { wheels: 0, scrolls: 0, animations: 0, animationActive: false };
     state.stock = stock;
-    const mark = name => {
+    const mark = (name: string): void => {
       performance.mark(name);
       performance.clearMarks(name); // Trace retains events; page retains no growing mark buffer.
     };

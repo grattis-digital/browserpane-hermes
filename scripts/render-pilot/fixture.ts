@@ -1,6 +1,12 @@
+type FixtureRequest = { readonly token: string };
+type FixtureAction = { sequence: number; key: string; scrollY: number };
+type FixtureState = { token: string; sequence: number; trusted: number; colors: number[][]; actions: FixtureAction[]; stock?: unknown };
+// Page-side view of `window` inside the serialized functions; erased at runtime.
+declare const window: Window & { __renderPilot?: FixtureState };
+
 // Serialized into ONE fresh, labelled test browser's sole tab. No website data.
 export class RenderFixture {
-  static install = ({ token }) => {
+  static install = ({ token }: FixtureRequest): { installed: boolean } => {
     if (!/^[a-f0-9-]{36}$/.test(token) || window.__renderPilot) throw new Error('Invalid/occupied fixture');
     document.title = 'DISPOSABLE rendering pipeline benchmark';
     document.documentElement.style.cssText = 'scroll-behavior:auto;overflow-x:hidden';
@@ -9,7 +15,7 @@ export class RenderFixture {
     marker.id = 'pilot-marker';
     marker.style.cssText = 'position:fixed;left:32px;top:96px;width:24px;height:24px;z-index:3;background:rgb(8,71,159)';
     document.body.append(marker);
-    const colors = [];
+    const colors: number[][] = [];
     for (let row = 0; row < 256; row++) {
       // Repeating content is intentional: the return pass exercises real L2 reuse.
       const color = [32 + row % 16 * 11, 64 + row % 8 * 19, 96 + row % 4 * 37];
@@ -19,15 +25,16 @@ export class RenderFixture {
       node.textContent = 'Lossless text and cached row ' + row % 16 + ' — 0123456789';
       document.body.append(node);
     }
-    const state = { token, sequence: 0, trusted: 0, colors, actions: [] };
+    const state: FixtureState = { token, sequence: 0, trusted: 0, colors, actions: [] };
     window.__renderPilot = state;
     document.addEventListener('keydown', event => {
-      const moves = { a: 0, s: 32, d: 64, u: -64 };
+      const moves: Record<string, number> = { a: 0, s: 32, d: 64, u: -64 };
       if (!(event.key in moves) || event.repeat) return;
       event.preventDefault();
       if (!event.isTrusted || !document.hasFocus()) throw new Error('Untrusted/unfocused fixture input');
       state.trusted++;
-      if (moves[event.key]) window.scrollBy({ top: moves[event.key], behavior: 'instant' });
+      // The same lookup was tested as truthy by this `if`; a computed key is not narrowed.
+      if (moves[event.key]) window.scrollBy({ top: moves[event.key]!, behavior: 'instant' });
       const n = ++state.sequence;
       marker.style.backgroundColor = `rgb(${8 + n * 37 % 240},71,159)`;
       if (state.actions.length >= 240) throw new Error('Fixture action bound');
@@ -36,7 +43,7 @@ export class RenderFixture {
     return { installed: true };
   };
 
-  static inspect = ({ token }) => {
+  static inspect = ({ token }: FixtureRequest) => {
     const state = window.__renderPilot;
     if (!state || state.token !== token || document.visibilityState !== 'visible') throw new Error('Unowned/hidden fixture');
     const dpr = devicePixelRatio;

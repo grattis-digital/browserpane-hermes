@@ -1,32 +1,45 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
+
+export type XDamageRect = { readonly ms: number; readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+// The native sidecar process, or a test double with the same pipes and lifecycle events.
+type ObserverChild = { readonly stdin: Writable; readonly stdout: Readable;
+  once(event: 'error', listener: (error: Error) => void): unknown;
+  once(event: 'close', listener: (code: number | null) => void): unknown;
+  kill(signal: NodeJS.Signals): unknown };
+// Sidecar output is untrusted JSON: these optional fields can be read from any non-nullish value.
+type XDamageLine = { readonly ms?: unknown; readonly x?: unknown; readonly y?: unknown; readonly width?: unknown; readonly height?: unknown };
+const present = (value: unknown): value is XDamageLine => value !== null && value !== undefined;
+const finite = (value: unknown): value is number => Number.isFinite(value);
+const integer = (value: unknown): value is number => Number.isInteger(value);
 
 // Native sidecar is diagnostic-only and dies with the owned browser container.
 export class XDamageObserver {
-  #child;
-  #lines = [];
+  #child: ObserverChild;
+  #lines: unknown[] = [];
   #buffer = '';
   #bytes = 0;
-  #failure;
-  #ready;
-  #done;
-  #timer;
+  #failure: unknown;
+  #ready: Promise<void>;
+  #done: Promise<XDamageRect[]>;
+  #timer: NodeJS.Timeout;
 
-  constructor(child) {
+  constructor(child: ObserverChild) {
     this.#child = child;
-    let ready, fail;
-    this.#ready = new Promise((resolve, reject) => { ready = resolve; fail = reject; });
+    let ready: () => void, fail: (reason: unknown) => void;
+    this.#ready = new Promise<void>((resolve, reject) => { ready = resolve; fail = reject; });
     this.#ready.catch(() => {});
     this.#timer = setTimeout(() => this.#stop(new Error('XDamage observer deadline')), 14000);
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', data => {
+    child.stdout.on('data', (data: string) => {
       try {
         this.#bytes += data.length;
         assert(this.#bytes <= 256 * 1024, 'XDamage output bound');
         this.#buffer += data;
         let newline;
         while ((newline = this.#buffer.indexOf('\n')) >= 0) {
-          const value = JSON.parse(this.#buffer.slice(0, newline));
+          const value: unknown = JSON.parse(this.#buffer.slice(0, newline));
           this.#buffer = this.#buffer.slice(newline + 1);
           assert(this.#lines.length < 1026, 'XDamage event bound');
           this.#lines.push(value);
@@ -37,7 +50,7 @@ export class XDamageObserver {
       } catch (error) { fail(error); this.#stop(error); }
     });
     child.stdin.on('error', error => this.#stop(error));
-    this.#done = new Promise((resolve, reject) => {
+    this.#done = new Promise<XDamageRect[]>((resolve, reject) => {
       child.once('error', error => { clearTimeout(this.#timer); fail(error); reject(error); });
       child.once('close', code => {
         clearTimeout(this.#timer);
@@ -53,7 +66,7 @@ export class XDamageObserver {
     this.#done.catch(() => {});
   }
 
-  static async start(token) {
+  static async start(token: string): Promise<XDamageObserver> {
     assert.match(token, /^[a-f0-9-]{36}$/);
     const observer = new XDamageObserver(spawn('/opt/browserpane-chromium/bph-xdamage-observer',
       [token], { stdio: ['pipe', 'pipe', 'inherit'] }));
@@ -61,23 +74,25 @@ export class XDamageObserver {
     return observer;
   }
 
-  static validate(lines) {
+  static validate(lines: readonly unknown[]): XDamageRect[] {
     assert(lines.length >= 2 && lines.length <= 1026);
     assert.deepEqual(lines[0], { ready: true, width: 1280, height: 720 });
     assert.deepEqual(lines.at(-1), { done: true, rectangles: lines.length - 2 });
     let previous = 0;
     for (const value of lines.slice(1, -1)) {
+      assert(present(value), 'XDamage rectangle shape');
       assert.deepEqual(Object.keys(value).sort(), ['height', 'ms', 'width', 'x', 'y']);
-      assert(Number.isFinite(value.ms) && value.ms >= previous && value.ms <= 12500);
+      assert(finite(value.ms) && value.ms >= previous && value.ms <= 12500);
       previous = value.ms;
-      assert([value.x, value.y, value.width, value.height].every(Number.isInteger));
+      assert(integer(value.x) && integer(value.y) && integer(value.width) && integer(value.height));
       assert(value.x >= 0 && value.y >= 0 && value.width > 0 && value.height > 0);
       assert(value.x + value.width <= 1280 && value.y + value.height <= 720);
     }
-    return lines.slice(1, -1);
+    // Every rectangle between the ready and done lines passed the checks above.
+    return lines.slice(1, -1) as XDamageRect[];
   }
 
-  #stop(error) { this.#failure ??= error; this.#child.kill('SIGTERM'); }
-  async finish() { this.#child.stdin.end(); return this.#done; }
-  async close() { this.#child.stdin.end(); await this.#done; }
+  #stop(error: unknown): void { this.#failure ??= error; this.#child.kill('SIGTERM'); }
+  async finish(): Promise<XDamageRect[]> { this.#child.stdin.end(); return this.#done; }
+  async close(): Promise<void> { this.#child.stdin.end(); await this.#done; }
 }

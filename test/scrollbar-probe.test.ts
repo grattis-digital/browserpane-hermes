@@ -10,7 +10,7 @@ test('native scrollbar thumb identification excludes short arrow glyphs', () => 
   assert.deepEqual(ScrollbarProbe.locate(pixels, 200), { top: 40, height: 25, center: 52.5 });
 });
 test('missing or ambiguous native thumb fails rather than silently measuring a track click', () => {
-  for (const ranges of [[], [[30, 50], [70, 90]]]) {
+  for (const ranges of [[], [[30, 50], [70, 90]]] satisfies [number, number][][]) {
     const pixels = Array.from({ length: 200 }, (_, y) => {
       const c = ranges.some(([a, b]) => y >= a && y < b) ? 140 : 252;
       return [c, c, c, 255];

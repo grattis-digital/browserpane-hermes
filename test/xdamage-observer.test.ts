@@ -6,7 +6,7 @@ import { XDamageObserver } from '../scripts/render-pilot/xdamage-observer.ts';
 
 const ready = { ready: true, width: 1280, height: 720 };
 const rect = { ms: 10, x: 32, y: 96, width: 24, height: 24 };
-const lines = values => [ready, ...values, { done: true, rectangles: values.length }];
+const lines = (values: readonly unknown[]) => [ready, ...values, { done: true, rectangles: values.length }];
 
 test('XDamage geometry stays bounded and explicitly separate from pixel reads', () => {
   assert.deepEqual(XDamageObserver.validate(lines([rect])), [rect]);

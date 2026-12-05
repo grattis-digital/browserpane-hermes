@@ -3,7 +3,7 @@ import test from 'node:test';
 import { RenderPilotCleanup } from '../scripts/render-pilot/cleanup.ts';
 
 test('remote completion and owner exit precede potentially slow local browser shutdown', async () => {
-  const order = [];
+  const order: string[] = [];
   const result = await RenderPilotCleanup.run({ call: async op => { order.push(op); return { cleaned: true }; },
     close: async () => { order.push('owner-exit'); return { code: 0 }; } },
   { close: async () => { order.push('viewer-close'); } });
@@ -12,7 +12,7 @@ test('remote completion and owner exit precede potentially slow local browser sh
 });
 
 test('each cleanup boundary still runs after errors and every error makes the run fail', async () => {
-  const order = [];
+  const order: string[] = [];
   const result = await RenderPilotCleanup.run({ call: async () => { order.push('finish'); throw Error('finish failure'); },
     close: async () => { order.push('exit'); throw Error('exit failure'); } },
   { close: async () => { order.push('viewer'); throw Error('viewer failure'); } });

@@ -1,15 +1,25 @@
 import assert from 'node:assert/strict';
-import { RenderOracle } from './oracle.ts';
+import type { Page } from 'playwright-core';
+import { RenderOracle, type FixtureState, type OracleMatch, type ResourceDelta } from './oracle.ts';
 import { ViewerPipelineMetrics } from '../viewer-pipeline-metrics.ts';
-import { HostTimingWindow } from './host-timing-window.ts';
+import { HostTimingWindow, type HostWindow } from './host-timing-window.ts';
 import { ViewerInputProbe } from '../viewer-input-probe.ts';
 import { ScrollbarProbe } from './scrollbar-probe.ts';
+
+type WorkloadRpc = { call(op: 'sample' | 'inspect' | 'pixels' | 'timings' | 'stock-trace-start' | 'stock-trace-stop'): Promise<unknown> };
+type TraceFeatures = { readonly stockGpuTrace?: unknown; readonly captureTimings?: unknown };
+export type RoundTrip = { samplesMs: number[]; p50Ms: number | undefined; maxMs: number | undefined; scope: string };
+// What end() reads from and adds to a measured phase; trace and log text stay as received from the owner.
+export type TracedPhase = { resources?: ResourceDelta; trace?: unknown; hostWindow?: HostWindow; hostTimingLogs?: unknown };
+export type StockPhase = TracedPhase & { name: string; before?: FixtureState; after?: FixtureState; scrollbarColumn?: number[];
+  thumb?: ReturnType<typeof ScrollbarProbe.locate>; drag?: { x: number; y: number; distance: number }; traceStart?: unknown;
+  pipeline?: ReturnType<ViewerPipelineMetrics['observe']>; oracle?: OracleMatch };
 
 // Same finite real-viewer workload with tracing on/off. Scroll tests assert
 // movement + final whole-surface correctness, not transient/physical latency.
 export class StockWorkloads {
-  static async controlRoundTrip(page) {
-    const samples = [];
+  static async controlRoundTrip(page: Page): Promise<RoundTrip> {
+    const samples: number[] = [];
     for (let i = 0; i < 5; i++) {
       samples.push((await page.evaluate(ViewerInputProbe.flushHostInput)).elapsedMs);
       await page.waitForTimeout(25);
@@ -19,25 +29,25 @@ export class StockWorkloads {
       scope: 'Reliable viewer/host control barrier round trip, including dispatch/queueing; not pure network RTT or painted feedback' };
   }
 
-  static async begin(rpc, enabled) {
+  static async begin(rpc: WorkloadRpc, enabled: unknown): Promise<unknown> {
     return enabled ? rpc.call('stock-trace-start') : null;
   }
 
-  static async end(rpc, phase, enabled, timings) {
+  static async end(rpc: WorkloadRpc, phase: TracedPhase, enabled: unknown, timings: unknown): Promise<void> {
     if (enabled) phase.trace = await rpc.call('stock-trace-stop');
     if (timings) {
       const logs = await rpc.call('timings');
-      phase.hostWindow = HostTimingWindow.parse(logs, phase.resources.wallStartMs, phase.resources.wallEndMs);
+      phase.hostWindow = HostTimingWindow.parse(logs, phase.resources?.wallStartMs, phase.resources?.wallEndMs);
       // Preserve cumulative source logs privately to audit window selection.
       phase.hostTimingLogs = logs;
     }
   }
 
-  static async run(page, rpc, features, output = []) {
+  static async run(page: Page, rpc: WorkloadRpc, features: TraceFeatures, output: StockPhase[] = []): Promise<StockPhase[]> {
     for (const name of ['wheel', 'scrollbar', 'animation']) {
-      const phase = { name };
+      const phase: StockPhase = { name };
       output.push(phase);
-      const initial = await rpc.call('inspect');
+      const initial = RenderOracle.fixture(await rpc.call('inspect'));
       phase.before = initial;
       assert(initial.stock, 'Missing stock fixture');
       const rect = await page.locator('#screen canvas').first().boundingBox();
@@ -55,7 +65,7 @@ export class StockWorkloads {
       phase.traceStart = await this.begin(rpc, features.stockGpuTrace);
       const metrics = new ViewerPipelineMetrics();
       metrics.observe(await page.evaluate(RenderOracle.snapshot));
-      const before = await rpc.call('sample');
+      const before = RenderOracle.sample(await rpc.call('sample'));
       if (name === 'wheel') {
         for (const delta of [7, 19, 43, 71, 109, 64, -11, -37, -83, 29, 13, -17]) {
           await page.mouse.wheel(0, delta);
@@ -65,7 +75,8 @@ export class StockWorkloads {
         await page.mouse.down();
         try {
           for (const offset of [4, 12, 27, 41, 55, 38, 21, 32, 44]) {
-            await page.mouse.move(phase.drag.x, phase.drag.y + offset);
+            // phase.drag was set in the scrollbar branch above, before the trace started.
+            await page.mouse.move(phase.drag!.x, phase.drag!.y + offset);
             await page.waitForTimeout(43);
           }
         } finally { await page.mouse.up(); }
@@ -75,10 +86,11 @@ export class StockWorkloads {
       }
       await page.evaluate(ViewerInputProbe.flushHostInput);
       await page.waitForTimeout(550);
-      phase.resources = RenderOracle.delta(before, await rpc.call('sample'));
+      phase.resources = RenderOracle.delta(before, RenderOracle.sample(await rpc.call('sample')));
       phase.pipeline = metrics.observe(await page.evaluate(RenderOracle.snapshot));
       await this.end(rpc, phase, features.stockGpuTrace, features.captureTimings);
-      phase.after = await rpc.call('inspect');
+      phase.after = RenderOracle.fixture(await rpc.call('inspect'));
+      assert(phase.after.stock, 'Missing stock fixture');
       if (name === 'animation') assert(phase.after.stock.animations === 1 && !phase.after.stock.animationActive);
       else assert(phase.after.scrollY !== initial.scrollY, name + ' did not move the remote page');
       if (name === 'scrollbar') {
