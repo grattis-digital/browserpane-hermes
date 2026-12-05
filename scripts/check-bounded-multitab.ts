@@ -15,7 +15,7 @@ try {
   assert.equal(tabs.tabs.length, 2);
   assert.equal(tabs.tabs.find(tab => tab.default)?.tab, anchor.tab);
   const denied = await fixture.act(session, anchor, [{ op: 'new' }], { observe: 'none' });
-  assert.equal(denied.error.code, 'TAB_LIMIT');
+  assert.equal(denied.error?.code, 'TAB_LIMIT');
   await fixture.waitForTabs(2);
   const added = await fixture.view(session, { tab: created.tab });
   const closed = await fixture.act(session, added, [{ op: 'close' }], { observe: 'none' });

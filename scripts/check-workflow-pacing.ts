@@ -12,13 +12,13 @@ import { WorkflowWarmDriver } from './workflow-warm-driver.ts';
 import { WorkflowMcpProxy } from './workflow-mcp-proxy.ts';
 
 /** Dedicated policy integration: real browser/SDK, zero deliberate sleep budgets. */
-async function main() {
+async function main(): Promise<void> {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'bph-warm-fixture-pacing-')));
   const python = process.env.BPANE_WORKFLOW_PYTHON ?? 'python3', controller = new AbortController();
   const interrupt = () => controller.abort();
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, interrupt);
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.once(signal, interrupt);
   const fixture = new WorkflowReportFixture(randomUUID()), session = new McpBaselineSession();
-  let warm = new WorkflowWarmDriver(controller.signal), proxy;
+  let warm = new WorkflowWarmDriver(controller.signal), proxy: WorkflowMcpProxy | undefined;
   try {
     const expected = fixture.select('2026-06'); await fixture.start();
     await session.start(fixture, { engine: 'compact' });
@@ -30,11 +30,11 @@ async function main() {
     const first = await driver.prepare(expected, 'paced', proxy.endpoint(), { ...options, pacing });
     const invalid = join(root, 'null-policy.json'); await writeFile(invalid, 'null', { mode: 0o600, flag: 'wx' });
     const rejected = await driver.command('review', ['--pacing', invalid]);
-    assert.equal(rejected.result.error, 'INVALID_PACING_POLICY'); assert.equal(proxy.calls().length, 0);
+    assert.equal(rejected.result?.error, 'INVALID_PACING_POLICY'); assert.equal(proxy.calls().length, 0);
     const page = session.initialPage(), event = page.waitForEvent('download', { timeout: 15000 }); event.catch(() => {});
     const result = (await driver.command('run', ['--run-id', first])).result;
-    assert.equal(result.verified, true, JSON.stringify(result)); assert.equal(result.mcpCalls, 5);
-    assert.equal(result.policyWaitMs, 0); assert.equal(result.pacing.admissions, 2);
+    assert.equal(result?.verified, true, JSON.stringify(result)); assert.equal(result.mcpCalls, 5);
+    assert.equal(result.policyWaitMs, 0); assert.equal(result.pacing?.admissions, 2);
     const files = await session.artifactFiles(); assert.equal(files.length, 1);
     const oracle = WorkflowReportOracle.verify(expected, await fixture.evidence(page, await event, await session.readArtifact(files[0])));
     assert.equal(oracle.verified, true);
@@ -56,7 +56,7 @@ async function main() {
     await warm.start(python, root, proxy.endpoint(), session.artifactDirectory());
     const completedCalls = proxy.calls().length;
     assert.equal((await warm.execute(second)).state, 'stopped');
-    assert.equal((await warm.execute(first)).pacing.admissions, 2);
+    assert.equal((await warm.execute(first)).pacing?.admissions, 2);
     assert.equal(proxy.calls().length, completedCalls);
     assert.equal((await warm.command({ fixture: 'metrics' })).opened, 0);
     session.assertHealthy();
@@ -69,7 +69,7 @@ async function main() {
     assert(cleanup.every(row => row.status === 'fulfilled'));
     assert(basename(root).startsWith('bph-warm-fixture-pacing-')); assert.equal(await realpath(root), root);
     await rm(root, { recursive: true });
-    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.off(signal, interrupt);
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(signal, interrupt);
   }
 }
 

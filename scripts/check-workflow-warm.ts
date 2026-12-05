@@ -8,20 +8,22 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { McpBaselineSession } from './mcp-baseline-session.ts';
 import { WorkflowReportFixture } from './workflow-report-fixture.ts';
 import { WorkflowReportOracle } from './workflow-report-oracle.ts';
-import { WorkflowReplayDriver } from './workflow-replay-driver.ts';
+import { WorkflowReplayDriver, type WorkflowReply } from './workflow-replay-driver.ts';
 import { WorkflowWarmDriver } from './workflow-warm-driver.ts';
 import { WorkflowMcpProxy } from './workflow-mcp-proxy.ts';
 
-async function main() {
+async function main(): Promise<void> {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'bph-warm-fixture-')));
   const python = process.env.BPANE_WORKFLOW_PYTHON ?? 'python3', controller = new AbortController();
   const interrupt = () => controller.abort();
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, interrupt);
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.once(signal, interrupt);
   const fixture = new WorkflowReportFixture(randomUUID()), session = new McpBaselineSession();
-  let warm = new WorkflowWarmDriver(controller.signal), proxy, release, reached;
-  const held = new Promise(resolve => { release = resolve; });
-  const dispatched = new Promise(resolve => { reached = resolve; });
-  const checks = [];
+  // release/reached: the two Promise executors below run synchronously and assign both before anything can call them
+  // (only the direct release() calls need the definite-assignment mark).
+  let warm = new WorkflowWarmDriver(controller.signal), proxy: WorkflowMcpProxy | undefined, release!: () => void, reached: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const dispatched = new Promise<void>(resolve => { reached = resolve; });
+  const checks: string[] = [];
   try {
     const expected = fixture.select('2026-06'); await fixture.start();
     await session.start(fixture, { engine: 'compact' });
@@ -45,7 +47,7 @@ async function main() {
     assert.equal(cancelled.cancelRequested, true); assert.equal(cancelled.active, true);
     assert.equal(cancelled.state, 'exporting'); assert.equal(cancelled.verified, false);
     release();
-    let state, deadline = performance.now() + 10000;
+    let state: WorkflowReply, deadline = performance.now() + 10000;
     do {
       assert(performance.now() < deadline); await delay(10, undefined, { signal: controller.signal });
       state = await warm.command({ op: 'status', run_id: first });
@@ -79,7 +81,7 @@ async function main() {
     assert(cleanup.every(row => row.status === 'fulfilled'));
     assert(basename(root).startsWith('bph-warm-fixture-')); assert.equal(await realpath(root), root);
     await rm(root, { recursive: true });
-    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.off(signal, interrupt);
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(signal, interrupt);
   }
 }
 

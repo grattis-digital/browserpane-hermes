@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
+import type { Page } from 'playwright';
+import type { CompactEngineFixture } from './compact-engine-fixture.ts';
+
+// Erased at runtime: a counter the synthetic page defines for the callbacks serialized by page.evaluate.
+declare const window: Window & { saved?: number };
 
 /** Renderer stalls only in the caller-owned disposable Chromium, never a live endpoint. */
 export class CompactSnapshotChecks {
-  static async #busy(page, work) {
+  static async #busy<Result>(page: Page, work: () => Promise<Result>): Promise<Result> {
     const started = page.waitForEvent('console', { predicate: message => message.text() === 'owned-snapshot-busy', timeout: 10000 });
     // The console event is emitted before blocking the renderer. Both CDP
     // connections see the same busy thread; no extra tab or guessed sleep.
@@ -10,12 +15,12 @@ export class CompactSnapshotChecks {
       console.info('owned-snapshot-busy');
       const end = performance.now() + 4200;
       while (performance.now() < end) { /* Owned synthetic main-thread load. */ }
-    }).then(() => ({}), error => ({ error }));
+    }).then((): { error?: unknown } => ({}), (error: unknown) => ({ error }));
     try { await started; return await work(); }
     finally { const result = await busy; if (result.error) throw result.error; }
   }
 
-  static async run(fixture) {
+  static async run(fixture: CompactEngineFixture): Promise<void> {
     const page = await fixture.reset('<button id="save">Snapshot save</button><script>window.saved=0;save.onclick=()=>saved++;</script>');
     const session = fixture.session(), initial = await fixture.view(session);
     assert(!initial.isError);

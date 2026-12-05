@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
 import { CompactEngineFixture } from './compact-engine-fixture.ts';
 
+// Erased at runtime: a counter the synthetic page defines for the callback serialized by page.evaluate.
+declare const confirmations: number;
+
 /** Real Chromium regressions against only the caller's disposable fixture. */
 export class CompactBoundaryChecks {
-  static async run(fixture) {
+  static async run(fixture: CompactEngineFixture): Promise<void> {
     await this.#popupWait(fixture);
     await this.#pagination(fixture);
     await this.#validation(fixture);
   }
 
-  static async #popupWait(fixture) {
+  static async #popupWait(fixture: CompactEngineFixture): Promise<void> {
     const session = fixture.session();
     const page = await fixture.reset(`<button id="start">Start</button><button id="confirm">Confirm</button><p id="status"></p>
       <script>window.confirmations=0;window.events=[];
@@ -37,7 +40,7 @@ export class CompactBoundaryChecks {
     await fixture.waitForTabs(1);
   }
 
-  static async #pagination(fixture) {
+  static async #pagination(fixture: CompactEngineFixture): Promise<void> {
     const session = fixture.session();
     await fixture.reset('<p>Intro</p><button>Save first</button><p>Middle</p><button>Save second</button><button>Delete</button>');
     const query = { role: 'button', name: 'Save', exact: false };
@@ -52,13 +55,13 @@ export class CompactBoundaryChecks {
     assert.doesNotMatch(next.text, /Save first|Delete/); assert.equal(next.cursor, undefined);
     assert.equal(next.state, first.state); assert.equal(next.total, full.total); assert.equal(next.matches, 2);
     const unreturned = await fixture.act(session, next, [{ op: 'click', ref: CompactEngineFixture.ref(first, 'Save first') }], { observe: 'none' });
-    assert.equal(unreturned.error.code, 'STALE_REF'); assert.equal(unreturned.completed, 0);
+    assert.equal(unreturned.error?.code, 'STALE_REF'); assert.equal(unreturned.completed, 0);
   }
 
-  static async #validation(fixture) {
+  static async #validation(fixture: CompactEngineFixture): Promise<void> {
     const session = fixture.session();
     const result = await fixture.call(session, 'pane_flow', { lease: session.lease, request: 1, stages: [{}] });
-    assert.equal(result.isError, true); assert.equal(result.error.code, 'INVALID_ARGUMENT');
+    assert.equal(result.isError, true); assert.equal(result.error?.code, 'INVALID_ARGUMENT');
     assert.equal(result.completed, 0);
   }
 }

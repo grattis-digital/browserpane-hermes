@@ -1,35 +1,51 @@
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { CompactEngineFixture as Fixture } from './compact-engine-fixture.ts';
+import type { AddressInfo } from 'node:net';
+import { CompactEngineFixture as Fixture, type CompactTextReply, type CompactValues } from './compact-engine-fixture.ts';
 import { CompactMcpHttpServer } from '../server/compact/http-server.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+
+type BenchmarkMode = 'full-baseline' | 'scoped';
+type ScopedCounts = {
+  toolCalls: number; fullCaptures: number; scopedCaptures: number; targetCaptures: number; visitedNodes: number; rawBytes: number;
+  outputBytes: number;
+};
+type ScopedTrial = ScopedCounts & { readonly mode: BenchmarkMode; readonly totalMs: number; readonly rendererTaskMs: number; readonly verified: boolean };
+// Erased at runtime: a counter the synthetic page defines for the callback serialized by page.evaluate.
+declare const window: Window & { calls?: number };
 
 /** Equal business outcome, not equal page coverage. No remote endpoint or model. */
 class ScopedMcpBenchmark {
-  #fixture;
-  #client;
+  readonly #fixture: Fixture;
+  readonly #client: Client;
   #request = 0;
-  constructor(fixture, client) { this.#fixture = fixture; this.#client = client; }
+  constructor(fixture: Fixture, client: Client) { this.#fixture = fixture; this.#client = client; }
 
-  async trial(mode) {
+  async trial(mode: BenchmarkMode): Promise<ScopedTrial> {
     const rows = Array.from({ length: 3000 }, (_, i) => `<article><h2>Result ${i}</h2><p>Research text ${i}</p></article>`).join('');
     const page = await this.#fixture.reset(`<header><h1>Research fixture</h1></header><main aria-label="Workspace">
       <form aria-label="Search panel"><label>Topic<input id="topic"></label><button id="save" type="button">Search</button></form>
       <section aria-label="Results">${rows}</section></main><p id="result"></p>
       <script>window.calls=0;save.onclick=()=>{calls++;document.getElementById('result').textContent=topic.value;};</script>`);
-    const listed = JSON.parse((await this.#client.callTool({ name: 'pane_tabs', arguments: {} })).content[0].text);
-    const tab = this.#fixture.tabFor(listed.tabs[0].tab), managed = tab.page;
+    // Here and in call() below, an MCP result is typed once: the SDK client returns a union with its legacy result shape,
+    // and the engine's JSON (always the first content item, hence the bang) is read as the called tool's success envelope.
+    const listed: CompactValues['pane_tabs'] = JSON.parse((await this.#client.callTool({ name: 'pane_tabs', arguments: {} }) as CompactTextReply).content[0]!.text);
+    // The fresh fixture owns one tab; without it this read still throws, as before.
+    const tab = this.#fixture.tabFor(listed.tabs[0]!.tab), managed = tab.page;
     const cdp = await managed.context().newCDPSession(managed);
     await cdp.send('Performance.enable');
-    const renderer = async () => (await cdp.send('Performance.getMetrics')).metrics.find(m => m.name === 'TaskDuration').value;
-    const counts = { toolCalls: 0, fullCaptures: 0, scopedCaptures: 0, targetCaptures: 0, visitedNodes: 0, rawBytes: 0, outputBytes: 0 };
+    // Chromium always reports TaskDuration; without it this read still throws, as before.
+    const renderer = async (): Promise<number> => (await cdp.send('Performance.getMetrics')).metrics.find(m => m.name === 'TaskDuration')!.value;
+    const counts: ScopedCounts = { toolCalls: 0, fullCaptures: 0, scopedCaptures: 0, targetCaptures: 0, visitedNodes: 0, rawBytes: 0, outputBytes: 0 };
     const originalCapture = managed._snapshotForAI.bind(managed), originalSnapshot = tab.snapshot.bind(tab);
-    let guardSnapshot;
+    let guardSnapshot: string | undefined;
     managed._snapshotForAI = async options => {
       const result = await originalCapture(options);
       counts[options.maxNodes === 1 ? 'targetCaptures' : options.maxNodes ? 'scopedCaptures' : 'fullCaptures']++;
-      counts.visitedNodes += result.coverage.visitedNodes;
+      // The patched adapter reports coverage for every capture (playwright-patch/protocol.ts); without it this still throws.
+      counts.visitedNodes += result.coverage!.visitedNodes;
       counts.rawBytes += Buffer.byteLength(result.full);
       return result;
     };
@@ -41,10 +57,10 @@ class ScopedMcpBenchmark {
         return originalSnapshot();
       };
     }
-    const call = async (name, args) => {
+    const call = async <Name extends keyof CompactValues>(name: Name, args: Record<string, unknown>): Promise<CompactValues[Name]> => {
       const reply = await this.#client.callTool({ name, arguments: args });
       counts.toolCalls++; counts.outputBytes += Buffer.byteLength(JSON.stringify(reply));
-      const data = JSON.parse(reply.content[0].text); assert(!reply.isError, JSON.stringify(data)); return data;
+      const data: CompactValues[Name] = JSON.parse((reply as CompactTextReply).content[0]!.text); assert(!reply.isError, JSON.stringify(data)); return data;
     };
     try {
       const before = await renderer(), started = performance.now();
@@ -71,15 +87,16 @@ class ScopedMcpBenchmark {
     }
   }
 
-  static summarize(trials) {
-    return Object.fromEntries(['full-baseline', 'scoped'].map(mode => {
+  static summarize(trials: readonly ScopedTrial[]): Record<string, Record<string, number>> {
+    return Object.fromEntries((['full-baseline', 'scoped'] as const).map(mode => {
       const selected = trials.filter(trial => trial.mode === mode);
-      const median = key => {
+      const median = (key: keyof ScopedCounts | 'totalMs' | 'rendererTaskMs'): number => {
         const values = selected.map(trial => trial[key]).sort((a, b) => a - b), mid = Math.floor(values.length / 2);
-        return values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
+        // rounds >= 1 gives each mode a measured trial, so the middle indexes exist.
+        return values.length % 2 ? values[mid]! : (values[mid - 1]! + values[mid]!) / 2;
       };
-      return [mode, Object.fromEntries(['totalMs', 'rendererTaskMs', 'toolCalls', 'fullCaptures', 'scopedCaptures',
-        'targetCaptures', 'visitedNodes', 'rawBytes', 'outputBytes'].map(key => [key, median(key)]))];
+      return [mode, Object.fromEntries((['totalMs', 'rendererTaskMs', 'toolCalls', 'fullCaptures', 'scopedCaptures',
+        'targetCaptures', 'visitedNodes', 'rawBytes', 'outputBytes'] as const).map(key => [key, median(key)]))];
     }));
   }
 }
@@ -87,16 +104,19 @@ class ScopedMcpBenchmark {
 const rounds = Number(process.argv[2] ?? 5);
 assert(Number.isSafeInteger(rounds) && rounds >= 1 && rounds <= 10, 'Use 1..10 measured pairs');
 const fixture = new Fixture(), client = new Client({ name: 'owned-scoped-benchmark', version: '1' });
-let server, transport;
+let server: CompactMcpHttpServer | undefined, transport: StreamableHTTPClientTransport | undefined;
 try {
   await fixture.start();
   server = new CompactMcpHttpServer({ host: '127.0.0.1', port: 0, allowedHosts: [], createSession: () => fixture.session().engine });
-  const { port } = await server.start(); server.allowedHosts.add(`127.0.0.1:${port}`);
+  // A listening TCP server reports an AddressInfo, never a pipe name or null.
+  const { port } = await server.start() as AddressInfo; server.allowedHosts.add(`127.0.0.1:${port}`);
   transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`));
-  await client.connect(transport);
-  const benchmark = new ScopedMcpBenchmark(fixture, client), trials = [];
+  // The SDK class declares `get sessionId(): string | undefined`, which exactOptionalPropertyTypes
+  // rejects against Transport's `sessionId?: string`; it is the SDK's own Transport implementation.
+  await client.connect(transport as Transport);
+  const benchmark = new ScopedMcpBenchmark(fixture, client), trials: (ScopedTrial & { readonly round: number })[] = [];
   for (let round = 0; round <= rounds; round++) {
-    const order = round % 2 ? ['scoped', 'full-baseline'] : ['full-baseline', 'scoped'];
+    const order = round % 2 ? ['scoped', 'full-baseline'] as const : ['full-baseline', 'scoped'] as const;
     for (const mode of order) {
       const trial = await benchmark.trial(mode);
       if (round) trials.push({ round, ...trial }); // One warm-up pair excluded.
@@ -110,8 +130,8 @@ try {
   await writeFile('test-results/scoped-mcp.json', JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify(report, null, 2));
 } finally {
-  const errors = [], attempt = async work => { try { await work(); } catch (error) { errors.push(error); } };
-  if (transport?.sessionId) await attempt(() => transport.terminateSession());
+  const errors: unknown[] = [], attempt = async (work: () => Promise<unknown>): Promise<void> => { try { await work(); } catch (error) { errors.push(error); } };
+  if (transport?.sessionId) await attempt(() => transport!.terminateSession()); // Guarded on this line; only the closure loses it.
   await attempt(() => client.close()); await attempt(async () => { await server?.close(); });
   await attempt(() => fixture.close());
   if (errors.length) throw new AggregateError(errors, 'Owned scoped benchmark cleanup failed');

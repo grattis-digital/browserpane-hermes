@@ -1,30 +1,48 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
+import type { Page } from 'playwright';
+
+/** One captured DOM event of the synthetic form, as recorded by the page script in html(). */
+export type FixtureEvent = { readonly type: string; readonly target: string; readonly trusted: boolean; readonly value?: unknown; readonly wallMs: number };
+export type FixtureReceipt = {
+  readonly fullName: string; readonly email: string; readonly plan: string; readonly consent: boolean; readonly events: FixtureEvent[];
+};
+/** `window.__mcpFixture` as written by the page script in html(); `receipt` exists on the receipt page only. */
+type FixtureGlobal = {
+  readonly token: string; readonly page: string; readonly events: FixtureEvent[]; readonly readyWallMs: number;
+  readonly receipt?: FixtureReceipt | null;
+};
+export type FixtureState = FixtureGlobal & { readonly bodyToken: string | undefined; readonly title: string; readonly rowCount: number };
+// Erased at runtime: names the fixture page's own global for the callback serialized by page.evaluate in read().
+declare const window: Window & { __mcpFixture: FixtureGlobal };
 
 /** Only synthetic pages, served at an unguessable path on a newly bound loopback port. */
 export class McpBaselineFixture {
-  #token = randomUUID();
-  #server;
-  #origin;
+  readonly #token = randomUUID();
+  #server: Server | undefined;
+  #origin: string | undefined;
   static tableRows = 120;
-  async start() {
+  async start(): Promise<void> {
     this.#server = createServer((request, response) => {
       const path = request.url?.split('?')[0], page = path?.split('/')[2];
-      if (request.method !== 'GET' || path !== `/${this.#token}/${page}` || !['form', 'receipt', 'table'].includes(page)) {
+      if (request.method !== 'GET' || page === undefined || path !== `/${this.#token}/${page}` || !['form', 'receipt', 'table'].includes(page)) {
         response.writeHead(404).end(); return;
       }
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
         'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'" });
       response.end(this.html(page));
     });
-    await new Promise((resolve, reject) => { this.#server.once('error', reject); this.#server.listen(0, '127.0.0.1', resolve); });
-    this.#origin = `http://127.0.0.1:${this.#server.address().port}`;
+    // The two bangs: #server was assigned by the statement above; only the closure loses that narrowing.
+    await new Promise<void>((resolve, reject) => { this.#server!.once('error', reject); this.#server!.listen(0, '127.0.0.1', resolve); });
+    // A listening TCP server reports an AddressInfo, never a pipe name or null.
+    this.#origin = `http://127.0.0.1:${(this.#server.address() as AddressInfo).port}`;
   }
-  origin() { assert(this.#origin, 'Fixture not started'); return this.#origin; }
-  token() { return this.#token; }
-  url(page) { assert(['form', 'receipt', 'table'].includes(page)); return `${this.origin()}/${this.#token}/${page}`; }
-  html(page) {
+  origin(): string { assert(this.#origin, 'Fixture not started'); return this.#origin; }
+  token(): string { return this.#token; }
+  url(page: string): string { assert(['form', 'receipt', 'table'].includes(page)); return `${this.origin()}/${this.#token}/${page}`; }
+  html(page: string): string {
     const head = `<!doctype html><meta charset="utf-8"><title>Synthetic MCP ${page}</title><body data-fixture="${this.#token}"><h1>Synthetic ${page}</h1>`;
     const common = `window.__mcpFixture={token:${JSON.stringify(this.#token)},page:${JSON.stringify(page)},events:[],readyWallMs:performance.timeOrigin+performance.now()};`;
     if (page === 'form') return head + `<form id="contact"><label>Full name<input id="full-name" name="fullName" required></label>
@@ -51,14 +69,14 @@ export class McpBaselineFixture {
       Array.from({ length: McpBaselineFixture.tableRows }, (_, index) => `<tr><td>ROW-${String(index).padStart(3, '0')}</td><td>Synthetic inventory item ${index}</td><td>${index + 1}</td></tr>`).join('') +
       `</tbody></table><script>${common}</script>`;
   }
-  async read(page, expectedPage) {
+  async read(page: Pick<Page, 'url' | 'evaluate'>, expectedPage: string): Promise<FixtureState> {
     assert.equal(page.url(), this.url(expectedPage), 'Oracle must observe this run’s exact synthetic page');
     const state = await page.evaluate(() => ({ ...window.__mcpFixture,
       bodyToken: document.body.dataset.fixture, title: document.title, rowCount: document.querySelectorAll('tbody tr').length }));
     assert.equal(state.token, this.#token); assert.equal(state.bodyToken, this.#token); assert.equal(state.page, expectedPage);
     return state;
   }
-  async close() {
+  async close(): Promise<void> {
     if (!this.#server) return;
     const server = this.#server; this.#server = undefined;
     server.closeAllConnections(); await new Promise(resolve => server.close(resolve));

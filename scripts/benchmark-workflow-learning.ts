@@ -3,20 +3,28 @@ import { randomUUID, createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { arch, platform } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { McpBaselineMetrics } from './mcp-baseline-metrics.ts';
+import { McpBaselineMetrics, type Distribution } from './mcp-baseline-metrics.ts';
 import { McpBaselineSession } from './mcp-baseline-session.ts';
-import { WorkflowReportDriver } from './workflow-report-driver.ts';
+import { WorkflowReportDriver, type ReportTrial } from './workflow-report-driver.ts';
 import { WorkflowReportFixture } from './workflow-report-fixture.ts';
 
-async function main() {
+/** The written JSON report. Key order is the assignment order in main(); the optional parts are added as the run progresses. */
+type LearningReport = {
+  schemaVersion: number; samples: number; modelCalls: number; billedTokens: null; costUsd: null; trials: ReportTrial[];
+  environment: { platform: string; architecture: string; node: string }; scope: string; accounting: string;
+  harnessSha256?: Record<string, string>; passed?: boolean; error?: string; cleanupFailed?: boolean;
+  summary?: Record<string, Record<string, Distribution> | null>;
+};
+
+async function main(): Promise<void> {
   const samples = Number(process.argv[2] ?? 3);
   assert(Number.isInteger(samples) && samples >= 1 && samples <= 30);
   const token = randomUUID(), fixture = new WorkflowReportFixture(token);
-  let session;
+  let session: McpBaselineSession | undefined;
   const metrics = new McpBaselineMetrics(), controller = new AbortController();
   const interrupt = () => controller.abort(new Error('Workflow benchmark interrupted'));
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, interrupt);
-  const report = { schemaVersion: 1, samples, modelCalls: 0, billedTokens: null, costUsd: null, trials: [],
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.once(signal, interrupt);
+  const report: LearningReport = { schemaVersion: 1, samples, modelCalls: 0, billedTokens: null, costUsd: null, trials: [],
     environment: { platform: platform(), architecture: arch(), node: process.version },
     scope: 'Owned synthetic export over real HTTP MCP. Fresh profile per paired parameter case; both arms share that profile. Scripted drivers, NOT learned workflows, bulk-download endurance, model tests, or Raspberry Pi measurements.',
     accounting: 'totalMs includes observation, navigation, input, download and independent oracle; startup excluded. JSON bytes are MCP results, not wire bytes or tokens. No timing threshold.' };
@@ -44,14 +52,14 @@ async function main() {
       report.trials.push(trial); assert.equal(trial.toolCompleted, true); assert.equal(trial.verified, false);
     }
     report.passed = true;
-  } catch (error) { report.passed = false; report.error = error.message; process.exitCode = 1; }
+  } catch (error) { report.passed = false; report.error = error instanceof Error ? error.message : String(error); process.exitCode = 1; }
   finally {
     const cleanup = await Promise.allSettled([session?.close(), fixture.close()]);
     if (cleanup.some(row => row.status === 'rejected')) { report.passed = false; report.cleanupFailed = true; process.exitCode = 1; }
-    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.off(signal, interrupt);
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(signal, interrupt);
     report.summary = Object.fromEntries(['separate', 'batched'].map(mode => {
       const rows = report.trials.filter(row => row.mode === mode && row.fault === 'none');
-      return [mode, rows.length ? Object.fromEntries(['totalMs', 'mcpMs', 'mcpCalls', 'responseJsonBytes']
+      return [mode, rows.length ? Object.fromEntries((['totalMs', 'mcpMs', 'mcpCalls', 'responseJsonBytes'] as const)
         .map(key => [key, McpBaselineMetrics.distribution(rows.map(row => row[key]))])) : null];
     }));
     const directory = new URL('../test-results/', import.meta.url);

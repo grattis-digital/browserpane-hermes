@@ -1,17 +1,35 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { McpBaselineSession } from './mcp-baseline-session.ts';
+import type { WorkflowReportFixture } from './workflow-report-fixture.ts';
+import type { ExpectedReport } from './workflow-report-oracle.ts';
+
+/** JSON printed by the workflow_runner CLI and the warm worker. Process output: every field is optional until a check asserts it. */
+export type WorkflowReply = {
+  readonly runId?: string; readonly digest?: string; readonly state?: string; readonly code?: string | null; readonly error?: string;
+  readonly verified?: boolean; readonly cancelRequested?: boolean; readonly policyWaitMs?: number; readonly mcpCalls?: number;
+  readonly pacing?: { readonly admissions?: number }; readonly active?: boolean; readonly pollAfterMs?: number;
+  readonly ready?: boolean; readonly executions?: unknown[]; readonly opened?: number;
+  readonly metrics?: { readonly closed?: number; readonly sameTask?: boolean };
+};
+/** One finished CLI process: `result` is its parsed stdout, absent exactly when a `signal` ended it. */
+export type CommandOutcome = {
+  readonly exitCode: number | null; readonly wallMs: number; readonly result?: WorkflowReply; readonly signal?: NodeJS.Signals;
+};
+export type PrepareOptions = { readonly store?: string; readonly catalog?: string; readonly pacing?: object | null };
 
 /** Invokes the actual Python/SDK CLI against owned fixture resources only. */
 export class WorkflowReplayDriver {
-  #python; #root; #session; #fixture; #signal; #paths; #child;
-  constructor(python, root, session, fixture, signal) {
+  readonly #python: string; readonly #root: string; readonly #session: McpBaselineSession; readonly #fixture: WorkflowReportFixture;
+  readonly #signal: AbortSignal | undefined; #paths: string[] | undefined; #child: ChildProcess | undefined;
+  constructor(python: string, root: string, session: McpBaselineSession, fixture: WorkflowReportFixture, signal?: AbortSignal) {
     assert(python); this.#python = python; this.#root = root; this.#session = session;
     this.#fixture = fixture; this.#signal = signal;
   }
-  async prepare(expected, suffix = 'run', endpoint = this.#session.endpoint(), { store, catalog, pacing = null } = {}) {
+  async prepare(expected: ExpectedReport, suffix = 'run', endpoint = this.#session.endpoint(), { store, catalog, pacing = null }: PrepareOptions = {}): Promise<string> {
     assert(/^[a-z0-9-]{1,32}$/.test(suffix));
     const directory = join(this.#root, suffix);
     await mkdir(directory, { mode: 0o700 });
@@ -31,27 +49,30 @@ export class WorkflowReplayDriver {
     // Test-owned review acknowledgement only. Never run this auto-approval helper on operator inputs.
     const review = await this.command('review');
     assert.equal(review.exitCode, 0);
-    assert.equal('pacing' in review.result, pacing !== null);
-    const approved = await this.command('approve', ['--digest', review.result.digest]);
-    assert.equal(approved.exitCode, 0); assert.equal(approved.result.state, 'approved');
+    // The bangs below: exit code 0 (asserted) means no signal ended the CLI, so its stdout was parsed. A successful review
+    // prints its digest and an approved run its ID; without them spawn() still rejects the missing argument, as before.
+    assert.equal('pacing' in review.result!, pacing !== null);
+    const approved = await this.command('approve', ['--digest', review.result!.digest!]);
+    assert.equal(approved.exitCode, 0); assert.equal(approved.result?.state, 'approved');
     if (catalog) {
-      const registered = await this.command('register', ['--run-id', approved.result.runId, '--catalog', catalog]);
+      const registered = await this.command('register', ['--run-id', approved.result.runId!, '--catalog', catalog]);
       assert.equal(registered.exitCode, 0, JSON.stringify(registered));
     }
-    return approved.result.runId;
+    return approved.result.runId!;
   }
-  command(op, args = []) {
+  command(op: string, args: readonly string[] = []): Promise<CommandOutcome> {
     assert(this.#paths && ['review', 'approve', 'register', 'run', 'status', 'cancel', 'reconcile', 'abandon'].includes(op));
     this.#signal?.throwIfAborted();
-    return new Promise((resolve, reject) => {
+    return new Promise<CommandOutcome>((resolve, reject) => {
       const started = performance.now();
-      const child = spawn(this.#python, ['-m', 'workflow_runner.cli', op, ...this.#paths, ...args], {
+      // #paths was asserted on entry; only this executor closure loses that narrowing.
+      const child = spawn(this.#python, ['-m', 'workflow_runner.cli', op, ...this.#paths!, ...args], {
         env: { PATH: process.env.PATH, LANG: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1',
           PYTHONPATH: fileURLToPath(new URL('../hermes', import.meta.url)) }, stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.#child = child;
-      let stdout = '', stderr = '', failure;
-      const stop = () => { failure = new Error('Owned recipe CLI interrupted'); child.kill('SIGKILL'); };
+      let stdout = '', stderr = '', failure: Error | undefined;
+      const stop = (): void => { failure = new Error('Owned recipe CLI interrupted'); child.kill('SIGKILL'); };
       const timer = setTimeout(stop, 60000);
       this.#signal?.addEventListener('abort', stop, { once: true });
       child.stdout.on('data', chunk => { stdout += chunk; if (stdout.length > 65536) stop(); });
@@ -66,5 +87,5 @@ export class WorkflowReplayDriver {
       });
     });
   }
-  interruptOwnedChild() { assert(this.#child && this.#child.exitCode === null); this.#child.kill('SIGKILL'); }
+  interruptOwnedChild(): void { assert(this.#child && this.#child.exitCode === null); this.#child.kill('SIGKILL'); }
 }

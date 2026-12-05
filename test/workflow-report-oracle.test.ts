@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { WorkflowReportOracle } from '../scripts/workflow-report-oracle.ts';
+import { WorkflowReportOracle, type ExpectedReport } from '../scripts/workflow-report-oracle.ts';
 
 class ReportCase {
-  expected() { return { period: '2026-03', rows: [{ code: 'ITEM-0001', quantity: 3 }, { code: 'ITEM-0002', quantity: 6 }] }; }
-  artifact(changes = {}) { return { completed: true, requests: 1, clicks: 1, trusted: true, requestedPeriod: '2026-03',
+  expected(): ExpectedReport { return { period: '2026-03', rows: [{ code: 'ITEM-0001', quantity: 3 }, { code: 'ITEM-0002', quantity: 6 }] }; }
+  artifact(changes: object = {}) { return { completed: true, requests: 1, clicks: 1, trusted: true, requestedPeriod: '2026-03',
     filename: 'report-2026-03.csv', csv: 'period,code,quantity\n2026-03,ITEM-0001,3\n2026-03,ITEM-0002,6\n', ...changes }; }
 }
 

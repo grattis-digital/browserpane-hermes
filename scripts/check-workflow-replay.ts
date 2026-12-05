@@ -9,13 +9,22 @@ import { WorkflowReportFixture } from './workflow-report-fixture.ts';
 import { WorkflowReplayDriver } from './workflow-replay-driver.ts';
 import { WorkflowMcpProxy } from './workflow-mcp-proxy.ts';
 
-async function main() {
+type ReplayCase = {
+  readonly fault: string; readonly verified: boolean | undefined; readonly state: string | undefined; readonly code: string | null | undefined;
+  readonly clicks: number; readonly processCrashReconciled: boolean;
+};
+/** The written JSON report. Key order is the assignment order in main(); the optional parts are added as the run progresses. */
+type ReplayCheckReport = { cases: ReplayCase[]; modelCalls: number; scope: string; passed?: boolean; error?: string; cleanupFailed?: boolean };
+// Erased at runtime: names the fixture page's state object for the callback serialized by page.evaluate.
+declare const window: Window & { __workflowFixture: { clicks: number } };
+
+async function main(): Promise<void> {
   const token = randomUUID(), root = await realpath(await mkdtemp(join(tmpdir(), 'bph-replay-check-')));
   const python = process.env.BPANE_WORKFLOW_PYTHON ?? 'python3', controller = new AbortController();
   const interrupt = () => controller.abort();
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, interrupt);
-  const report = { cases: [], modelCalls: 0, scope: 'Owned Chromium + actual Python MCP SDK/CLI. Synthetic data only; no production/Pi/model tests.' };
-  let session, fixture, proxy;
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.once(signal, interrupt);
+  const report: ReplayCheckReport = { cases: [], modelCalls: 0, scope: 'Owned Chromium + actual Python MCP SDK/CLI. Synthetic data only; no production/Pi/model tests.' };
+  let session: McpBaselineSession | undefined, fixture: WorkflowReportFixture | undefined, proxy: WorkflowMcpProxy | undefined;
   try {
     for (const fault of ['none', 'wrong-period', 'empty', 'wrong-schema', 'wrong-value', 'renamed', 'duplicate',
       'wrong-marker', 'wrong-route', 'layout', 'human-change', 'dom-replacement', 'process-crash', 'browser-restart']) {
@@ -24,30 +33,33 @@ async function main() {
       const expected = fixture.select('2026-06', ['wrong-period', 'empty', 'wrong-schema', 'wrong-value'].includes(fault) ? fault : 'none');
       await fixture.start(); session = new McpBaselineSession(); await session.start(fixture, { engine: 'compact' });
       const page = session.initialPage();
-      let injected = false, driver, crashed = false;
+      let injected = false, driver: WorkflowReplayDriver | undefined, crashed = false;
+      // Inside the page callbacks serialized below, each bang names an element that WorkflowReportFixture's page always
+      // contains (its h1 and #export link). In the hooks, `driver` and `fixture` are assigned before the proxy forwards
+      // any request; only these closures lose that narrowing.
       proxy = new WorkflowMcpProxy(session.endpoint(), {
         before: async tool => {
           if (tool !== 'pane_flow') return;
-          if (fault === 'human-change') await page.evaluate(() => { document.querySelector('h1').textContent = 'Another account'; });
-          if (fault === 'dom-replacement') await page.evaluate(() => { const e = document.getElementById('export'); e.replaceWith(e.cloneNode(true)); });
+          if (fault === 'human-change') await page.evaluate(() => { document.querySelector('h1')!.textContent = 'Another account'; });
+          if (fault === 'dom-replacement') await page.evaluate(() => { const e = document.getElementById('export')!; e.replaceWith(e.cloneNode(true)); });
         },
         after: async tool => {
           if (tool === 'pane_flow' && ['process-crash', 'browser-restart'].includes(fault) && !crashed) {
-            crashed = true; driver.interruptOwnedChild(); return;
+            crashed = true; driver!.interruptOwnedChild(); return;
           }
           if (tool !== 'pane_act' || injected) return;
           injected = true;
           await page.evaluate(kind => {
-            const link = document.getElementById('export');
+            const link = document.getElementById('export')!;
             if (kind === 'renamed') link.textContent = 'Generate document';
             if (kind === 'duplicate') link.after(link.cloneNode(true));
-            if (kind === 'wrong-marker') document.querySelector('h1').textContent = 'Another account';
+            if (kind === 'wrong-marker') document.querySelector('h1')!.textContent = 'Another account';
             if (kind === 'layout') {
               const wrapper = document.createElement('section'); wrapper.style.padding = '50px';
               document.body.append(wrapper); wrapper.append(link);
             }
           }, fault);
-          if (fault === 'wrong-route') await page.goto(fixture.url('report') + '?account=other');
+          if (fault === 'wrong-route') await page.goto(fixture!.url('report') + '?account=other');
         },
       });
       await proxy.start();
@@ -58,7 +70,7 @@ async function main() {
       if (['process-crash', 'browser-restart'].includes(fault)) {
         assert.equal(result.signal, 'SIGKILL');
         const duplicate = await driver.command('run', ['--run-id', run]);
-        assert.equal(duplicate.result.state, 'exporting');
+        assert.equal(duplicate.result?.state, 'exporting');
         if (fault === 'browser-restart') {
           assert.equal((await fixture.diagnostics(page)).clicks, 1);
           assert.equal((await session.artifactFiles()).length, 1);
@@ -82,13 +94,13 @@ async function main() {
       await session.close(); session = undefined; await fixture.close(); fixture = undefined;
     }
     report.passed = true;
-  } catch (error) { report.passed = false; report.error = error.message; process.exitCode = 1; }
+  } catch (error) { report.passed = false; report.error = error instanceof Error ? error.message : String(error); process.exitCode = 1; }
   finally {
     const cleanup = await Promise.allSettled([proxy?.close(), session?.close(), fixture?.close()]);
     if (cleanup.some(row => row.status === 'rejected')) { report.passed = false; report.cleanupFailed = true; process.exitCode = 1; }
     assert(basename(root).startsWith('bph-replay-check-')); assert.equal(await realpath(root), root);
     await rm(root, { recursive: true });
-    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.off(signal, interrupt);
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(signal, interrupt);
     const directory = new URL('../test-results/', import.meta.url); await mkdir(directory, { recursive: true });
     const output = new URL(`workflow-replay-check-${token}.json`, directory);
     await writeFile(output, JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });

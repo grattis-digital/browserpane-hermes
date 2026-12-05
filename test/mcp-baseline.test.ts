@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { Page } from 'playwright';
 import { McpBaselineFixture } from '../scripts/mcp-baseline-fixture.ts';
 import { McpBaselineMetrics } from '../scripts/mcp-baseline-metrics.ts';
 import { McpBaselineSession } from '../scripts/mcp-baseline-session.ts';
-import { McpBenchmarkWorkflow } from '../scripts/mcp-baseline-workflow.ts';
+import { McpBenchmarkWorkflow, type FormValues } from '../scripts/mcp-baseline-workflow.ts';
 import { PlaywrightMcpBaselineBackend } from '../scripts/benchmark-mcp-baseline.ts';
 import { CompactMcpBenchmarkBackend } from '../scripts/mcp-compact-workflow.ts';
 
@@ -26,10 +27,10 @@ test('warmups are retained raw but excluded from summaries; MCP errors cannot pa
   const metrics = new McpBaselineMetrics();
   await metrics.measure({ operation: 'read', iteration: 0, warmup: true }, async () => ({ content: [{ type: 'text', text: 'long warmup' }] }));
   await metrics.measure({ operation: 'read', iteration: 1, warmup: false }, async () => ({ content: [{ type: 'text', text: 'ok' }] }));
-  assert.equal(metrics.samples().length, 2); assert.equal(metrics.summarize().read.latencyMs.samples, 1);
-  assert.equal(metrics.summarize().read.textBytes.median, 2);
+  assert.equal(metrics.samples().length, 2); assert.equal(metrics.summarize().read?.latencyMs.samples, 1);
+  assert.equal(metrics.summarize().read?.textBytes.median, 2);
   await assert.rejects(metrics.measure({ operation: 'failed', iteration: 1 }, async () => ({ isError: true })), /MCP tool failed/);
-  assert.equal(metrics.samples().at(-1).isError, true);
+  assert.equal(metrics.samples().at(-1)?.isError, true);
   assert(!Object.hasOwn(metrics.summarize(), 'failed'));
 });
 
@@ -52,7 +53,7 @@ test('paginated operation totals sum calls before computing per-workflow percent
   const calls = [3, 8].map(latencyMs => ({ operation: 'observe.table', latencyMs, jsonBytes: 100, textBytes: 80, estimatedTextTokensCharsDiv4: 20 }));
   const operations = McpBaselineMetrics.totals(calls);
   assert.deepEqual(operations['observe.table'], { calls: 2, latencyMs: 11, jsonBytes: 200, textBytes: 160, estimatedTextTokensCharsDiv4: 40 });
-  assert.equal(McpBaselineMetrics.summarizeTotals([{ operations }])['observe.table'].latencyMs.median, 11);
+  assert.equal(McpBaselineMetrics.summarizeTotals([{ operations }])['observe.table']?.latencyMs?.median, 11);
 });
 
 test('compact adapter sums full pagination then reads an exact observed table summary over MCP', async () => {
@@ -64,14 +65,14 @@ test('compact adapter sums full pagination then reads an exact observed table su
     { v: 1, lease: 'owned', tab: 't1', view: 'view2', data: { rows: 120, headers: ['Code', 'Description', 'Quantity'],
       first: ['ROW-000', 'Synthetic inventory item 0', '1'], last: ['ROW-119', 'Synthetic inventory item 119', '120'],
       numeric: { column: 2, count: 120, nonNumeric: 0, sum: 7260, min: 1, max: 120 } } }];
-  const requests = [], metrics = new McpBaselineMetrics();
+  const requests: { name: string; arguments: Record<string, unknown> }[] = [], metrics = new McpBaselineMetrics();
   const backend = new CompactMcpBenchmarkBackend({ callTool: async request => {
     requests.push(request); assert(payloads.length); return { content: [{ type: 'text', text: JSON.stringify(payloads.shift()) }] };
   } }, metrics);
   await backend.initialize(); backend.trial(0, false);
   await backend.observeTable();
   assert.deepEqual(await backend.readTable(), { rows: 120, total: 7260, first: 'ROW-000', last: 'ROW-119' });
-  assert.equal(metrics.samples().length, 3); assert.deepEqual(requests[3].arguments, { cursor: 'view1' });
+  assert.equal(metrics.samples().length, 3); assert.deepEqual(requests[3]?.arguments, { cursor: 'view1' });
   assert.deepEqual(requests.at(-1), { name: 'pane_read', arguments: { tab: 't1', view: 'view2', ref: 'e999', mode: 'summary', column: 2 } });
   assert.equal(payloads.length, 0);
 });
@@ -88,10 +89,15 @@ test('compact navigation cannot silently repair an empty automatic observation w
   assert.equal(payloads.length, 0);
 });
 
-function receipt() {
+type ReceiptEvent = { type: string; target: string; value: string | boolean | undefined; trusted: boolean; wallMs: number };
+/** A mutable receipt page state, so each case below can corrupt its own clone. */
+type ReceiptState = { receipt: { fullName: string; email: string; plan: string; consent: boolean; events: ReceiptEvent[] } };
+
+function receipt(): { expected: FormValues; state: ReceiptState } {
   const expected = McpBenchmarkWorkflow.expected(3);
-  const events = [['input', 'full-name', expected.fullName], ['input', 'email', expected.email],
-    ['input', 'plan', expected.plan], ['click', 'consent', true], ['click', 'BUTTON'], ['submit', 'contact']]
+  const rows: [type: string, target: string, value?: string | boolean][] = [['input', 'full-name', expected.fullName], ['input', 'email', expected.email],
+    ['input', 'plan', expected.plan], ['click', 'consent', true], ['click', 'BUTTON'], ['submit', 'contact']];
+  const events = rows
     .map(([type, target, value], index) => ({ type, target, value, trusted: target !== 'plan', wallMs: 100 + index }));
   return { expected, state: { receipt: { ...expected, events } } };
 }
@@ -99,11 +105,12 @@ function receipt() {
 test('state oracle accepts Playwright select semantics but requires trusted fill/click/submit', () => {
   const { state, expected } = receipt();
   assert.equal(McpBenchmarkWorkflow.verifyReceipt(state, expected).submitWallMs, 105);
+  // receipt() builds six events, so the indexed ones below exist.
   for (const mutation of [
-    value => { value.receipt.email = 'wrong@example.invalid'; },
-    value => { value.receipt.events[0].trusted = false; },
-    value => { value.receipt.events.push({ ...value.receipt.events[4] }); },
-    value => { value.receipt.events[5].trusted = false; },
+    (value: ReceiptState) => { value.receipt.email = 'wrong@example.invalid'; },
+    (value: ReceiptState) => { value.receipt.events[0]!.trusted = false; },
+    (value: ReceiptState) => { value.receipt.events.push({ ...value.receipt.events[4]! }); },
+    (value: ReceiptState) => { value.receipt.events[5]!.trusted = false; },
   ]) { const altered = structuredClone(state); mutation(altered); assert.throws(() => McpBenchmarkWorkflow.verifyReceipt(altered, expected)); }
 });
 
@@ -113,12 +120,13 @@ test('fixture serves only synthetic loopback paths and does not accept POST muta
     await fixture.start(); assert.match(fixture.origin(), /^http:\/\/127\.0\.0\.1:\d+$/);
     for (const page of ['form', 'receipt', 'table']) {
       const response = await fetch(fixture.url(page)); assert.equal(response.status, 200);
-      assert(response.headers.get('content-security-policy').includes("default-src 'none'"));
+      assert(response.headers.get('content-security-policy')?.includes("default-src 'none'"));
       assert((await response.text()).includes(fixture.token()));
     }
     assert.equal((await fetch(fixture.origin() + '/unowned')).status, 404);
     assert.equal((await fetch(fixture.url('form'), { method: 'POST' })).status, 404);
     assert.equal((fixture.html('table').match(/<tr>/g) ?? []).length, 121);
-    await assert.rejects(fixture.read({ url: () => 'https://unowned.invalid' }, 'form'), /exact synthetic page/);
+    // Test double: read() must reject on the page URL before it evaluates anything, so only url() is implemented.
+    await assert.rejects(fixture.read({ url: () => 'https://unowned.invalid' } as Pick<Page, 'url' | 'evaluate'>, 'form'), /exact synthetic page/);
   } finally { await fixture.close(); }
 });
