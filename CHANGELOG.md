@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — Rust and TypeScript migration
+
+- Ports every tracked C source to Rust, following the upstream project's language
+  split: the `gpu-compact` EGL/GLES adapter, the XDamage observer, the Xorg DDX
+  module shell (`native/gpu-dummy/driver/`, bindings generated at build time from
+  the installed Xorg SDK headers), the X11/EGL/lease probes
+  (`native/gpu-dummy/clients/`) and the Vulkan compute consumer
+  (`native/vulkan-lease/`). The `BPANE-GPU-LEASE` wire format now has a single
+  definition in the dependency-free core crate. The default-off Chromium source
+  overlay and its standalone test stay C++, because they are Chromium source.
+- Converts every wrapper `.mjs`/`.cjs` module under `server/`, `scripts/` and
+  `test/` to strict TypeScript. `npm run check` is a required gate. Host tooling
+  and tests run with Node's built-in type stripping (Node 22.18 or newer); the
+  runtime image installs `tsc`-compiled JavaScript and never executes TypeScript.
+- No protocol, wire-format, MCP tool or configuration change is intended.
+  Evidence for the ports is local and synthetic (software fixtures, differential
+  output against the previous C builds, existing unit and container checks). No
+  Rust port has run on Raspberry Pi/V3D hardware: every recorded hardware result
+  was measured with the C predecessors and must be repeated before it is relied on.
+
 ## Unreleased — compact MCP experiment
 
 - Adds Pane MCP v1: five focused tools over standard private MCP HTTP, retaining
