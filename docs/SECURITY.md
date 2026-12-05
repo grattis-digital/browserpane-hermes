@@ -295,10 +295,16 @@ and explicit hardware authorization boundaries; passing the standalone policy
 does not qualify the modified browser.
 
 `compose.gpu-dummy-test.yaml` is a standalone opt-in lab, not an application
-override. It runs new native Xorg driver code with a Rust core and C adapter;
-Rust does not make Xorg, the adapter, Mesa or kernel drivers memory-safe.
-The isolated Pi 4 synthetic display gate passes; Chromium and viewer execution
-are not qualified. Never attach an existing browser,
+override. It runs new native Xorg driver code: a dependency-free Rust core and
+a Rust module shell that calls Xorg, glamor, libdrm, GBM and EGL through
+`unsafe` FFI. Its structure layouts are generated from the installed headers at
+build time, but Rust does not make Xorg, that FFI boundary, Mesa or kernel
+drivers memory-safe, and a Rust panic aborts the X server. The module's build
+stage downloads the locked bindgen crates and runs their build scripts; they are
+build-time inputs to trust, not linked into the module. The isolated Pi 4
+synthetic display gate passed with the previous C adapter; the Rust module has
+run only in the software fixture and has not been executed on GPU hardware.
+Chromium and viewer execution are not qualified. Never attach an existing browser,
 credential-bearing profile, host display or unrelated X11 client to it.
 
 The lab grants one verified V3D render-node alias to UID10000 plus its device
@@ -348,7 +354,8 @@ bounded probes, not continuously, and leaves a private ownership/report record
 for recovery if the harness is killed. Inspect exact identity before manual
 cleanup; never prune unrelated resources. Reports contain host/container metadata
 and must remain private until sanitized. Imported test images and reports are
-not automatically deleted. The optional ASAN fixture instruments only the C adapter, not the whole stack.
+not automatically deleted. The optional ASAN fixture instruments only the software
+variant of the Rust module, not the Rust standard library, Xorg, Mesa or any GPU path.
 
 ## Explicitly authorized render-pipeline pilot
 

@@ -1,16 +1,25 @@
 # Experimental GPU-backed X11 virtual display
 
 This is a new Xorg DDX, not a patch claiming that `xf86-video-dummy` becomes
-accelerated. A dependency-free **Rust core** owns bounded geometry and the
-synthetic Present clock; a small **C ABI adapter** uses the installed Xorg headers
-and delegates rendering/buffer handling to Mesa/glamor. It is not a pure-Rust
-X server, a kernel driver, or an end-to-end zero-copy capture implementation.
+accelerated. A dependency-free **Rust core** owns bounded geometry, the synthetic
+Present clock, lease-slot policy and the lease wire format. A **Rust module
+shell** (`driver/`) implements the Xorg callbacks against bindings generated at
+build time from the installed Xorg headers and delegates rendering/buffer
+handling to Mesa/glamor. It is not a pure-Rust X server, a kernel driver, or an
+end-to-end zero-copy capture implementation: Xorg, Mesa and the kernel remain C.
 
 Status: **experimental**. The GPU Compose option selects this driver's live
 Vulkan target; CPU Compose does not. The isolated display tests cover EGL pixels,
 resize, Present and lifecycle, not universal browser/driver compatibility.
 See [operator enablement](../../README.md#rendering-modes) and
 [live capture, video and recovery](../../docs/GPU_LIVE_TEST.md).
+
+**Port status.** The module shell was ported from a C adapter to Rust. The Rust
+module has only been executed in the software fixture and in the missing-device
+negative test. Its V3D, glamor/EGL, DRI3, DMA-BUF, fence, frame-lease and UIF
+paths have **not** run on any GPU. Every Raspberry Pi result in this repository
+was measured with the previous C adapter and does not qualify the Rust module;
+repeat the [hardware qualification](#isolated-raspberry-pi-qualification) first.
 
 ## Implementation
 
@@ -21,25 +30,55 @@ See [operator enablement](../../README.md#rendering-modes) and
   frame periods derived from an epoch rather than accumulated rounding. At most
   256 queued events, duplicate rejection, cancellation and no idle frame timer.
   It is a virtual clock, not physical scanout timing or a throughput guarantee.
-- `src/ffi.rs`: opaque Rust-owned state. Only fixed-width scalars, booleans and
-  pointers to bounded output arrays cross FFI; no guessed Xorg struct layouts.
-  Xorg's main thread owns all calls; timers are cancelled before freeing state.
-- `abi/driver.c`: one render node at `/dev/bpane-render`, verified as the kernel
+- `src/lease.rs`, `src/lease_wire.rs`, `src/policy.rs`: three-slot lease pool and
+  per-slot damage, the `BPANE-GPU-LEASE` request/reply layout (16 and 128 bytes,
+  with compile-time size/offset assertions and exact byte fixtures), and the
+  mode, screen-size, renderer and environment decisions. The core crate forbids
+  `unsafe` and has no dependencies. `abi/lease-wire.h` is the same wire format
+  for the C test clients.
+- `driver/build.rs`, `driver/bindings/`: bindgen parses the installed Xorg,
+  glamor, DRI3, Present, RandR, Damage, libdrm, GBM and libepoxy headers with the
+  flags from `pkg-config` and emits only an explicit allowlist, with compile-time
+  size, alignment and field-offset assertions. No Xorg layout is written by hand.
+  Function-like and pointer-cast macros are evaluated by clang, not copied. The
+  hand-written layouts are the lease wire format and the 16-byte V3D
+  `CREATE_BO` argument in `driver/src/lease/v3d_uapi.rs`, both asserted.
+- `driver/src/xorg.rs`: the header `static inline`s and macros that have no
+  linkable symbol, reimplemented from their installed definitions:
+  `dixLookupPrivate`/`dixGetPrivate`/`dixGetPrivateAddr`, `rrGetScrPriv`,
+  `RegionNumRects`/`RegionRects`/`RegionExtents`, and the `EGL_NO_DISPLAY`/
+  `EGL_NO_SYNC_KHR` comparisons. GL/EGL entry points are called through
+  libepoxy's exported dispatch pointers, which is what its macros expand to.
+- `driver/src/state.rs`, `driver/src/screen.rs`: Rust-owned per-screen state behind
+  the driver-private pointer. Xorg's main thread owns all calls; state borrows
+  never span a call into Xorg; timers are freed before the state is released.
+- `driver/src/module.rs`, `driver/src/preinit.rs`: the `bpaneModuleData` loader
+  record and one render node at `/dev/bpane-render`, verified as the kernel
   `v3d` DRM render device. EGL must report V3D. No KMS, DRM master, connector,
   physical monitor, console, input-device access or software-fallback switch.
-- `abi/surface.c`: glamor GPU root pixmap, cleared before publication; resize
-  preserves the overlapping area and replaces existing window backing references.
-  Allocation failure leaves the current root intact. Ordinary X11 readback remains
-  supported and still synchronizes/copies pixels to CPU memory.
-- `abi/randr.c`: one `DUMMY0` output, origin-only, no rotation/transform/multihead.
-  Revalidation uses Xorg's full root-clip lifecycle, including existing GCs and
-  child windows. Arbitrary accepted mode names do not change the 60 Hz clock;
-  only 59–61 Hz progressive modelines are accepted in this experiment.
-- `abi/present.c`: real copy-present via Xorg, bounded timer delivery and GPU
-  submission. No fictitious pageflip, scanout-completion or explicit-fence claim.
-- `abi/dri3.c`: fresh render-node file context per client, with device identity
-  checked against the server FD. Standard glamor import/export/format/modifier
-  APIs handle buffers; there is no custom CPU-shadow copy implementation.
+- `driver/src/surface.rs`, `driver/src/root.rs`: glamor GPU root pixmap, cleared
+  before publication; resize preserves the overlapping area and replaces existing
+  window backing references. Allocation failure leaves the current root intact.
+  Ordinary X11 readback remains supported and still synchronizes/copies pixels
+  to CPU memory.
+- `driver/src/randr.rs`: one `DUMMY0` output, origin-only, no rotation/transform/
+  multihead. Revalidation uses Xorg's full root-clip lifecycle, including existing
+  GCs and child windows. Arbitrary accepted mode names do not change the 60 Hz
+  clock; only 59–61 Hz progressive modelines are accepted in this experiment.
+- `driver/src/present.rs`: real copy-present via Xorg, bounded timer delivery and
+  GPU submission. No fictitious pageflip, scanout-completion or explicit-fence claim.
+- `driver/src/dri3.rs`: fresh render-node file context per client, with device
+  identity checked against the server FD. Standard glamor import/export/format/
+  modifier APIs handle buffers; there is no custom CPU-shadow copy implementation.
+- `driver/src/lease/`: the default-off frame-lease extension, snapshot copies,
+  DMA-BUF/fence export and the opt-in padded UIF allocation.
+
+Rust removes neither the `unsafe` FFI boundary nor the trust placed in Xorg's
+calling conventions: every callback dereferences pointers Xorg supplies. The
+shell is a `cdylib` with `panic = "abort"`, so a Rust panic terminates the X
+server instead of unwinding into C. It is linked with partial RELRO (lazy
+function binding, as for any C Xorg driver) because Xorg opens the module before
+`PreInit` loads `fb`; `driver/build.rs` refuses to build without that setting.
 
 Glamor can fall back for individual unsupported operations. A V3D renderer string
 is necessary, but does not prove that every draw, import or capture is GPU-only.
@@ -73,10 +112,18 @@ python3 scripts/test-gpu-dummy-pilot.py
 python3 scripts/check-gpu-dummy.py --software-image browserpane-gpu-dummy:fixture --gpu-image browserpane-gpu-dummy:driver
 ```
 
-The fixture is a **separate compile-time binary**, with a conspicuous
-`BPANE_TEST_SOFTWARE_ONLY` marker. It exercises the same ABI, geometry, root
-replacement, Present and lifecycle, but substitutes CPU pixmaps and omits EGL/
-DRI3 initialization. An environment variable cannot enable it in `gpu-display`.
+The three `cargo` commands cover the core crate on any host. The module shell in
+`driver/` needs the Xorg SDK and libclang, so its formatting, Clippy (both
+feature sets) and release builds run in the `rust-core` stage of every image
+build above. It has no unit-test target: a test executable cannot link without
+the X server's symbols, so its logic lives in the core crate and its behavior is
+checked inside a real Xorg by the harness.
+
+The fixture is a **separate compile-time binary** (Cargo feature
+`test-software`), with a conspicuous `BPANE_TEST_SOFTWARE_ONLY` marker. It
+exercises the same ABI, geometry, root replacement, Present and lifecycle, but
+substitutes CPU pixmaps and omits EGL/DRI3 initialization. An environment
+variable cannot enable it in `gpu-display`.
 The negative test requires the real driver to fail without DRM, including its
 `BPANE_GPU_INIT_FAILED` diagnostic. Do not run the harness with Python `-O`.
 
@@ -94,9 +141,16 @@ publish these experimental images or contact hardware.
 
 `gpu-check` additionally verifies that the GLES runtime library can be loaded at
 build time; this catches packaging omissions without claiming hardware execution.
-Optional `asan-test-display` instruments the C adapter and can replace the
-software fixture above. Xorg, Rust and Mesa are not sanitizer-instrumented and
-leak detection is disabled; a pass is not a whole-stack memory-safety result.
+Optional `asan-test-display` builds the software fixture's module (shell and
+core crate) with rustc's AddressSanitizer instrumentation and can replace the
+software fixture above. `-Zsanitizer` is an unstable compiler flag, so this one
+test artifact is built by the same pinned stable compiler with
+`RUSTC_BOOTSTRAP=1`; the shipped module is not. The runtime is GCC's `libasan8`
+through `LD_PRELOAD`, as before, now paired with LLVM instrumentation: neither
+toolchain supports that mix, although locally it reported a deliberately
+inserted use-after-free in the module. The precompiled Rust standard library,
+Xorg and Mesa are not instrumented, leak detection is disabled and no GPU path
+runs; a pass is not a whole-stack memory-safety result. CI does not build it.
 
 ## Isolated Raspberry Pi qualification
 
@@ -175,13 +229,33 @@ storage-image diff, GPU-only prefix compaction and final-payload gathering in th
 implementation with this display driver and the paired application bridge. Its hardware harness uses the same isolation
 and private-evidence policy as the display pilot.
 
-The image builds the adapter against distribution Xorg headers and loads it in
+The image builds the module against distribution Xorg headers and loads it in
 the same Debian release's server. The loader checks the compiled video ABI. Base
-image manifests are pinned; apt packages are not byte-pinned. The local build used
-Xorg 21.1.16 (`2:21.1.16-1.3+deb13u3`), Mesa 25.0.7 and Rust 1.93.1. Requalify after
-any Xorg/Mesa/Chromium/kernel update; copying the `.so` into an arbitrary host Xorg
-installation is unsupported. New code retains the repository's AGPL-3.0-only
-terms; dependencies retain their original licenses, not a new project license.
+image manifests are pinned; apt packages are not byte-pinned, and the SDK and
+server packages are installed by separate image layers. The local build used
+Rust 1.93.1, Xorg 21.1.16 (SDK headers `2:21.1.16-1.3+deb13u4` from a fresh layer,
+server `2:21.1.16-1.3+deb13u3` from an older cached layer), Mesa 25.0.7 and
+libclang 19.1.7. Such a skew between the SDK and the server is possible whenever
+layers are cached separately; build without cache before a qualification. Requalify after any Xorg/Mesa/Chromium/kernel update; copying
+the `.so` into an arbitrary host Xorg installation is unsupported.
+
+Build pins introduced with the Rust module shell:
+
+- `rust:1.93-trixie@sha256:ecbe59a8408895edd02d9ef422504b8501dd9fa1526de27a45b73406d734d659`
+  for the `rust-core` stage: the Debian trixie variant of the Rust 1.93.1 image
+  the other Rust stages pin, so bindings come from the same release's Xorg SDK
+  that the runtime image runs.
+- `bindgen = "=0.73.2"` as a build dependency, with `driver/Cargo.lock` fixing
+  it and its transitive crates by checksum. The stage runs one
+  `cargo fetch --locked` and then builds `--locked --offline`. These crates and
+  their build scripts execute in the build stage only; none is linked into the
+  module, which depends on the dependency-free core crate alone.
+- Debian's `libclang1-19` and `libclang-common-19-dev` for bindgen, from apt and
+  therefore not byte-pinned, like the other packages.
+
+New code retains the repository's AGPL-3.0-only terms; dependencies retain their
+original licenses, not a new project license. The V3D `CREATE_BO` argument in
+`driver/src/lease/v3d_uapi.rs` and `abi/v3d-buffer-uapi.h` keeps Mesa's MIT notice.
 
 Implementation references were the [Xorg 21.1.16 source release](https://www.x.org/releases/individual/xserver/xorg-server-21.1.16.tar.xz)
 (`glamor`, `present`, `randr`, `fb`, `dix/window.c`), and

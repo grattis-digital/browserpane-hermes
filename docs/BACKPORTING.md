@@ -64,7 +64,8 @@ not backport only one side. See [GPU_LIVE_TEST.md](GPU_LIVE_TEST.md).
 
 The separate [GPU-backed Xorg driver experiment](../native/gpu-dummy/README.md)
 is original `native/gpu-dummy/` code, not a new upstream rendering patch. Its
-Rust core, C/Xorg adapter, image and protocol tests must travel together. The explicit GPU Compose live target uses this driver with the Vulkan lease
+Rust core, Rust Xorg module shell (with its `Cargo.lock` and generated-binding
+lists), image and protocol tests must travel together. The explicit GPU Compose live target uses this driver with the Vulkan lease
 consumer, encoded-output bridge and recovery watchers. Do not cherry-pick only
 a driver binary or assume software-fixture passes qualify the full stack.
 

@@ -3,6 +3,12 @@
 Status: local experiment, default off. No application backend, production
 deployment, network protocol replacement or viewer performance claim.
 
+The driver side described here has since been ported from a C adapter to a Rust
+module shell with the same extension name, opcodes and reply bytes. Every
+hardware measurement and gate in this document was obtained with the C adapter.
+The Rust lease path cannot run in the software fixture and has not been executed
+on a GPU; it is unqualified until the pilot is repeated.
+
 ## Purpose and plan
 
 Keep the display and analysis GPU-resident. Do not call XGetImage/MIT-SHM to
@@ -33,7 +39,7 @@ foreign ownership release. Neither experiment is a production backend.
 ## Ownership and copies
 
 The Rust pool has three slots, at most 1920×1080 each, with fixed 64×64 tile damage
-maps. C owns the Xorg/Mesa objects; all display operations remain on Xorg's
+maps. The module shell holds the Xorg/Mesa objects; all display operations remain on Xorg's
 single event-loop thread. The consumer has its own EGL context on the same
 verified V3D render device. There is no shared mutable EGL context or worker
 thread making Xorg calls.
@@ -152,7 +158,7 @@ need further attribution. No paired main-branch/browser benchmark was run here.
 Existing services were unchanged and the owned test containers were removed.
 Raw reports and image/source provenance remain private, outside this repository.
 
-Local gates also passed: 12 Rust unit tests, formatting, Clippy and rustdoc;
+Local gates also passed at that time, with the C adapter: 12 Rust unit tests, formatting, Clippy and rustdoc;
 13 pilot-boundary/result tests; two existing local-harness boundary tests;
 native ARM64 strict C builds and exact wire fixtures; software Xorg lifecycle,
 missing-GPU fail-closed and the software C-ABI ASAN fixture. The latter does not

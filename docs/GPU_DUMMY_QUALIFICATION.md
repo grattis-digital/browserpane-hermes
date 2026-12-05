@@ -3,6 +3,13 @@
 Status: **bounded Pi 4 display correctness passes; application promotion is not
 ready. The synthetic full-frame probe is not the BrowserPane workload baseline.**
 This is evidence for the integration, not a production deployment.
+
+**All hardware results below were measured with the previous C adapter.** The
+module shell has since been ported to Rust. The Rust module has passed only the
+local software fixture, its ASAN variant and the missing-device negative test;
+none of its V3D, glamor, DRI3, DMA-BUF or lease paths has run on a Pi. Repeat
+this qualification before relying on any result here for the current module.
+
 The test sources are `native/gpu-dummy/tests/`, with the finite driver in
 `scripts/gpu-dummy-pilot.py`. See the [driver guide](../native/gpu-dummy/README.md)
 for reproducible commands and [pipeline audit](GPU_PIPELINE_AUDIT.md) for next gates.
@@ -102,5 +109,14 @@ and 7 pilot tests); all 270 wrapper unit tests passed after adding real-viewer
 counter coverage. Standalone laboratory
 Compose configuration validates. CI was adapted to build the GLES runtime check
 and run pilot-unit tests without hardware; no hosted CI run or push was performed.
+
+After the Rust port of the module shell, the local software gates were repeated
+on ARM64 and, under emulation, amd64: the core crate's 19 tests, formatting and
+strict Clippy for both crates, the image builds, the normal and ASAN software
+display oracles with clean lifecycle, and real-driver missing-DRM rejection.
+Against the C adapter's images the software fixture produced the same
+`xdpyinfo`, RandR and server-log output apart from timestamps and addresses.
+That is software evidence only; no hardware run was made with the Rust module.
+
 The separately instrumented local whole-viewer run and its limits are recorded
 in [RENDER_PIPELINE_PLAN.md](RENDER_PIPELINE_PLAN.md); it does not qualify the Pi DDX.
