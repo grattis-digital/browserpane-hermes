@@ -49,5 +49,7 @@ watch_health() {
 }
 watch_health &
 watch_pid=$!
+# A child killed by a signal before wait -n starts is forgotten by bash; check first.
+for pid in "$display_pid" "$encoder_pid" "$watch_pid"; do kill -0 "$pid" 2>/dev/null || exit 1; done
 wait -n "$display_pid" "$encoder_pid" "$watch_pid"
 exit 1

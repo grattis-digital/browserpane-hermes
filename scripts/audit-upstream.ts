@@ -10,8 +10,12 @@ class UpstreamAudit {
   declare readonly root: string;
   declare readonly localRepository: string | undefined;
   constructor(root: string, localRepository: string | undefined) { this.root = root; this.localRepository = localRepository; }
+  declare ceiling: string | undefined;
   command(program: string, args: readonly string[], cwd: string, input?: Buffer): Buffer {
-    return execFileSync(program, args, { cwd, input, timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
+    // Inside another Git worktree (a TMPDIR under one), `git apply` would treat the
+    // extracted tree as outside the repository and silently apply nothing.
+    const env = this.ceiling === undefined ? process.env : { ...process.env, GIT_CEILING_DIRECTORIES: this.ceiling };
+    return execFileSync(program, args, { cwd, input, env, timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
   }
   async files(directory: string, prefix = ''): Promise<string[]> {
     const paths: string[] = [];
@@ -28,6 +32,7 @@ class UpstreamAudit {
     const commit = (await readFile(join(this.root, 'UPSTREAM_COMMIT'), 'utf8')).trim();
     assert.match(commit, /^[a-f0-9]{40}$/);
     const scratch = await mkdtemp(join(tmpdir(), 'bpane-pristine-audit-'));
+    this.ceiling = scratch;
     try {
       const source = join(scratch, 'source');
       await mkdir(source);

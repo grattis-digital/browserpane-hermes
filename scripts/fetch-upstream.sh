@@ -20,6 +20,11 @@ cleanup() {
   rm -rf -- "$checkout_dir" "$snapshot_dir"
 }
 trap cleanup EXIT HUP INT TERM
+# git apply silently does nothing for paths it considers outside "the" repository when
+# the temporary directory sits inside some other Git worktree (for example a TMPDIR
+# under a dotfiles repository). Stop repository discovery at the temporary parents.
+GIT_CEILING_DIRECTORIES="$(dirname "$checkout_dir"):$(dirname "$snapshot_dir")${GIT_CEILING_DIRECTORIES:+:$GIT_CEILING_DIRECTORIES}"
+export GIT_CEILING_DIRECTORIES
 git -C "$checkout_dir" init --quiet
 git -C "$checkout_dir" remote add origin https://github.com/ITmedes/browserpane.git
 git -C "$checkout_dir" fetch --quiet --depth 1 origin "$commit"

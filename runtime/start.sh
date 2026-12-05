@@ -6,6 +6,9 @@ node /app/server/check-settings.js
 # MCP shares this network namespace and uses loopback CDP directly.
 export BPANE_CDP_PROXY_ENABLE=0 BPANE_CHROMIUM_DEBUG_ADDRESS=127.0.0.1
 mkdir -p "$XDG_RUNTIME_DIR" /data/profile /shared/downloads /tmp/bpane
+# A restart without a fresh /tmp must not inherit the previous run's shutdown marker:
+# the browser wrapper would wait on it forever and the container would never start.
+rm -f /tmp/bpane/shutdown /tmp/bpane/chromium.pid
 children=()
 host_group=""
 shutdown() {
@@ -59,6 +62,12 @@ children+=("$!")
 node /app/server/mcp-process.js &
 children+=("$!")
 node /app/server/main.js &
+children+=("$!")
+# bash forgets a child that a signal killed before wait -n starts, and would then wait
+# on the survivors forever. Check now, and keep checking from a watcher in the same set.
+supervised=("${children[@]}")
+for pid in "${supervised[@]}"; do kill -0 "$pid" 2>/dev/null || exit 1; done
+( while sleep 5; do for pid in "${supervised[@]}"; do kill -0 "$pid" 2>/dev/null || exit 1; done; done ) &
 children+=("$!")
 wait -n "${children[@]}"
 exit 1
