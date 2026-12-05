@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased — protocol hardening
+
+Review of the migrated tree for defects and of the wire path against common
+remote-display practice. No wire format, listener, MCP tool name or required
+setting changes. Evidence is local and synthetic; nothing was measured on a
+lossy network or on Raspberry Pi hardware.
+
+- Viewer (patches 0033–0035): held keys are released on focus loss, page hide
+  and teardown; the last pointer position survives send backpressure; uploads no
+  longer queue ahead of input; video deltas are decoded strictly in sequence
+  with a short reorder hold, and a loss keeps the last good picture until the
+  next keyframe; the local pointer is not pulled back by late host echoes.
+- Viewer shell: the Source link no longer tears the session down; reconnects
+  back off to 30 s with jitter and resume immediately when the network returns.
+- Host (patch 0036): wire-requested full snapshots are coalesced to one per
+  500 ms; ScrollStats telemetry is sent on change, at most once per second;
+  the idle video bridge no longer leaves an unread XDamage queue; encoder
+  backpressure never leaves an undecodable stream; an invalid
+  `BPANE_H264_MODE` falls back to `video_tiles`; text typed through CDP is not
+  repeated when its reply is lost.
+- Gateway (patch 0037): large payloads are shared between viewers instead of
+  copied and decoded per viewer; a disconnected viewer's egress ends at once;
+  a vanished viewer's held keys and buttons are released on the shared session.
+- Compact MCP: recovers when Chromium is relaunched in place by restarting only
+  the engine; a dialog closed elsewhere no longer poisons its tab; renderer
+  calls are bounded so a hung tab cannot hold the engine; crashed tabs are
+  listed with `crashed: true`; forwarded downloads are removed from the private
+  artifact directory; `wait.url` is normalised; very long URLs, FIFOs under
+  `/shared` and multi-target batches on pages beyond 4096 refs no longer fail.
+- Hermes: pacing policies whose wait budget cannot cover their own cooldown are
+  rejected at review; the warm worker survives a failed idle close; the
+  download directory is checked before navigation is sent.
+- Runtime and tooling: the supervisor notices children killed by a signal and
+  clears a stale shutdown marker; patch replay cannot be silently skipped when
+  the temporary directory lies inside another Git worktree; CI builds and tests
+  the two Rust probes that nothing compiled before.
+- Experimental native code: a receiver disconnect ends the Vulkan worker
+  normally instead of restarting the display generation; damage wake-ups are no
+  longer stranded in the X client queue; lease serials wrap. Software fixtures
+  only.
+
 ## Unreleased — Rust and TypeScript migration
 
 - Ports every tracked C source to Rust, following the upstream project's language

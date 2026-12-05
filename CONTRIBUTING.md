@@ -50,6 +50,11 @@ nothing else in the test flow rejects a type error.
   at all for piped text.
 - Do not statically import from the generated `upstream/` snapshot; it is not
   part of this type-check project. Load it dynamically behind a local type.
+- The viewer shell in `client/` is the exception: it is bundled together with the
+  patched upstream client, so `npm run check:client` type-checks it with its own
+  project (`client/tsconfig.json`) after `scripts/fetch-upstream.sh` has prepared
+  the snapshot. `npm run build` runs it. Two strictness options are relaxed there
+  only because the imported upstream sources do not satisfy them.
 
 The generated `upstream/` must not already contain unrelated edits. The fetch
 refuses to overwrite it. The pristine audit can read an existing local Git object

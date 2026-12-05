@@ -72,7 +72,8 @@ fi
 "${docker_cli[@]}" run -i "${common_args[@]}" --name "$test_name" --network none \
   "$test_image" bash -se <<'CONTAINER_TESTS'
 set -euo pipefail
-cargo test --locked --offline -p bpane-host -p bpane-gateway
+# The protocol crate is patched too (frame envelope); its wire tests run with the two applications.
+cargo test --locked --offline -p bpane-host -p bpane-gateway -p bpane-protocol
 
 registered_listener_tests=$(cargo test --locked --offline -p bpane-gateway listener_tests:: -- --list)
 for regression in \
