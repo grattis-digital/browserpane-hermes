@@ -18,8 +18,10 @@ or Python installation is required. Prebuilt images are an optional future
 release path, not a prerequisite or a claim that published images already exist.
 Allow time and disk space for the first native ARM64 build.
 
-The default viewer is `https://localhost:8443/browser/`, reachable only from the
-Docker host. Edit `.env` for explicit LAN access; see the [settings and trust
+The default viewer is `https://127.0.0.1:8443/browser/`, reachable only from the
+Docker host. `localhost` is deliberately not the default: the page would load,
+but browsers try the gateway's UDP port over IPv6 first and do not fall back to
+the IPv4 address it is published on, so the viewer reports a failed handshake. Edit `.env` for explicit LAN access; see the [settings and trust
 boundary](SECURITY.md#default-and-lan-settings). Setup never changes your firewall,
 DNS or system certificate stores. Configure model access inside the persistent
 agent volume using the [Hermes guide](HERMES.md), not Compose's public `.env`.
@@ -299,6 +301,7 @@ lengthens that pause.
 
 | Symptom | Checks |
 | --- | --- |
+| Page opens, viewer reports "Opening handshake failed" | If `VIEWER_HOST` is `localhost`, set it to `127.0.0.1` (or the LAN IPv4 address), recreate the services and open that address. Otherwise check UDP reachability of `GATEWAY_PORT` as below. |
 | Page opens, viewer keeps reconnecting | Confirm the client resolves `VIEWER_HOST` correctly, trusts the HTTPS certificate, supports WebTransport, and can reach `GATEWAY_PORT` over UDP. A TCP-only proxy cannot carry it. |
 | Certificate warning after recreation | Confirm the original `caddy-data` volume/project name is still used. Check hostname and clock. Do not bypass certificate verification. |
 | Slow Pi input or high CPU | Start with Auto or 1280×720 capture, one controlling viewer, and close busy tabs/video. Higher capture resolutions require more work; local HiDPI is not Chromium zoom or GPU enablement. Inspect `docker stats --no-stream` before changing limits. |

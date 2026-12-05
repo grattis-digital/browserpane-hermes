@@ -28,13 +28,19 @@ const isService = (value: unknown): value is ComposeService => isRecord(value)
 const isComposeConfig = (value: unknown): value is ComposeConfig =>
   isRecord(value) && isRecord(value.services) && Object.values(value.services).every(isService);
 
+function withoutViewerHost(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const { VIEWER_HOST: _ignored, ...rest } = environment;
+  return rest;
+}
+
 test('rendered default Compose publishes only loopback HTTPS and direct QUIC', {
   skip: !composeAvailable && 'Docker Compose CLI required for interpolation checks',
 }, () => {
   const config: unknown = JSON.parse(execFileSync('docker', [
     'compose', '--env-file', '.env.example', 'config', '--format', 'json',
-  ], { encoding: 'utf8', env: { ...process.env, BIND_ADDRESS: '127.0.0.1',
-    VIEWER_HOST: 'localhost', HTTPS_PORT: '8443', GATEWAY_PORT: '4433', TZ: 'UTC' } }));
+  // The viewer host is not overridden: this checks the default that .env.example ships.
+  ], { encoding: 'utf8', env: { ...withoutViewerHost(process.env), BIND_ADDRESS: '127.0.0.1',
+    HTTPS_PORT: '8443', GATEWAY_PORT: '4433', TZ: 'UTC' } }));
   assert(isComposeConfig(config), 'Unexpected rendered Compose layout');
   assert.deepEqual(Object.keys(config.services).sort(), ['browserpane', 'hermes', 'web']);
   const ports = Object.entries(config.services).flatMap(([service, value]) =>
@@ -58,7 +64,9 @@ test('rendered default Compose publishes only loopback HTTPS and direct QUIC', {
   assert.deepEqual(mounts('hermes'), ['hermes-data:/opt/data', 'shared-files:/shared']);
   const environment = config.services.browserpane?.environment;
   assert(environment, 'Expected the browser service environment');
-  assert.equal(environment.VIEWER_ORIGIN, 'https://localhost:8443');
+  // An IPv4 literal: `localhost` reaches the IPv4-only UDP port over IPv6 in browsers and fails.
+  assert.equal(environment.VIEWER_ORIGIN, 'https://127.0.0.1:8443');
+  assert.equal(environment.GATEWAY_URL, 'https://127.0.0.1:4433');
   assert.equal(environment.BPANE_PIPELINE_TEST, undefined);
   assert.equal(environment.BPANE_CHROMIUM_SANDBOX_MODE, 'strict');
   assert.equal(environment.BPANE_CDP_PROXY_ENABLE, '0');
@@ -81,6 +89,8 @@ test('Caddy proxy routes are exclusive and never expose a generic internal upstr
   assert.match(file, /admin off/);
   assert.match(file, /tls internal/);
   assert.match(file, /protocols h1 h2/);
+  // Browsers send no server name for an IP address; without this the default host gets a TLS alert.
+  assert.match(file, /default_sni \{\$VIEWER_HOST\}/);
   assert.match(file, /@viewer path \/browser \/browser\/\*/);
   assert.match(file, /handle @viewer\s*\{\s*reverse_proxy browserpane:8090/);
   assert.match(file, /handle\s*\{\s*respond 404/);

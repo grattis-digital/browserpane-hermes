@@ -38,7 +38,7 @@ const docker = async (...args: string[]) => (await execute('docker', args, {
 })).stdout.trim();
 const mode = process.env.BPANE_MCP_MODE ?? 'compact';
 assert(['compact', 'playwright'].includes(mode), 'Invalid explicit MCP test mode');
-const env: NodeJS.ProcessEnv = { ...process.env, BPANE_MCP_MODE: mode, BIND_ADDRESS: '127.0.0.1', VIEWER_HOST: 'localhost', TZ: 'UTC' };
+const env: NodeJS.ProcessEnv = { ...process.env, BPANE_MCP_MODE: mode, BIND_ADDRESS: '127.0.0.1', VIEWER_HOST: '127.0.0.1', TZ: 'UTC' };
 const compose = (...args: string[]) => docker('compose', '--project-directory', root, '--env-file', '.env.example',
   '-p', project, '-f', 'compose.yaml', '-f', join(directory, 'override.json'), ...args);
 const inspect = async (kind: string, id: string): Promise<DockerDetails> => JSON.parse(await docker(kind, 'inspect', id))[0];
@@ -65,8 +65,9 @@ async function freePort(udp = false): Promise<string> {
 
 async function request(ca: Buffer, path: string, method = 'GET', headers: Record<string, string> = {}): Promise<FixtureResponse> {
   return new Promise((resolve, reject) => {
-    const req = https.request({ host: '127.0.0.1', servername: 'localhost', port: env.HTTPS_PORT,
-      path, method, ca, headers: { Host: `localhost:${env.HTTPS_PORT}`, ...headers } }, response => {
+    // As a browser does for an IP address: no SNI. Caddy must still present the viewer certificate.
+    const req = https.request({ host: '127.0.0.1', port: env.HTTPS_PORT,
+      path, method, ca, headers: { Host: `127.0.0.1:${env.HTTPS_PORT}`, ...headers } }, response => {
       const chunks: Buffer[] = [];
       let size = 0;
       response.on('data', chunk => {
@@ -177,11 +178,11 @@ try {
   }
   assert.equal((await request(ca, '/browser/bootstrap', 'POST')).status, 403);
   const ticket = await request(ca, '/browser/bootstrap', 'POST', {
-    Origin: `https://localhost:${env.HTTPS_PORT}`, 'Sec-Fetch-Site': 'same-origin',
+    Origin: `https://127.0.0.1:${env.HTTPS_PORT}`, 'Sec-Fetch-Site': 'same-origin',
   });
   assert.equal(ticket.status, 200);
   const bootstrap: { gatewayUrl: unknown; connectTicket: unknown; certHashUrl: string } = JSON.parse(ticket.body);
-  assert.equal(bootstrap.gatewayUrl, `https://localhost:${env.GATEWAY_PORT}/`);
+  assert.equal(bootstrap.gatewayUrl, `https://127.0.0.1:${env.GATEWAY_PORT}/`);
   assert.equal(typeof bootstrap.connectTicket, 'string');
   assert.equal(bootstrap.certHashUrl, '/browser/cert-hash');
   assert.match((await request(ca, bootstrap.certHashUrl)).body, /^[A-Za-z0-9+/]{43}=$/);

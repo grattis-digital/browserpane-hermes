@@ -103,7 +103,9 @@ Rust, and Python do **not** need to be installed on the host. Source revisions
 and application dependencies are pinned; distribution packages and base-image
 tags still receive updates, so builds are not claimed to be bit-reproducible.
 
-The default is loopback-only at `https://localhost:8443/browser/`. For access
+The default is loopback-only at `https://127.0.0.1:8443/browser/`. Use that
+address rather than `localhost`: browsers resolve `localhost` to IPv6 first for
+the gateway's UDP connection, which is published on IPv4 only. For access
 from another computer, edit `.env` before starting:
 
 ```dotenv

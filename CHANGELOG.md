@@ -36,6 +36,13 @@ lossy network or on Raspberry Pi hardware.
   clears a stale shutdown marker; patch replay cannot be silently skipped when
   the temporary directory lies inside another Git worktree; CI builds and tests
   the two Rust probes that nothing compiled before.
+- Default viewer address: `VIEWER_HOST` now defaults to `127.0.0.1` instead of
+  `localhost`, and Caddy presents the viewer certificate to clients that send
+  no server name. With `localhost` the page loaded but Chrome tried the
+  gateway's IPv4-only UDP port over IPv6 and reported "Opening handshake
+  failed"; an IP address as host got a TLS alert before. Observed with Chrome
+  on macOS. Installations that set `VIEWER_HOST` in `.env` are unaffected; one
+  that relied on the built-in fallback must open the new address.
 - Experimental native code: a receiver disconnect ends the Vulkan worker
   normally instead of restarting the display generation; damage wake-ups are no
   longer stranded in the X client queue; lease serials wrap. Software fixtures

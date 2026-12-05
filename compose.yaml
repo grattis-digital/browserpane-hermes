@@ -11,10 +11,10 @@ services:
     environment:
       TZ: ${TZ:-UTC}
       BIND_ADDRESS: ${BIND_ADDRESS:-127.0.0.1}
-      VIEWER_HOST: ${VIEWER_HOST:-localhost}
-      VIEWER_ORIGIN: https://${VIEWER_HOST:-localhost}:${HTTPS_PORT:-8443}
+      VIEWER_HOST: ${VIEWER_HOST:-127.0.0.1}
+      VIEWER_ORIGIN: https://${VIEWER_HOST:-127.0.0.1}:${HTTPS_PORT:-8443}
       VIEWER_BASE: /browser
-      GATEWAY_URL: https://${VIEWER_HOST:-localhost}:${GATEWAY_PORT:-4433}
+      GATEWAY_URL: https://${VIEWER_HOST:-127.0.0.1}:${GATEWAY_PORT:-4433}
       BPANE_URL: about:blank
       BPANE_DEVICE_SCALE: "1"
       BPANE_CHROMIUM_SANDBOX_MODE: strict
@@ -78,7 +78,7 @@ services:
     image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
     restart: unless-stopped
     environment:
-      VIEWER_HOST: ${VIEWER_HOST:-localhost}
+      VIEWER_HOST: ${VIEWER_HOST:-127.0.0.1}
     ports:
       - target: 8443
         published: "${HTTPS_PORT:-8443}"

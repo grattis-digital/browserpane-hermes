@@ -70,7 +70,7 @@ Chromium starts. No firewall, DNS or system trust settings are changed.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `BIND_ADDRESS` | `127.0.0.1` | One host IPv4 address used for both published ports |
-| `VIEWER_HOST` | `localhost` | DNS hostname or IPv4 address used by the viewing browser |
+| `VIEWER_HOST` | `127.0.0.1` | DNS hostname or IPv4 address used by the viewing browser; a hostname must resolve to IPv4 only |
 | `HTTPS_PORT` | `8443` | Published HTTPS TCP port |
 | `GATEWAY_PORT` | `4433` | Published WebTransport UDP port |
 | `TZ` | `UTC` | Container timezone |
@@ -79,7 +79,11 @@ Defaults are reachable only from the Docker host. For LAN access, explicitly set
 `BIND_ADDRESS` to the server's LAN IPv4 address and `VIEWER_HOST` to that address
 or a hostname that resolves to it from every viewing device. Wildcard binds are
 rejected. Do not include a scheme, path, credentials or port in `VIEWER_HOST`.
-IPv6 publishing is not supported by this minimal configuration.
+IPv6 publishing is not supported by this minimal configuration. A name that also
+resolves to IPv6, including `localhost`, loads the page but fails the gateway's
+UDP handshake, because browsers do not fall back to IPv4 there. Caddy presents
+the viewer certificate to clients that send no server name, which is how browsers
+connect to an IP address; it serves only this one site.
 
 Open `https://VIEWER_HOST:HTTPS_PORT/browser/` after completing certificate trust.
 Compose derives the exact bootstrap origin and the gateway URL from these

@@ -1,6 +1,9 @@
 {
 	admin off
 	auto_https disable_redirects
+	# Clients send no SNI for an IP address, and behind Docker's port mapping the
+	# connection's local address is the container's, so name the certificate here.
+	default_sni {$VIEWER_HOST}
 	servers {
 		protocols h1 h2
 	}
