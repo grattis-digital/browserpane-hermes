@@ -45,7 +45,9 @@ capture interface, Wayland migration or video-only replacement is proposed.
 ## Experiment: exact GPU reduction and fused tile gathering
 
 [Native implementation and measurement contract](../native/gpu-compact/README.md).
-This is a Rust-owned finite test with a narrow C EGL/GL adapter and original GLSL.
+This is a finite Rust test with original GLSL. The results below were measured
+when a narrow C adapter made its EGL/GL calls; that adapter has since been ported
+to Rust FFI bindings and re-verified on software llvmpipe only, not on the Pi.
 It consumes GPU-resident current, previous and retained-checkpoint textures, not
 a CPU screenshot uploaded back into the GPU. Fixture images are GPU-generated.
 

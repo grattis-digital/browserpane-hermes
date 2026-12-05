@@ -26,10 +26,6 @@ impl Config {
         }
         Ok(config)
     }
-
-    pub fn flags(&self) -> i32 {
-        i32::from(self.deduplicate) | (i32::from(self.profile) << 1)
-    }
 }
 
 #[cfg(test)]
@@ -40,28 +36,25 @@ mod tests {
         Config::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
     }
 
+    fn modes(args: &[&str]) -> (bool, bool, bool) {
+        let config = parse(args).unwrap();
+        (config.software, config.deduplicate, config.profile)
+    }
+
     #[test]
     fn modes_are_explicit_and_bounded() {
-        let baseline = parse(&["--software-test"]).unwrap();
-        assert!(baseline.software);
-        assert_eq!(baseline.flags(), 0);
+        assert_eq!(modes(&["--software-test"]), (true, false, false));
         assert_eq!(
-            parse(&["--hardware-test", "--deduplicate"])
-                .unwrap()
-                .flags(),
-            1
+            modes(&["--hardware-test", "--deduplicate"]),
+            (false, true, false)
         );
         assert_eq!(
-            parse(&["--software-test", "--profile-stages"])
-                .unwrap()
-                .flags(),
-            2
+            modes(&["--software-test", "--profile-stages"]),
+            (true, false, true)
         );
         assert_eq!(
-            parse(&["--hardware-test", "--deduplicate", "--profile-stages"])
-                .unwrap()
-                .flags(),
-            3
+            modes(&["--hardware-test", "--deduplicate", "--profile-stages"]),
+            (false, true, true)
         );
         for args in [
             vec![],

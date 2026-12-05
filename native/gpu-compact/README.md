@@ -90,10 +90,26 @@ passes correctness/readback reduction, **not the latency gate**. It is not ready
 for production integration. See the [checkpoint results](../../docs/GPU_CAPTURE_RESEARCH.md)
 and the separate [region-analysis results](../../docs/GPU_REGION_ANALYSIS.md).
 
-The C adapter only owns EGL/GBM/GL resources; Rust owns geometry, bounded output
-storage, orchestration and verification. No third-party Rust dependencies. Linux
-little-endian ARM64 is the qualified target; software tests use the same target.
-No shared mutable frame is exported or borrowed from another process.
+The probe is Rust only. `src/gpu/` owns the EGL/GBM/GL resources and calls
+libepoxy, libgbm and `clock_gettime` through small hand-declared FFI blocks
+(`gl.rs`, `egl.rs`, `clock.rs`); the rest owns geometry, bounded output storage,
+orchestration and verification. No third-party Rust dependencies and no build
+script. libepoxy exports GL/EGL entry points as function-pointer variables, so
+the bindings read `epoxy_gl*`/`epoxy_egl*` per call. Their signatures and
+constants were compared with libepoxy 1.5.10's headers in the build image.
+Handles stay opaque; the only declared C structure is 64-bit Linux `timespec`.
+Linux little-endian ARM64 is the qualified target; software tests use the same
+target. No shared mutable frame is exported or borrowed from another process.
+
+This replaced an earlier C adapter with the same GL call sequence. For all three
+software modes the port reproduced the C build's stderr and every non-timing
+output field on llvmpipe. **The Raspberry Pi results in this document and the
+linked research notes were measured with the C adapter; the Rust port has not
+been run on V3D hardware.** Requalify with the pilot before relying on them for
+a new binary. Three fail-closed checks have no C counterpart and never trigger
+in the scenario loop: only one context may exist per process, a compact capture
+is refused until both history indices have been built, and a capture is refused
+if an output buffer no longer has its constructed length.
 
 Build locally on ARM64 with Docker, exporting the artifacts target; the build
 runs Rust tests/Clippy/rustdoc and the software GPU oracle. Run hardware only in
