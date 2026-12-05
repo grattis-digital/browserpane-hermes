@@ -107,15 +107,3 @@ fn abort_preserves_damage_and_bounds_clip() {
     pool.damage(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
     assert_eq!(pixels(&pool, retry), 65 * 65);
 }
-
-#[test]
-fn ffi_rejects_nulls() {
-    use crate::lease_ffi::*;
-    // SAFETY: nulls are explicitly supported by the ABI; no allocation is supplied.
-    unsafe {
-        bp_pool_free(std::ptr::null_mut());
-        assert!(!bp_pool_begin(std::ptr::null_mut(), std::ptr::null_mut()));
-        assert!(!bp_pool_resize(std::ptr::null_mut(), 1280, 720));
-        assert!(!bp_pool_end(std::ptr::null_mut(), std::ptr::null(), false));
-    }
-}

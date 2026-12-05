@@ -79,35 +79,3 @@ fn fractional_deadlines_remain_exact_at_all_supported_rates() {
         }
     }
 }
-
-#[test]
-fn opaque_ffi_roundtrip_and_null_rejection() {
-    use crate::ffi;
-    let clock = ffi::bp_clock_new(100, 60);
-    assert!(!clock.is_null());
-    let mut output = [0; 3];
-    let mut msc = 0;
-    // SAFETY: this test owns the live opaque clock exclusively, output arrays
-    // do not alias it, and it frees it exactly once after the last call.
-    unsafe {
-        assert!(ffi::bp_clock_queue(clock, 5, 1));
-        assert!(!ffi::bp_clock_pop(clock, 16_766, output.as_mut_ptr()));
-        assert!(ffi::bp_clock_pop(clock, 16_767, output.as_mut_ptr()));
-        assert_eq!(output, [5, 16_767, 1]);
-        assert_eq!(ffi::bp_clock_sample(clock, 16_767, &mut msc), 16_767);
-        assert_eq!(msc, 1);
-        ffi::bp_clock_free(clock);
-    }
-    // SAFETY: the documented null branches reject pointers without dereference.
-    unsafe {
-        assert!(!ffi::bp_clock_queue(std::ptr::null_mut(), 0, 0));
-        assert!(!ffi::bp_clock_pop(
-            std::ptr::null_mut(),
-            0,
-            output.as_mut_ptr()
-        ));
-        assert_eq!(ffi::bp_clock_delay(std::ptr::null_mut(), 0), 0);
-        ffi::bp_clock_abort(std::ptr::null_mut(), 0);
-        ffi::bp_clock_free(std::ptr::null_mut());
-    }
-}

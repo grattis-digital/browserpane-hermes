@@ -1,31 +1,44 @@
 # Experimental driver and Vulkan pipeline; selected only by GPU Compose.
-FROM rust:1.93-bookworm@sha256:7c4ae649a84014c467d79319bbf17ce2632ae8b8be123ac2fb2ea5be46823f31 AS rust-core
-WORKDIR /driver
+# rust-core builds the dependency-free policy crate and the Xorg driver module.
+# It is the trixie variant of the pinned Rust image so the driver's bindings are
+# generated from the same Debian release's Xorg SDK headers that runtime-base runs.
+FROM rust:1.93-trixie@sha256:ecbe59a8408895edd02d9ef422504b8501dd9fa1526de27a45b73406d734d659 AS rust-core
 RUN rustup component add clippy rustfmt
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libclang1-19 libclang-common-19-dev xserver-xorg-dev libdrm-dev libepoxy-dev libgbm-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /driver
 COPY native/gpu-dummy/Cargo.toml native/gpu-dummy/Cargo.lock ./
 COPY native/gpu-dummy/src ./src
-RUN cargo fmt --all --check && cargo test --locked --offline && cargo clippy --locked --offline --all-targets -- -D warnings \
-    && cargo build --locked --offline --release
+RUN cargo fmt --all --check && cargo test --locked --offline && cargo clippy --locked --offline --all-targets -- -D warnings
+COPY native/gpu-dummy/driver ./driver
+WORKDIR /driver/driver
+# The only network step: build-time bindgen and its dependencies, exactly as locked.
+RUN cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+RUN cargo fmt --all --check \
+    && cargo clippy --locked --offline --all-targets -- -D warnings \
+    && cargo clippy --locked --offline --all-targets --features test-software -- -D warnings \
+    && cargo build --locked --offline --release && cp target/release/libbpane_drv.so /driver/bpane_drv.so \
+    && cargo build --locked --offline --release --features test-software \
+    && cp target/release/libbpane_drv.so /driver/bpane_test_drv.so
+# Test-only AddressSanitizer fixture. RUSTC_BOOTSTRAP unlocks -Zsanitizer on the
+# same pinned stable compiler for this one artifact; --target keeps the flags off
+# build scripts. The runtime comes from LD_PRELOAD in asan-test-display.
+RUN host="$(rustc -vV | sed -n 's/^host: //p')" \
+    && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C relro-level=partial -C force-frame-pointers=yes -Zsanitizer=address" \
+       cargo build --locked --offline --profile asan --features test-software --target "$host" \
+    && cp "target/$host/asan/libbpane_drv.so" /driver/bpane_asan_test_drv.so
 
 FROM debian:trixie-slim@sha256:d7e12182ce18b85b93007c1dedf31f2d29e01ccf3182cc4017c709b6259bc132 AS abi-build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential pkg-config xserver-xorg-dev libdrm-dev libepoxy-dev libgbm-dev libxcb1-dev \
     libx11-dev libxrandr-dev libxpresent-dev libxext-dev libxfixes-dev libxdamage-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=rust-core /driver/target/release/libbpane_gpu_dummy.a /build/
+COPY --from=rust-core /driver/bpane_drv.so /driver/bpane_test_drv.so /driver/bpane_asan_test_drv.so /build/
 COPY native/gpu-dummy/abi /build/abi
 WORKDIR /build
 COPY native/gpu-dummy/tests/wire-fixture.c /build/wire-fixture.c
 RUN cc -std=c11 -O2 -Wall -Wextra -Werror -Iabi wire-fixture.c -o wire-fixture && ./wire-fixture
-RUN cc -std=c11 -D_GNU_SOURCE -O2 -fPIC -Wall -Wextra -Werror -isystem /usr/include/xorg \
-      $(pkg-config --cflags xorg-server libdrm epoxy) -shared abi/*.c libbpane_gpu_dummy.a \
-      $(pkg-config --libs libdrm epoxy gbm) -lpthread -ldl -lm -o bpane_drv.so \
-    && cc -std=c11 -D_GNU_SOURCE -DBPANE_TEST_SOFTWARE=1 -O2 -fPIC -Wall -Wextra -Werror -isystem /usr/include/xorg \
-      $(pkg-config --cflags xorg-server libdrm epoxy) -shared abi/*.c libbpane_gpu_dummy.a \
-      $(pkg-config --libs libdrm epoxy gbm) -lpthread -ldl -lm -o bpane_test_drv.so
-RUN cc -std=c11 -D_GNU_SOURCE -DBPANE_TEST_SOFTWARE=1 -g -O1 -fPIC -fsanitize=address -fno-omit-frame-pointer \
-      -Wall -Wextra -Werror -isystem /usr/include/xorg $(pkg-config --cflags xorg-server libdrm epoxy) \
-      -shared abi/*.c libbpane_gpu_dummy.a $(pkg-config --libs libdrm epoxy gbm) -lpthread -ldl -lm -o bpane_asan_test_drv.so
 COPY native/gpu-dummy/tests/probe.c /build/probe.c
 RUN cc -std=c11 -O2 -Wall -Wextra -Werror probe.c $(pkg-config --cflags --libs x11 xrandr xpresent xext) -o probe
 COPY native/gpu-dummy/tests/egl-probe.c /build/egl-probe.c

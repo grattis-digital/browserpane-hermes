@@ -8,7 +8,8 @@ struct Event {
     target: u64,
 }
 
-pub(crate) struct PresentClock {
+/// Bounded queue of Present events on a virtual vertical-blank counter.
+pub struct PresentClock {
     epoch_us: u64,
     last_us: u64,
     hz: u32,
@@ -16,7 +17,8 @@ pub(crate) struct PresentClock {
 }
 
 impl PresentClock {
-    pub(crate) fn new(epoch_us: u64, hz: u32) -> Option<Self> {
+    /// Creates a clock counting from `epoch_us`; `None` outside 30–120 Hz.
+    pub fn new(epoch_us: u64, hz: u32) -> Option<Self> {
         (30..=120).contains(&hz).then_some(Self {
             epoch_us,
             last_us: epoch_us,
@@ -25,7 +27,8 @@ impl PresentClock {
         })
     }
 
-    pub(crate) fn sample(&mut self, now_us: u64) -> (u64, u64) {
+    /// Returns `(ust, msc)` for `now_us`; neither value ever decreases.
+    pub fn sample(&mut self, now_us: u64) -> (u64, u64) {
         // A regressing clock cannot send an event early or decrease MSC.
         self.last_us = self.last_us.max(now_us);
         let elapsed = u128::from(self.last_us - self.epoch_us);
@@ -33,7 +36,8 @@ impl PresentClock {
         (self.last_us, msc)
     }
 
-    pub(crate) fn queue(&mut self, id: u64, target: u64) -> bool {
+    /// Queues `id` for `target` MSC; `false` when full or `id` is already queued.
+    pub fn queue(&mut self, id: u64, target: u64) -> bool {
         if self.events.iter().flatten().any(|event| event.id == id) {
             return false;
         }
@@ -46,7 +50,8 @@ impl PresentClock {
         }
     }
 
-    pub(crate) fn abort(&mut self, id: u64) {
+    /// Removes `id` if queued; idempotent.
+    pub fn abort(&mut self, id: u64) {
         for slot in &mut self.events {
             if slot.is_some_and(|event| event.id == id) {
                 *slot = None;
@@ -55,7 +60,8 @@ impl PresentClock {
         }
     }
 
-    pub(crate) fn pop_due(&mut self, now_us: u64) -> Option<(u64, u64, u64)> {
+    /// Removes the earliest event due at `now_us` as `(id, ust, msc)`.
+    pub fn pop_due(&mut self, now_us: u64) -> Option<(u64, u64, u64)> {
         let (ust, msc) = self.sample(now_us);
         let (index, _) = self
             .events
@@ -68,7 +74,8 @@ impl PresentClock {
         Some((event.id, ust, msc))
     }
 
-    pub(crate) fn delay_ms(&mut self, now_us: u64) -> u32 {
+    /// Milliseconds until the next event (1–1000), or 0 when nothing is queued.
+    pub fn delay_ms(&mut self, now_us: u64) -> u32 {
         let (ust, _) = self.sample(now_us);
         let Some(target) = self.events.iter().flatten().map(|event| event.target).min() else {
             return 0; // No idle timer: an idle display should not wake at 60 Hz.

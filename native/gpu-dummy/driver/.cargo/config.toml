@@ -1,0 +1,4 @@
+# Xorg dlopen()s this module before PreInit loads `fb`; keep the lazy function
+# binding of an ordinary Xorg driver. build.rs refuses to build without it.
+[build]
+rustflags = ["-C", "relro-level=partial"]

@@ -1,10 +1,11 @@
-//! Bounded, single-display-thread snapshot policy. GPU objects stay in C.
+//! Bounded, single-display-thread snapshot policy. GPU objects stay in the driver.
 //! Busy slots accumulate damage but cannot be overwritten before release.
 
+/// Damage granularity in pixels.
 pub const TILE: u32 = 64;
 const MAX_TILES: usize = 30 * 17;
-// Two ACK-owned tile snapshots plus one independently paced video snapshot.
-const SLOTS: usize = 3;
+/// Two ACK-owned tile snapshots plus one independently paced video snapshot.
+pub const SLOTS: usize = 3;
 
 #[derive(Clone)]
 struct Slot {
@@ -13,6 +14,10 @@ struct Slot {
     generation: u32,
 }
 
+/// A lease token: `[slot, lease serial, generation]`.
+pub type Token = [u32; 3];
+
+/// Lease slots with per-slot accumulated tile damage for one root size.
 pub struct Pool {
     width: u32,
     height: u32,
@@ -21,7 +26,14 @@ pub struct Pool {
     slots: [Slot; SLOTS],
 }
 
+impl Default for Pool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Pool {
+    /// Creates an unsized pool: every slot is free and fully dirty.
     pub fn new() -> Self {
         Self {
             width: 0,
@@ -36,6 +48,7 @@ impl Pool {
         }
     }
 
+    /// Starts a new generation; `false` (capture unavailable) outside 32–1920 by 32–1080.
     pub fn resize(&mut self, width: u32, height: u32) -> bool {
         // Unsupported sizes invalidate capture, never silently crop the display.
         self.width = 0;
@@ -55,6 +68,7 @@ impl Pool {
         true
     }
 
+    /// Marks the tiles under the half-open box dirty in every slot, clipped to the root.
     pub fn damage(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
         let x1 = x1.clamp(0, self.width as i32) as u32;
         let y1 = y1.clamp(0, self.height as i32) as u32;
@@ -73,7 +87,8 @@ impl Pool {
         }
     }
 
-    pub fn begin(&mut self) -> Option<[u32; 3]> {
+    /// Leases a free slot, or `None` when unsized, all slots are busy or serials ran out.
+    pub fn begin(&mut self) -> Option<Token> {
         if self.width == 0 || self.height == 0 {
             return None;
         }
@@ -86,13 +101,15 @@ impl Pool {
         Some([index as u32, serial, self.generation])
     }
 
-    pub fn matches(&self, token: [u32; 3]) -> bool {
+    /// Whether `token` names a currently leased slot.
+    pub fn matches(&self, token: Token) -> bool {
         self.slots.get(token[0] as usize).is_some_and(|slot| {
             token[1] != 0 && slot.lease == token[1] && slot.generation == token[2]
         })
     }
 
-    pub fn release(&mut self, token: [u32; 3]) -> bool {
+    /// Frees the slot named by `token`, keeping its accumulated damage.
+    pub fn release(&mut self, token: Token) -> bool {
         if !self.matches(token) {
             return false;
         }
@@ -100,7 +117,8 @@ impl Pool {
         true
     }
 
-    pub fn commit(&mut self, token: [u32; 3]) -> bool {
+    /// Clears the slot's damage after a copy; `false` for a stale generation.
+    pub fn commit(&mut self, token: Token) -> bool {
         // Called synchronously after copying, before accepting another X request.
         if !self.matches(token) || token[2] != self.generation {
             return false;
@@ -109,6 +127,7 @@ impl Pool {
         true
     }
 
+    /// Next dirty run `[x, y, width, height]` of a leased, current slot from `cursor`.
     pub fn rectangle(&self, slot: u32, cursor: &mut u32) -> Option<[u32; 4]> {
         let slot = self.slots.get(slot as usize)?;
         if slot.lease == 0 || slot.generation != self.generation || self.width == 0 {

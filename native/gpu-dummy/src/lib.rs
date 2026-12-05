@@ -1,15 +1,25 @@
-//! Rust policy and bounded Present event ownership for an experimental Xorg DDX.
-//! Xorg's versioned C structures stay in `abi/`; no Rust dependency or GPU kernel
-//! driver is introduced. All callbacks belong to Xorg's single event-loop thread.
+//! Dependency-free policy for the experimental BrowserPane Xorg DDX: bounded
+//! geometry, the synthetic Present clock, frame-lease slots, mode validation and
+//! the lease wire format. This crate contains no `unsafe` and no Xorg types; the
+//! `driver/` crate is the only code that calls Xorg, on its single event-loop
+//! thread, and uses this API directly.
 
-mod clock;
-mod ffi;
-mod geometry;
-mod lease;
-mod lease_ffi;
+#![forbid(unsafe_code)]
+
+pub mod clock;
+pub mod geometry;
+pub mod lease;
+pub mod lease_wire;
+pub mod policy;
 
 #[cfg(test)]
 mod lease_tests;
+
+#[cfg(test)]
+mod lease_wire_tests;
+
+#[cfg(test)]
+mod policy_tests;
 
 #[cfg(test)]
 mod tests;

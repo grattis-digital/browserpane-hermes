@@ -1,0 +1,47 @@
+[package]
+name = "bpane-gpu-dummy-driver"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "AGPL-3.0-only"
+description = "Experimental Xorg DDX module for the BrowserPane render-node virtual display"
+repository = "https://github.com/grattis-digital/browserpane-hermes"
+readme = "../README.md"
+publish = false
+
+[lib]
+# Xorg loads `bpane_drv.so` and resolves `bpaneModuleData` from it.
+name = "bpane_drv"
+crate-type = ["cdylib"]
+# A test executable would need every Xorg server symbol at link time. Pure logic
+# and its tests live in `bpane-gpu-dummy`; this shell is tested inside a real Xorg.
+test = false
+doctest = false
+
+[features]
+# Separate compile-time artifact: CPU pixmaps, no EGL/DRI3. Never a runtime switch.
+test-software = []
+
+[dependencies]
+bpane-gpu-dummy = { path = ".." }
+
+[build-dependencies]
+# Build-time only; nothing from it is linked into the module.
+bindgen = { version = "=0.73.2", default-features = false, features = ["runtime"] }
+
+[profile.release]
+panic = "abort"
+lto = true
+
+# Sanitizer test artifact: mirrors the former `-g -O1 -fno-omit-frame-pointer`.
+[profile.asan]
+inherits = "release"
+opt-level = 1
+debug = "line-tables-only"
+lto = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

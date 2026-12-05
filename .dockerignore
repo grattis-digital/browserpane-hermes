@@ -24,3 +24,4 @@ caddy-root.crt
 native/gpu-dummy/target/
 build
 .claude
+native/gpu-dummy/driver/target/
