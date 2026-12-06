@@ -20,7 +20,8 @@ An acknowledgement means ordered draw submission, not physical monitor scanout.
 The viewer's QOI decoding and networking still use CPU work. This is not a claim
 that every stage, including the viewer, is hardware-only.
 
-There is one acknowledged frame and at most one pending frame. Stale ACKs cannot
+By default there is one acknowledged frame and at most one pending frame (the
+[acknowledgement window](#acknowledgement-window) can allow a second). Stale ACKs cannot
 advance either cache; cache misses, reconnects and geometry changes request an
 independent snapshot. A five-second missing ACK releases leases and parks capture
 until refresh. Disconnect closes the worker connection and releases its GPU state.
@@ -50,6 +51,83 @@ worker's own GPU work. These are wall-clock spans of the tile thread, including
 scheduling and the wait for the GPU. They are not shader time, viewer latency
 or a frame rate. Both behaviours are unit-tested and pass the software
 fixtures.
+
+## Acknowledgement window
+
+`BPANE_GPU_ACK_WINDOW` on the display service is an opt-in lab setting. `1`,
+the default, is the stop-and-wait described above: the worker encodes nothing
+while a batch is unacknowledged, so a frame costs its encode, its write and the
+viewer's round trip in sequence. `2` lets the worker encode and send one batch
+while the previous one is unacknowledged. Any other value stops the worker.
+The encoder is not changed and cannot tell when a packet was confirmed, so the
+same captured frames produce the same bytes with either value; what changes is
+which frames are captured, and when.
+
+With a window of one the acknowledgement does four things. It tells the worker
+that the viewer's canvas and tile cache are what the next difference assumes.
+It keeps at most one batch in the host and gateway queues. It ends the lease on
+the previous acknowledged image. And it authorizes the video worker once the
+viewer has applied a video region.
+
+With a window of two:
+
+- A batch without a video region becomes the reference as soon as it is
+  written: the next frame is compared with it and may reuse its tiles, and the
+  lease of the image before it is returned. The worker still holds two leases
+  at most, the reference and the frame being encoded.
+- This is sound because the viewer applies batches in arrival order from one
+  reliable stream, and the gateway never drops or reorders a tile frame for a
+  viewer it keeps connected. When the newer batch is applied, the older one
+  has been.
+- Everything else drops both batches and sends a full refresh, exactly as a
+  single rejected batch did before: a rejection of either one, a reset
+  request (a viewer cache miss or a joining viewer), or a geometry change.
+  No acknowledgement for five seconds parks the worker and a disconnect ends
+  the session, also as before. Nothing has to remember the state before the
+  pair.
+- An acknowledgement of the newer batch while the older one is unconfirmed
+  also drops both, and returns the worker to a window of one until it
+  restarts, with the line
+  `GPU tail: acknowledgement out of order; window 1 until restart`. A viewer
+  from an older build produces this: it tracks one batch, so the first of two
+  is never acknowledged if the second arrives before it is drawn.
+- A batch that carries a video region, and the repair after one, wait for
+  their acknowledgement as before, because that acknowledgement is what
+  authorizes or ends hardware video. While a region is active the window is
+  therefore one.
+- At most two batches are ever unacknowledged, and the second is only sent if
+  both fit the gateway's queue for one viewer (512 messages and 16 MiB; a viewer
+  that needs more is disconnected to resynchronize). The check assumes the
+  largest batch the frame size can produce. Two full 1280×720 batches fit. At
+  1365×767 a second batch is sent only behind a small one, and at 1920×1080
+  never, so the setting does nothing there.
+
+The viewer part is patch `0039`: it remembers each batch in flight and
+acknowledges it when that batch has been drawn, and a snapshot retires the
+batches before it. Host and gateway are unchanged; they relay batches and
+acknowledgements without counting them. With a window of one the viewer sends
+the acknowledgements it always sent, with one addition: a batch whose drawing
+completes after the next snapshot's first frame has arrived but before its grid
+is now acknowledged, where it used to stay silent. The worker has reset by
+then and ignores it as stale.
+
+With the setting on, the worker logs
+`GPU tail: acknowledgement window 2 (lab setting)` at start and appends
+`overlapped=` to the `GPU tail stats:` line: the packets written while an
+older one was unacknowledged. `ack` stays per packet, so for the newer of two
+it includes the wait behind the older one.
+
+Evidence is software only. Unit tests cover the bookkeeping (in-order
+confirmation, rejection of either batch, a reset between them, stale and
+out-of-order acknowledgements, disconnect, the queue bound) and the viewer's
+acknowledgement of two batches. The Docker build runs
+`bpane-vulkan-probe --software --validate --tail-window`, in which a sender
+encodes each packet against the one it has just written and a receiver applies
+them in order through the same cases, checking every pixel, once per stage list
+with identical bytes required. **It has not run on V3D or against a browser
+viewer, and no frame rate is claimed.** Compare a pair of otherwise identical
+runs and read the `wait` and `ack` spans, `sent`, `overlapped`, the resets in
+the worker's closing line and the viewer's tile batch counters.
 
 ## Frame production and the advertised refresh
 

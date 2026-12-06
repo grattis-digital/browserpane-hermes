@@ -201,6 +201,29 @@ cache references and 63 encoded at 1280×720); after it, a scroll with 160
 untouched, 20 references and 60 encoded. The `--tail` fixture has the same
 two transitions as its last steps, checked by its decoder.
 
+`--tail-window` is the evidence run for the live worker's acknowledgement
+window of two (`BPANE_GPU_ACK_WINDOW=2`, default `1`; anything else is an
+error). The live worker then makes a packet without a video region the
+reference for the next one as soon as it is written, instead of when its ACK
+arrives, and keeps the written, unacknowledged packets in a list of at most
+two (`src/live/flight.rs`). An ACK is accepted for the oldest of them only; a
+rejection of either, an ACK for the newer one first, a reset command or the
+ACK timeout drops the list and forces a full refresh, and the out-of-order
+case also returns the worker to a window of one. A second packet is written
+only if both fit 512 stream messages and 16 MiB, the gateway's queue for one
+viewer, assuming the largest packet of the frame size. The run drives the same
+`Tail` and list calls without leases or a socket: two packets in flight
+confirmed in order (the second referencing a tile only the unconfirmed first
+one defined), an unchanged frame behind an unconfirmed one, a receiver that
+lost its cache and rejects the older of two, a reset between two, stale and
+out-of-order ACKs, a demoted window and a disconnect, at 1280×720; and the
+bound at 1365×767 and 1920×1080. The receiver applies packets in arrival
+order, applies nothing but a refresh after a failure, and checks every pixel.
+The report has the counts and a digest of all bytes written per geometry; the
+Docker build runs it for every tail variant and requires equal digests. It
+accepts `--tail-variant`. On hardware it would lease real frames like `--tail`
+does; **that has not been run**, and nothing in it is timed.
+
 ### Tail variants
 
 The tail's stage list is selectable. Every variant must produce the same

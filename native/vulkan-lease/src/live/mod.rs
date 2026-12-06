@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The live consumer: leases frames from the display driver, encodes them on
-//! the GPU and streams the result to one receiver behind an ACK gate.
+//! the GPU and streams the result to one receiver behind an ACK gate, or an
+//! ACK window of two packets when that lab setting is on.
 
+pub(crate) mod flight;
 mod io;
 mod listener;
 mod main;
@@ -87,14 +89,17 @@ pub(crate) struct Live<'p> {
     tail: Tail,
     x: Arc<LeaseConnection>,
     damage: DamageWatch,
+    /// The image the next packet is encoded against: the last acknowledged
+    /// one, or with a window of two the last one written.
     acknowledged: LiveImage,
     current: LiveImage,
+    /// Packets written and not yet acknowledged.
+    flight: flight::Flight,
     epoch: u64,
     dirty: bool,
     /// When the oldest change not yet captured was noticed.
     dirty_at: f64,
     parked: bool,
-    sent_at: f64,
     captured_at: f64,
     frames: u32,
     unchanged: u32,

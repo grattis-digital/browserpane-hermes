@@ -4,10 +4,11 @@
 use bpane_gpu_clients::clock::now_ms;
 use bpane_gpu_clients::lease_wire::STATUS_OK;
 
+use super::flight::{BATCH_FRAMING, Sent, Verdict};
 use super::io::{Disconnected, live_begin, live_u32, live_u64, live_write};
 use super::{Live, LiveImage, locked};
 use crate::require;
-use crate::tail::Previous;
+use crate::tail::{Previous, TAIL_OUTPUT_BYTES};
 
 const COMMAND_RESET: u8 = 0x09;
 const COMMAND_ACK: u8 = 0x0e;
@@ -33,6 +34,7 @@ impl Live<'_> {
         } else {
             self.tail.reset();
         }
+        self.flight.clear();
         let (mut current, mut acknowledged) = (
             std::mem::take(&mut self.current),
             std::mem::take(&mut self.acknowledged),
@@ -63,31 +65,61 @@ impl Live<'_> {
             return false;
         }
         let serial = live_u32(&command[10..]);
-        if live_u64(&command[2..]) != self.epoch
-            || !self.tail.pending()
-            || serial != self.tail.serial()
-        {
+        if live_u64(&command[2..]) != self.epoch {
             return true; // stale ACK cannot advance ownership
         }
-        if command[14] != 0 {
-            self.reset();
-            return true;
+        match self.flight.acknowledge(serial, command[14] != 0) {
+            Verdict::Stale => {} // nor can one for a packet no longer in flight
+            Verdict::Rejected => self.reset(),
+            Verdict::Gap => {
+                // An in-order receiver confirms the older packet first. This
+                // one did not, so what it drew the newer packet onto is
+                // unknown: refresh, and stop sending ahead of it.
+                self.flight.demote();
+                self.reset();
+                eprintln!("GPU tail: acknowledgement out of order; window 1 until restart");
+            }
+            Verdict::Applied(sent) => {
+                self.stats.ack.add(now_ms() - sent.sent_at);
+                // A packet that waited for this is still pending; one that
+                // was chained became the reference when it was written.
+                if self.tail.pending() && serial == self.tail.serial() {
+                    self.advance(serial);
+                    self.video_ack();
+                }
+            }
         }
+        true
+    }
+
+    /// Makes the newest packet what the next one is encoded against and
+    /// returns the lease of the image it replaces.
+    fn advance(&mut self, serial: u32) {
         require!(self.tail.ack(serial));
-        self.stats.ack.add(now_ms() - self.sent_at);
         let mut acknowledged = std::mem::take(&mut self.acknowledged);
         self.release(&mut acknowledged);
         self.acknowledged = std::mem::take(&mut self.current);
-        self.video_ack();
-        true
+    }
+
+    /// Whether a packet may be captured now: none waits for its ACK as the
+    /// reference, and the largest packet of this frame size fits the window.
+    pub(super) fn may_capture(&self) -> bool {
+        let (width, height) = self.tail.size();
+        let messages = width.div_ceil(64) * height.div_ceil(64) + BATCH_FRAMING;
+        !self.tail.pending() && self.flight.room(messages, TAIL_OUTPUT_BYTES)
     }
 
     /// Leases the current frame, encodes it and writes the packet.
     ///
+    /// The packet then waits for its ACK before anything is encoded against
+    /// it. With an acknowledgement window of two, a packet without a video
+    /// region is chained instead: it becomes the reference at once, so the
+    /// next frame can be encoded and written while this one is in flight.
+    ///
     /// On [`Disconnected`] the packet stays pending and its leases held, as
     /// for any unacknowledged packet, until the caller's final `reset`.
     pub(super) fn capture(&mut self) -> Result<(), Disconnected> {
-        require!(!self.tail.pending() && !self.current.image.is_held());
+        require!(self.may_capture() && !self.current.image.is_held());
         self.captured_at = now_ms();
         self.stats.wait.add(self.captured_at - self.dirty_at);
         // Acknowledge XDamage before acquisition; later changes remain pending.
@@ -107,12 +139,18 @@ impl Live<'_> {
         if self.acknowledged.image.is_held() && stale {
             self.video_stop();
             self.tail.reset();
+            // The refresh that follows replaces whatever is still in flight.
+            self.flight.clear();
             let mut acknowledged = std::mem::take(&mut self.acknowledged);
             self.release(&mut acknowledged);
         }
         self.current.image = self.pipeline.image_import(&lease);
         self.current.lease = Some(lease);
         self.tail.video = self.video_select(w, h);
+        // The ACK of the packet that carries a video region authorizes the
+        // video worker, and the ACK of its repair ends that: both stay gated.
+        let chained =
+            self.flight.window() > 1 && self.tail.video.w == 0 && self.tail.acked_video().w == 0;
         let previous = if self.acknowledged.image.is_held() {
             Previous::Image(&mut self.acknowledged.image)
         } else {
@@ -143,11 +181,26 @@ impl Live<'_> {
             // owned and immutable until a matching applied-frame ACK or explicit reset.
             live_write(self.tail.packet_bytes(&packet))?;
         }
-        self.sent_at = now_ms();
-        self.stats.write.add(self.sent_at - encoded);
+        let sent_at = now_ms();
+        self.stats.write.add(sent_at - encoded);
         self.stats.sent += 1;
         self.stats.bytes += u64::from(packet.size);
         self.frames += 1;
+        if let Some(overlapped) = self.stats.overlapped.as_mut() {
+            *overlapped += u32::from(!self.flight.is_empty());
+        }
+        self.flight.push(Sent {
+            serial: packet.serial,
+            sent_at,
+            messages: packet.fills + packet.refs + packet.qoi + BATCH_FRAMING,
+            bytes: packet.size,
+        });
+        if chained {
+            // Any rejection, gap, reset or timeout while this is in flight
+            // drops the whole chain for a full refresh, so nothing has to
+            // remember the state before it.
+            self.advance(packet.serial);
+        }
         Ok(())
     }
 }

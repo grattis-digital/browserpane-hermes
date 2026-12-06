@@ -63,3 +63,35 @@ fn the_summary_line_is_complete_and_starts_a_fresh_interval() {
         }
     );
 }
+
+#[test]
+fn the_overlap_counter_is_reported_only_where_it_is_counted() {
+    let mut stats = LiveStats {
+        sent: 5,
+        overlapped: Some(3),
+        ..LiveStats::default()
+    };
+    let line = stats.report(9.0);
+    assert!(line.ends_with(" ack=0/0.00/0.00/0|0|0|0|0|0|0 overlapped=3"));
+    // The next interval counts from zero and stays reported.
+    assert_eq!(
+        stats,
+        LiveStats {
+            reported_at: 9.0,
+            overlapped: Some(0),
+            ..LiveStats::default()
+        }
+    );
+    stats.sent = 1;
+    assert!(stats.report(10.0).ends_with(" overlapped=0"));
+    // Without it the line is the one a window of one has always written.
+    let mut plain = LiveStats {
+        sent: 1,
+        ..LiveStats::default()
+    };
+    assert!(
+        plain
+            .report(9.0)
+            .ends_with(" ack=0/0.00/0.00/0|0|0|0|0|0|0")
+    );
+}

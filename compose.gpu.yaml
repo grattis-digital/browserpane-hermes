@@ -47,6 +47,9 @@ services:
       # Lab setting: milliseconds the capture worker keeps the GPU from
       # suspending after a captured frame (0-60000). 0 changes nothing.
       BPANE_GPU_KEEP_WARM_MS: ${BPANE_GPU_KEEP_WARM_MS:-0}
+      # Lab setting: how many tile batches the capture worker may have unacknowledged
+      # (1 or 2). 1 changes nothing. 2 needs a viewer from the same build.
+      BPANE_GPU_ACK_WINDOW: ${BPANE_GPU_ACK_WINDOW:-1}
     restart: unless-stopped
     network_mode: none
     ipc: shareable

@@ -75,10 +75,21 @@ pub(crate) struct LiveStats {
     pub(crate) unchanged: u32,
     /// Encoded bytes written to the receiver.
     pub(crate) bytes: u64,
+    /// Packets written while an older one was unacknowledged. Counted and
+    /// reported only with an acknowledgement window above one.
+    pub(crate) overlapped: Option<u32>,
     reported_at: f64,
 }
 
 impl LiveStats {
+    /// Counters for a worker with the acknowledgement window `window`.
+    pub(crate) fn new(window: usize) -> Self {
+        Self {
+            overlapped: (window > 1).then_some(0),
+            ..Self::default()
+        }
+    }
+
     /// Whether a summary is due at `now`: there is something to report and
     /// the previous line is old enough.
     pub(crate) fn due(&self, now: f64) -> bool {
@@ -86,7 +97,8 @@ impl LiveStats {
     }
 
     /// The summary line, each span as `count/mean/max/buckets`, and a fresh
-    /// set of counters starting at `now`.
+    /// set of counters starting at `now`. `ack` is per packet: with two in
+    /// flight the newer one's span includes the wait behind the older one.
     pub(crate) fn report(&mut self, now: f64) -> String {
         let mut line = format!(
             "GPU tail stats: sent={} unchanged={} bytes={} bucketsMs=4|8|16|32|64|128|more",
@@ -102,8 +114,13 @@ impl LiveStats {
         ] {
             span.write(&mut line, name);
         }
+        if let Some(overlapped) = self.overlapped {
+            // Writing to a String cannot fail.
+            let _ = write!(line, " overlapped={overlapped}");
+        }
         *self = Self {
             reported_at: now,
+            overlapped: self.overlapped.map(|_| 0),
             ..Self::default()
         };
         line

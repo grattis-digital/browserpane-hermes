@@ -39,6 +39,12 @@ discovery, paired builds, enablement, validation, video options and rollback.
   for that many milliseconds after a captured frame, at most 60000, the
   capture worker keeps the GPU from suspending. See
   [keeping the GPU awake](GPU_LIVE_TEST.md#keeping-the-gpu-awake-between-inputs).
+- `BPANE_GPU_ACK_WINDOW` (display service, default `1`) is a lab setting: `2`
+  lets the capture worker encode and send one tile batch while the previous
+  one is unacknowledged. It needs the viewer of the same build, has no effect
+  at 1920×1080 or while a video region is active, and any other value stops
+  the worker. See the
+  [acknowledgement window](GPU_LIVE_TEST.md#acknowledgement-window).
 - Only `dummy` and `gpu-dummy` are accepted X11 backends; both use the exact
   sole-output `DUMMY0` resize contract. GPU mode requires `gpu-dummy`.
 

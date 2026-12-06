@@ -10,6 +10,7 @@ mod selftest;
 mod stages;
 mod transport;
 mod variant;
+mod window;
 
 use ash::vk;
 
@@ -24,6 +25,7 @@ pub use selftest::{client_negative, decoder_tests};
 pub use stages::tail_stages_main;
 pub use transport::tail_transport;
 pub use variant::Variant;
+pub use window::tail_window_main;
 
 /// The `State` block of `tail-common.glsl`, in bytes.
 pub const TAIL_STATE_BYTES: u64 = 8325 * 4;

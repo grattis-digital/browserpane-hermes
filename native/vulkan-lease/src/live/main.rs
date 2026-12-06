@@ -8,6 +8,7 @@ use bpane_gpu_clients::clock::now_ms;
 use bpane_gpu_clients::lease::LeaseConnection;
 use bpane_gpu_clients::xcb_damage::{DamageWatch, poll_event_code, queued_event_code};
 
+use super::flight::Flight;
 use super::io::{errno, live_read};
 use super::video::{HINT_LIFETIME_MS, video_start};
 use super::warm::Warm;
@@ -85,6 +86,15 @@ fn keep_warm() -> Warm {
     require_some!(Warm::parse(text))
 }
 
+/// The acknowledgement window named by `BPANE_GPU_ACK_WINDOW`; one when unset.
+/// Any other value than a supported size is a configuration error.
+fn ack_window() -> usize {
+    match std::env::var_os("BPANE_GPU_ACK_WINDOW") {
+        None => 1,
+        Some(value) => require_some!(value.to_str().and_then(Flight::parse_window)),
+    }
+}
+
 /// Polls descriptors; an interrupted call counts as "nothing ready".
 fn poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> i32 {
     // SAFETY: `fds` is a live, writable slice of pollfds.
@@ -106,6 +116,8 @@ impl<'p> Live<'p> {
         let video_enabled = video_enabled();
         let epoch = random_epoch();
         let tail = Tail::open(pipeline, tail_variant());
+        let flight = Flight::new(ack_window());
+        let stats = super::stats::LiveStats::new(flight.window());
         let x = Arc::new(LeaseConnection::connect());
         let shared = Arc::new(VideoShared::default());
         let worker = if video_enabled {
@@ -122,16 +134,16 @@ impl<'p> Live<'p> {
             damage,
             acknowledged: LiveImage::default(),
             current: LiveImage::default(),
+            flight,
             epoch,
             dirty: true,
             dirty_at: now_ms(),
             parked: false,
-            sent_at: 0.0,
             captured_at: 0.0,
             frames: 0,
             unchanged: 0,
             resets: 0,
-            stats: super::stats::LiveStats::default(),
+            stats,
             shared,
             worker,
             desired_video: VideoRect::default(),
@@ -199,13 +211,14 @@ impl<'p> Live<'p> {
         if self.stats.due(now) {
             eprintln!("{}", self.stats.report(now));
         }
-        if self.tail.pending() && now - self.sent_at > ACK_TIMEOUT_MS {
+        let oldest = self.flight.oldest_sent_at();
+        if oldest.is_some_and(|sent_at| now - sent_at > ACK_TIMEOUT_MS) {
             // No receiver: release leases and park until an explicit join/reset.
             self.reset();
             self.parked = true;
             eprintln!("GPU tail: ACK timeout; parked until refresh");
         }
-        let idle = !self.parked && !self.tail.pending() && self.dirty;
+        let idle = !self.parked && self.may_capture() && self.dirty;
         let spacing_left = CAPTURE_SPACING_MS - (now - self.captured_at);
         if idle && spacing_left <= 0.0 {
             return self.capture().is_ok();
@@ -243,6 +256,12 @@ pub fn live_main(pipeline: &mut Pipeline, heartbeat: Option<BorrowedFd<'_>>) -> 
     let mut warm = keep_warm();
     if warm.keep_ms() != 0.0 {
         eprintln!("GPU tail keep-warm: {} ms after a capture", warm.keep_ms());
+    }
+    if live.flight.window() > 1 {
+        eprintln!(
+            "GPU tail: acknowledgement window {} (lab setting)",
+            live.flight.window()
+        );
     }
     loop {
         // Progress, not pixel changes: static screens and parked ACKs are healthy.
