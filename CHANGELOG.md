@@ -14,7 +14,8 @@ is unchanged.
 - Vulkan worker: a frame equal to the acknowledged one is no longer sent as an
   empty batch that the next change had to wait behind; the worker logs
   per-interval timing spans; shader loops whose length comes from GPU memory
-  are bounded. Software fixtures only, not yet run on V3D.
+  are bounded; a capture waiting for its spacing sleeps once instead of waking
+  every millisecond. Software fixtures only, not yet run on V3D.
 - Render pilot: allow-listed Chromium raster settings, CPU weight and
   `RLIMIT_NICE` can be selected for matched A/B runs.
 - `docs/BPH_00009_GPU_LAB_PLAN.md` records the evaluated designs and the

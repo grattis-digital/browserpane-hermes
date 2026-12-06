@@ -21,8 +21,6 @@ use crate::{require, require_some};
 const CAPTURE_SPACING_MS: f64 = 16.0;
 /// A packet unacknowledged for this long parks the sender.
 const ACK_TIMEOUT_MS: f64 = 5000.0;
-/// Sleep while a capture is only waiting for its spacing.
-const SPACING_POLL_MS: i32 = 1;
 /// Sleep while the video worker may read the shared X connection.
 const SHARED_POLL_MS: i32 = 4;
 /// Sleep with nothing to do: only a descriptor or this timeout wakes the loop.
@@ -30,13 +28,18 @@ const IDLE_POLL_MS: i32 = 50;
 
 /// How long one loop iteration may sleep in `poll`.
 ///
-/// The video worker's round trips can move a `DamageNotify` from the socket
-/// into libxcb's queue at any moment, where `poll` cannot see it; the short
-/// bound is then what notices it. Without the worker the queue is drained
-/// right before sleeping, so the full interval is safe.
-fn poll_timeout_ms(capture_due: bool, worker_on_connection: bool) -> i32 {
-    if capture_due {
-        SPACING_POLL_MS
+/// A capture that only waits for its spacing sleeps for what is left of it,
+/// `spacing_left_ms`, in one piece: the change is already noted, so no event
+/// can be missed, and a receiver command still ends the sleep early.
+///
+/// Otherwise the video worker's round trips can move a `DamageNotify` from
+/// the socket into libxcb's queue at any moment, where `poll` cannot see it;
+/// the short bound is then what notices it. Without the worker the queue is
+/// drained right before sleeping, so the full interval is safe.
+fn poll_timeout_ms(spacing_left_ms: Option<f64>, worker_on_connection: bool) -> i32 {
+    if let Some(left) = spacing_left_ms {
+        // NaN and anything below one millisecond become the shortest sleep.
+        (left.ceil() as i32).clamp(1, CAPTURE_SPACING_MS as i32)
     } else if worker_on_connection {
         SHARED_POLL_MS
     } else {
@@ -185,7 +188,8 @@ impl<'p> Live<'p> {
             eprintln!("GPU tail: ACK timeout; parked until refresh");
         }
         let idle = !self.parked && !self.tail.pending() && self.dirty;
-        if idle && now - self.captured_at >= CAPTURE_SPACING_MS {
+        let spacing_left = CAPTURE_SPACING_MS - (now - self.captured_at);
+        if idle && spacing_left <= 0.0 {
             return self.capture().is_ok();
         }
         // The round trips above (an ACK releases a lease) may have queued a
@@ -196,7 +200,10 @@ impl<'p> Live<'p> {
         let display = self.x.xcb().as_raw_fd();
         poll(
             &mut [readable(libc::STDIN_FILENO), readable(display)],
-            poll_timeout_ms(idle, video.authorized || video.leasing),
+            poll_timeout_ms(
+                idle.then_some(spacing_left),
+                video.authorized || video.leasing,
+            ),
         );
         true
     }

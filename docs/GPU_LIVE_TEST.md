@@ -36,6 +36,10 @@ reports damage without changing pixels is now compared at the capture spacing
 rather than at the acknowledgement rate; the `unchanged` counter below shows
 how often that happens.
 
+A capture that has to wait for its 16 ms spacing sleeps once for the remaining
+time instead of waking every millisecond; a receiver command or an X event
+still ends the sleep early.
+
 About once a minute while frames flow, and at the end of a session, the worker
 logs one `GPU tail stats:` line: packets sent, unchanged frames, bytes, and for
 the spans wait (change noticed to capture), acquire, encode, write and ack the
