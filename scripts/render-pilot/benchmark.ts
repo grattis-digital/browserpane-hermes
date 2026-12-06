@@ -14,6 +14,7 @@ import { GpuStatus } from '../../server/gpu-status.ts';
 import { StockWorkloads, type RoundTrip, type StockPhase, type TracedPhase } from './stock-workloads.ts';
 import { StockInputSummary, type InputBreakdown } from './stock-input-summary.ts';
 import { PilotTab } from './single-tab.ts';
+import { HeavyWorkloads, type HeavyPhase } from './heavy-workloads.ts';
 
 // The config file and every owner reply are untrusted JSON: any field of a non-nullish value can be read as unknown.
 type Fields = Readonly<Record<string, unknown>>;
@@ -27,7 +28,7 @@ type Phase = TracedPhase & { name: string; warmup: InputSample[]; samples: Input
 type Report = { date: string; phases: Phase[]; passed: boolean; scope: string; accounting: string;
   owner?: unknown; diagnosticOnly?: boolean; tabState?: unknown; remoteGpu?: Fields; remoteGpuAfter?: Fields;
   viewerVersion?: string; errors?: string[]; downloads?: string[]; geometry?: FixtureState; viewerRenderer?: unknown;
-  coldOracle?: OracleMatch; controlRoundTripBefore?: RoundTrip; controlRoundTripAfter?: RoundTrip; stockWorkloads?: StockPhase[];
+  coldOracle?: OracleMatch; controlRoundTripBefore?: RoundTrip; controlRoundTripAfter?: RoundTrip; stockWorkloads?: StockPhase[]; heavyWorkloads?: HeavyPhase[];
   idle?: { resources: ResourceDelta; pipeline: PipelineObservation }; nativeDamageTrace?: Fields; nativeDamageOracle?: OracleMatch;
   gpuLifecycle?: { width: number; height: number }[]; gpuResizeOracle?: OracleMatch; gpuReconnectOracle?: OracleMatch;
   captureTimings?: ReturnType<typeof CaptureTimingSummary.parse>; readback?: ReturnType<typeof ReadbackDiagnostics.parse>;
@@ -159,6 +160,10 @@ try {
   await page.waitForTimeout(3000);
   report.idle = { resources: RenderOracle.delta(idleStart, RenderOracle.sample(await rpc.call('sample'))),
     pipeline: idleMetrics.observe(await page.evaluate(RenderOracle.snapshot)) };
+  if (ready.features.heavyWorkloads) {
+    report.heavyWorkloads = []; // Filled in place: a failed workload keeps the records made so far.
+    await HeavyWorkloads.run(page, rpc, { token: ready.token, tabState: report.tabState }, report.heavyWorkloads);
+  }
   if (ready.features.nativeDamageTrace) {
     report.nativeDamageTrace = fields(await rpc.call('native-damage-trace'));
     report.nativeDamageOracle = await RenderOracle.checkpoint(page, rpc);

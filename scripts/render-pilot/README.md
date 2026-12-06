@@ -172,6 +172,95 @@ Run `npm test` and
 local parser, ownership, process-churn and controller regressions before copying
 the reviewed harness. These checks do not start LAN or live-profile workloads.
 
+## Heavy rendering workloads
+
+The default phases change a 24 px marker or scroll flat rows: almost free to
+rasterize on a CPU, so they cannot show where GPU rendering should help.
+`heavyWorkloads: true` (a JSON boolean, default false, recorded in the owner
+record and in the report's `owner.features`) appends four finite workloads on
+the same token-checked tab, after the default phases, the optional stock
+workloads and the idle interval. The default phases and their numbers are
+unchanged. Each workload is started by one real viewer key press and runs once
+for about three seconds, followed by its settled full-surface oracle.
+
+| Name (key) | What the remote page does | What it loads |
+| --- | --- | --- |
+| `layers` (`h`) | Eight large, overlapping, translucent layers with gradients, rounded corners and shadows, animated by transform and opacity for 3 s | Compositing; the layers are not repainted |
+| `canvas` (`j`) | A viewport-sized 2D canvas redrawn in every animation frame for 3 s | Main-thread canvas drawing |
+| `repaint` (`k`) | 24 text cards whose gradient and shadow change in every animation frame for 3 s | Paint and raster of every tile, the path the `chromiumFlags` raster settings tune |
+| `scroll` (`l`) | A block of about 18,000 px of text, shadowed chips and scaled, rounded images, scrolled by 100 viewer wheel inputs over about 3 s: down, back up for a quarter of them, down again | Raster of newly exposed content, scroll reuse and the tile cache |
+
+Content comes from fixed seeds; the images are drawn on a canvas in the page and
+used as `data:` URLs. Nothing is requested from a network. A workload removes
+everything it added, and `scroll` returns to the previous scroll position; a
+page-side deadline does the same if frames stop or the controller disappears.
+
+Each entry of the report's `heavyWorkloads` holds:
+
+- `producer`: the remote page's own record. `frames` counts its
+  `requestAnimationFrame` callbacks within `windowMs`, `intervalMs` is the
+  distribution of the time between them, `prepareMs` the time from the key to
+  the first counted frame. For `scroll` the viewer waits a second after the key,
+  so the page has built its content; the window opens at the first frame after
+  wheel input reached the page and closes at the last frame that still moved.
+  `scroll.leadPx` is what had scrolled before it opened, and `scroll.events`
+  includes the page's own jump to the top of the block.
+- `pipeline`: the usual viewer counters between two settled checkpoints around
+  the workload (`delta.tileBatches`, `delta.tileCommandBytes`, cache and scroll
+  reuse). `resources`: container CPU, memory and network from the start key
+  (`scroll`: from the first wheel input) to under a second after the input ends,
+  so mean CPU is diluted by the preparation and removal inside that interval,
+  and memory is an endpoint, not a peak.
+- `delivery`: the viewer animation frames in which tile batches had arrived, and
+  the distribution of the time between those frames. It is quantized to viewer
+  frames and includes the pauses before and after the workload.
+- `rates`: `producedFramesPerSecond` is `(frames - 1) / window`,
+  `deliveredBatchesPerSecond` and `deliveredTileBytesPerSecond` divide the
+  pipeline deltas by the same window, and `deliveredPerProduced` is their ratio.
+- `oracle` and `staticFrameRestored`: the settled full-surface comparison after
+  the workload, and whether that frame equals the settled frame before it.
+
+Read the rates as counters over a window, not as latency or smoothness:
+
+- A produced frame is a callback of the remote main thread. Chromium's
+  compositor can present more or fewer frames than that, which matters most for
+  `layers` and `scroll`.
+- Delivered batches include the few that show and remove the workload. Video
+  frames (`rates.videoFrames`) would be delivered outside tile batches; this
+  page has no video element, so the expected value is 0.
+- A producer whose page was hidden is throttled, not slow. `hiddenFrames` or
+  `visibilityChanges` above zero, an end other than `completed`, a window under
+  two seconds or an unusable viewer observer fail the workload, and its record
+  stays in the report with the reasons in `producer.invalid` and
+  `delivery.invalid`. `scroll` also fails if more than 320 px had scrolled
+  before its window opened, if it covered less than 1000 px, if it reached the
+  end of the dense block, or if the previous scroll position was not restored.
+  A changed static frame fails the run after the remaining workloads have been
+  recorded.
+- Scrolling rasterizes only the newly exposed strip, so `scroll` is expected to
+  be the workload where software rendering does comparatively well.
+- One run is one sample of each workload. Alternate `cpu` and `gpu-tail` with
+  identical images and settings and repeat before comparing.
+
+There is no WebGL workload. In `cpu` mode Chromium starts with its GPU disabled,
+where WebGL is unavailable or a software fallback, so the pair would not be
+matched; on V3D it would add shader compilation and a driver path this harness
+cannot bound. `heavyWorkloads` is rejected together with `captureTimings`
+(one log line per captured frame could outgrow the bounded log reply),
+`stockGpuTrace` and `nativeDamageTrace` (heavy phases are not traced).
+
+Copy the new `heavy-fixture.ts` and the changed `cdp.ts`, `fixture.ts` and
+`owner.py` into the owned `code/` directory; the other new modules run on the
+viewer side only. Sustained full-rate frames raise CPU load and temperature:
+the owner's pressure check can stop the run, and no memory or GPU-process
+behaviour of these workloads has been measured on hardware by this change.
+
+`node scripts/render-pilot/heavy-fixture-check.ts` runs the four workloads in a
+fresh local headless Chrome on `about:blank` and checks the page logic only:
+trusted single start, frame counting, no requests and the return to the same
+static frame and scroll position. It uses no remote host and no capture
+pipeline, and it says nothing about either rendering mode on a Pi.
+
 ## Network and lifecycle boundary
 
 Only the exact two selected original destination IP/ports enter the owned

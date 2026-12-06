@@ -44,6 +44,12 @@ is unchanged.
   DRM shim. Compile statistics without hardware, not timings.
 - Render pilot: allow-listed Chromium raster settings, CPU weight and
   `RLIMIT_NICE` can be selected for matched A/B runs.
+- Render pilot: opt-in `heavyWorkloads` appends four finite workloads meant to
+  load Chromium's renderer (composited layers, a full-viewport canvas, a full
+  repaint of text cards, sustained wheel scrolling of dense content) and
+  reports the frames the remote page produced beside the tile batches that
+  reached the viewer. These are counters over a window, not latency. The page
+  logic was checked in a local headless Chrome only; not yet run on a Pi.
 - `docs/BPH_00009_GPU_LAB_PLAN.md` records the evaluated designs and the
   ordered experiments.
 

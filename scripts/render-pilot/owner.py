@@ -52,10 +52,13 @@ class RenderOwner:
 
     @staticmethod
     def features_from(config):
-        features = {key: config.get(key, False) for key in ("damageReadback", "damageAnalysis", "captureTimings", "nativeDamageTrace", "stockGpuTrace", "stockGpuWorkloads")}
+        features = {key: config.get(key, False) for key in ("damageReadback", "damageAnalysis", "captureTimings", "nativeDamageTrace", "stockGpuTrace", "stockGpuWorkloads", "heavyWorkloads")}
         assert all(type(value) is bool for value in features.values()), "Experimental flags must be booleans"
         assert not (features["stockGpuTrace"] and (features["nativeDamageTrace"] or config.get("customChromium"))), "Stock trace cannot mix with custom/native trace"
         assert not features["stockGpuTrace"] or features["stockGpuWorkloads"], "Stock trace requires bounded stock workloads"
+        # Heavy phases are not traced, and one timing line per captured frame could outgrow the bounded log reply.
+        assert not (features["heavyWorkloads"] and (features["nativeDamageTrace"] or features["stockGpuTrace"] or features["captureTimings"])), \
+            "Heavy workloads cannot mix with tracing or capture timing logs"
         return features
 
     # Rendering experiments for a matched A/B: none of these touches the sandbox, the
@@ -249,6 +252,7 @@ class RenderOwner:
             "-e", "BPANE_RENDER_PILOT=" + self.token, "-e", "BPANE_PIPELINE_TEST=1",
             "-e", "BPANE_STOCK_GPU_TRACE=" + str(int(self.features["stockGpuTrace"])),
             "-e", "BPANE_STOCK_GPU_WORKLOADS=" + str(int(self.features["stockGpuWorkloads"])),
+            "-e", "BPANE_HEAVY_WORKLOADS=" + str(int(self.features["heavyWorkloads"])),
             "-e", "BPANE_CAPTURE_TIMINGS=" + str(int(self.features["captureTimings"])),
             "-e", "BPANE_EXPERIMENTAL_DAMAGE_READBACK=" + str(int(self.features["damageReadback"])),
             "-e", "BPANE_EXPERIMENTAL_DAMAGE_ANALYSIS=" + str(int(self.features["damageAnalysis"])),

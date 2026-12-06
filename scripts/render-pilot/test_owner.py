@@ -8,10 +8,10 @@ from owner import RenderOwner
 class OwnerTests(unittest.TestCase):
     def test_diagnostics_and_damage_readback_require_explicit_boolean_flags(self):
         self.assertEqual(RenderOwner.features_from({}), {key: False for key in
-            ("damageReadback", "damageAnalysis", "captureTimings", "nativeDamageTrace", "stockGpuTrace", "stockGpuWorkloads")})
+            ("damageReadback", "damageAnalysis", "captureTimings", "nativeDamageTrace", "stockGpuTrace", "stockGpuWorkloads", "heavyWorkloads")})
         self.assertEqual(RenderOwner.features_from({"damageReadback": True})["damageReadback"], True)
         for value in ("1", 1, None, [], {}):
-            for key in ("captureTimings", "damageAnalysis", "damageReadback", "nativeDamageTrace", "stockGpuTrace", "stockGpuWorkloads"):
+            for key in ("captureTimings", "damageAnalysis", "damageReadback", "nativeDamageTrace", "stockGpuTrace", "stockGpuWorkloads", "heavyWorkloads"):
                 with self.assertRaises(AssertionError):
                     RenderOwner.features_from({key: value})
 
@@ -22,6 +22,17 @@ class OwnerTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 RenderOwner.features_from(config)
         self.assertTrue(RenderOwner.features_from({"stockGpuTrace": True, "stockGpuWorkloads": True})["stockGpuTrace"])
+
+    def test_heavy_workloads_are_opt_in_and_reject_tracing_and_timing_logs(self):
+        self.assertFalse(RenderOwner.features_from({})["heavyWorkloads"])
+        for extra in ({}, {"stockGpuWorkloads": True}, {"damageReadback": True, "damageAnalysis": True},
+                      {"customChromium": {"sha256": "a" * 64}}):
+            self.assertTrue(RenderOwner.features_from({"heavyWorkloads": True, **extra})["heavyWorkloads"])
+        for extra in ({"captureTimings": True}, {"nativeDamageTrace": True},
+                      {"stockGpuTrace": True, "stockGpuWorkloads": True}):
+            with self.assertRaisesRegex(AssertionError, "Heavy workloads cannot mix", msg=extra):
+                RenderOwner.features_from({"heavyWorkloads": True, **extra})
+            self.assertFalse(RenderOwner.features_from(extra)["heavyWorkloads"])
 
     def test_rendering_experiments_accept_only_qualified_flags_and_resources(self):
         self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60,

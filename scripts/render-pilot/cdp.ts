@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { RenderFixture } from './fixture.ts';
 import { StockFixture } from './stock-fixture.ts';
+import { HeavyFixture } from './heavy-fixture.ts';
 import { PilotTab } from './single-tab.ts';
 
 // Task JSON and CDP replies are untrusted: any field of a non-nullish value can be read as unknown.
@@ -54,6 +55,10 @@ try {
     if (task.op === 'install' && process.env.BPANE_STOCK_GPU_WORKLOADS === '1') {
       const stock = fields(await call('Runtime.evaluate', { expression: `(${StockFixture.install})(${JSON.stringify({ token: task.token })})`, returnByValue: true }, sessionId));
       assert(!stock.exceptionDetails && fields(stock.result).value === true, 'Stock fixture rejected install');
+    }
+    if (task.op === 'install' && process.env.BPANE_HEAVY_WORKLOADS === '1') {
+      const heavy = fields(await call('Runtime.evaluate', { expression: `(${HeavyFixture.install})(${JSON.stringify({ token: task.token })})`, returnByValue: true }, sessionId));
+      assert(!heavy.exceptionDetails && fields(heavy.result).value === true, 'Heavy fixture rejected install');
     }
     if (task.op === 'install') await call('Page.bringToFront', {}, sessionId);
   }
