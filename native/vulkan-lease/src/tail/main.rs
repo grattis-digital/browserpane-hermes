@@ -13,7 +13,7 @@ use bpane_gpu_clients::xdisplay::XDisplay;
 
 use super::selftest::export;
 use super::{
-    Previous, Tail, TailClient, TailPacket, client_negative, decoder_tests, tail_transport,
+    Previous, Tail, TailClient, TailPacket, Variant, client_negative, decoder_tests, tail_transport,
 };
 use crate::fixture::fixture_x11;
 use crate::pipeline::{FrameImage, Params, Pipeline};
@@ -295,8 +295,14 @@ impl Run {
     }
 }
 
-/// Runs the whole evidence sequence and prints its JSON document.
-pub fn tail_main(pipeline: &Pipeline, validation: bool, export_wire: bool) -> i32 {
+/// Runs the whole evidence sequence with the stages of `variant` and prints
+/// its JSON document.
+pub fn tail_main(
+    pipeline: &Pipeline,
+    validation: bool,
+    export_wire: bool,
+    variant: Variant,
+) -> i32 {
     decoder_tests();
     let wire = export_wire.then(|| {
         OpenOptions::new()
@@ -305,7 +311,7 @@ pub fn tail_main(pipeline: &Pipeline, validation: bool, export_wire: bool) -> i3
             .open(WIRE_PATH)
     });
     require!(!export_wire || wire.as_ref().is_some_and(Result::is_ok));
-    let mut tail = Tail::open(pipeline);
+    let mut tail = Tail::open(pipeline, variant);
     let connection = (!pipeline.software).then(LeaseConnection::connect);
     let display = connection.as_ref().map(|connection| {
         let painter = require_some!(RootPainter::create(connection.xcb()));
@@ -321,8 +327,9 @@ pub fn tail_main(pipeline: &Pipeline, validation: bool, export_wire: bool) -> i3
     };
     print!(
         "{{\"schema\":1,\"mode\":\"vulkan-gpu-tail\",\"software\":{},\"validation\":{validation},\
-         \"intermediateReadbacks\":0,\"senderRawPixelCopies\":0,\"steps\":[",
-        pipeline.software
+         \"variant\":\"{}\",\"intermediateReadbacks\":0,\"senderRawPixelCopies\":0,\"steps\":[",
+        pipeline.software,
+        variant.name()
     );
     for (geometry, (w, h)) in DIMENSIONS.into_iter().enumerate() {
         run.last_scenario = 0;

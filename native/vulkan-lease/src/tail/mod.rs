@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The GPU tail: a seven-stage compute encoder whose only CPU-visible result
-//! is a final header and an opaque encoded byte span.
+//! The GPU tail: a compute encoder of a few dispatched stages whose only
+//! CPU-visible result is a final header and an opaque encoded byte span.
 
 mod client;
 mod commands;
@@ -9,6 +9,7 @@ mod qoi;
 mod selftest;
 mod stages;
 mod transport;
+mod variant;
 
 use ash::vk;
 
@@ -22,21 +23,16 @@ pub use qoi::qoi_decode;
 pub use selftest::{client_negative, decoder_tests};
 pub use stages::tail_stages_main;
 pub use transport::tail_transport;
+pub use variant::Variant;
 
-pub const TAIL_STATE_BYTES: u64 = 7813 * 4;
-pub const TAIL_SLOT_WORDS: u32 = 4104;
+/// The `State` block of `tail-common.glsl`, in bytes.
+pub const TAIL_STATE_BYTES: u64 = 8325 * 4;
+/// Words of one tile in the encoded buffer: the larger of the two layouts
+/// (`SLOT_WORDS` and `STAGE_WORDS` in `tail-common.glsl`).
+pub const TAIL_SLOT_WORDS: u32 = 4352;
 pub const TAIL_OUTPUT_BYTES: u32 = 9 * 1024 * 1024;
 /// Encoded bytes start after the sixteen header words.
 const PACKET_OFFSET: usize = 64;
-const STAGES: [&str; 7] = [
-    "tail-index",
-    "tail-select",
-    "tail-analyze",
-    "tail-qoi",
-    "tail-scan",
-    "tail-clear",
-    "tail-pack",
-];
 
 /// Push constants of the tail programs.
 #[repr(C)]
@@ -65,7 +61,9 @@ pub struct Tail {
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     layout: vk::PipelineLayout,
-    stages: [vk::Pipeline; 7],
+    variant: Variant,
+    /// One program per stage of `variant`.
+    programs: Vec<vk::Pipeline>,
     state: Buffer,
     encoded: Buffer,
     output: Buffer,
@@ -111,8 +109,9 @@ pub struct TailPacket {
 }
 
 impl Tail {
-    /// Creates the tail programs and buffers on `pipeline`'s device.
-    pub fn open(pipeline: &Pipeline) -> Self {
+    /// Creates the programs of `variant` and the buffers on `pipeline`'s
+    /// device.
+    pub fn open(pipeline: &Pipeline, variant: Variant) -> Self {
         let bindings: [vk::DescriptorSetLayoutBinding<'_>; 5] = std::array::from_fn(|index| {
             let kind = if index < 2 {
                 vk::DescriptorType::STORAGE_IMAGE
@@ -137,7 +136,11 @@ impl Tail {
             pool,
             set,
             layout,
-            stages: STAGES.map(|name| pipeline.shader(name, layout)),
+            variant,
+            programs: variant
+                .stage_names()
+                .map(|name| pipeline.shader(name, layout))
+                .collect(),
             state,
             encoded,
             output,
@@ -161,8 +164,8 @@ impl Tail {
         require!(!self.pending);
         // SAFETY: the programs belong to this device and nothing is pending.
         unsafe {
-            for stage in self.stages {
-                pipeline.device.destroy_pipeline(stage, None);
+            for program in self.programs.drain(..) {
+                pipeline.device.destroy_pipeline(program, None);
             }
         }
         pipeline.buffer_destroy(&mut self.state);
@@ -204,6 +207,11 @@ impl Tail {
     pub fn reset(&mut self) {
         require!(!self.pending);
         self.valid = false;
+    }
+
+    /// The stage list this tail runs.
+    pub fn variant(&self) -> Variant {
+        self.variant
     }
 
     /// Serial of the newest encoded packet.

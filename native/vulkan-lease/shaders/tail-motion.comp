@@ -1,0 +1,45 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tail-common.glsl"
+layout(local_size_x=256) in;
+// tail-index and tail-select as one workgroup and one job: the same lookup
+// table, the same 256 jittered samples for each of the 129 vertical offsets
+// and the same selection. A lane loads its new pixel once and walks the
+// offsets itself instead of one workgroup per offset reloading it.
+shared uint score[129];
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    bool search=acknowledged() && (p.flags&8u)==0u;
+    for (uint i=lane;i<1024u;i+=256u) lookup[i]=0xffffffffu;
+    if (lane<129u) score[lane]=0u;
+    memoryBarrierBuffer(); barrier();
+    if (acknowledged()) for (uint tile=lane;tile<tiles();tile+=256u) {
+        uvec4 m=metadata[p.readBank*512u+tile];
+        if (m.z==0u) continue; // Fill/scroll-only content is not a client QOI cache entry.
+        uint bucket=((p.flags&4u)!=0u?0u:m.x&255u)*4u;
+        for (uint way=0u;way<4u;way++) if (atomicCompSwap(lookup[bucket+way],0xffffffffu,tile)==0xffffffffu) break;
+    }
+    if (search) {
+        // Jitter avoids aliasing a regular sampling grid with stripes/text.
+        uint h=mix32(lane+1u);
+        ivec2 q=ivec2(h%p.width,mix32(h)%p.height);
+        int last=int(p.height)-1;
+        uvec3 value=floatBitsToUint(imageLoad(newFrame,q).rgb);
+        for (int candidate=0;candidate<129;candidate++) {
+            int y=q.y+candidate-64;
+            uvec3 d=value^floatBitsToUint(imageLoad(oldFrame,ivec2(q.x,clamp(y,0,last))).rgb);
+            if (y>=0 && y<=last && (d.x|d.y|d.z)==0u) atomicAdd(score[candidate],1u);
+        }
+    }
+    barrier();
+    if (lane==0u) {
+        int best=0; uint still=score[64],top=still;
+        if (search) for (int dy=-64;dy<=64;dy++) {
+            uint value=score[dy+64];
+            if (value>top || (value==top && abs(dy)<abs(best))) { best=dy; top=value; }
+        }
+        // This is only a prediction; every reused destination pixel is verified.
+        if (top<192u || top<still+24u) best=0;
+        control.xy=uvec2(uint(best),((p.flags&2u)!=0u?16u:0u)+(best!=0?16u:0u)+((p.flags&16u)!=0u?14u:0u));
+    }
+}

@@ -13,7 +13,7 @@ use super::video::{HINT_LIFETIME_MS, video_start};
 use super::watch::pulse;
 use super::{Live, LiveImage, VideoShared, locked};
 use crate::pipeline::Pipeline;
-use crate::tail::Tail;
+use crate::tail::{Tail, Variant};
 use crate::video::VideoRect;
 use crate::{require, require_some};
 
@@ -67,6 +67,15 @@ fn video_enabled() -> bool {
     video.is_some_and(|value| value == "1")
 }
 
+/// The stage list named by `BPANE_GPU_TAIL_VARIANT`; the default when unset.
+/// An unknown name is a configuration error, not a silent fallback.
+fn tail_variant() -> Variant {
+    match std::env::var_os("BPANE_GPU_TAIL_VARIANT") {
+        None => Variant::default(),
+        Some(name) => require_some!(name.to_str().and_then(Variant::parse)),
+    }
+}
+
 /// Polls descriptors; an interrupted call counts as "nothing ready".
 fn poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> i32 {
     // SAFETY: `fds` is a live, writable slice of pollfds.
@@ -87,7 +96,7 @@ impl<'p> Live<'p> {
     fn open(pipeline: &'p Pipeline) -> Self {
         let video_enabled = video_enabled();
         let epoch = random_epoch();
-        let tail = Tail::open(pipeline);
+        let tail = Tail::open(pipeline, tail_variant());
         let x = Arc::new(LeaseConnection::connect());
         let shared = Arc::new(VideoShared::default());
         let worker = if video_enabled {

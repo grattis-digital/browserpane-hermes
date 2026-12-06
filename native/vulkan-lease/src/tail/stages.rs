@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The stage timing diagnostic (`--tail-stages`): how long the first one to
-//! seven tail stages take for fixed frame pairs at three geometries.
+//! The stage timing diagnostic (`--tail-stages`): for every variant, how long
+//! its first one to N stages take for fixed frame pairs at three geometries,
+//! and whether the variants emitted the same packet for each pair.
 //!
 //! A prefix time is a completion latency of an isolated worker with no other
 //! GPU client. Differences between prefixes attribute cost to a stage; they
@@ -11,8 +12,8 @@ use std::io::Write;
 use bpane_gpu_clients::lease::LeaseConnection;
 use bpane_gpu_clients::painter::RootPainter;
 
-use super::main::{DIMENSIONS, Display, Source};
-use super::{Previous, STAGES, Tail};
+use super::main::{DIMENSIONS, Display, Held, Source};
+use super::{Previous, Tail, TailPacket, Variant};
 use crate::pipeline::Pipeline;
 use crate::{require, require_some};
 
@@ -35,9 +36,157 @@ fn median(samples: &mut [f64; ROUNDS]) -> f64 {
     f64::midpoint(samples[ROUNDS / 2 - 1], samples[ROUNDS / 2])
 }
 
+/// FNV-1a of a packet: enough to report whether two variants agree.
+fn digest(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// What one variant emitted for a case.
+#[derive(Clone, Copy)]
+struct Emitted {
+    packet: TailPacket,
+    digest: u64,
+}
+
+/// One tail per variant over the same frames.
+struct Bench<'a> {
+    pipeline: &'a Pipeline,
+    source: Source<'a>,
+    tails: Vec<Tail>,
+}
+
+impl Bench<'_> {
+    /// Resizes to `w` x `h` and acknowledges the base frame on every tail.
+    fn base(&mut self, (w, h): (u32, u32)) -> Held {
+        self.source.resize(w, h);
+        let mut base = self.source.acquire(w, h, 0);
+        for tail in &mut self.tails {
+            tail.reset();
+            let packet = tail.encode(self.pipeline, Previous::None, &mut base.image, (w, h), 0);
+            require!(tail.ack(packet.serial));
+        }
+        base
+    }
+
+    /// Encodes every case at one geometry with every variant and drops the
+    /// packets. The tails have encoded the same number of packets when this
+    /// runs, so equal content means equal bytes, serials included.
+    fn emitted(&mut self, size: (u32, u32)) -> Vec<Vec<Emitted>> {
+        let mut base = self.base(size);
+        let mut cases = Vec::with_capacity(CASES.len());
+        for (_, scenario, compared) in CASES {
+            let mut current = self.source.acquire(size.0, size.1, scenario);
+            let mut case = Vec::with_capacity(self.tails.len());
+            for tail in &mut self.tails {
+                let previous = if compared {
+                    Previous::Image(&mut base.image)
+                } else {
+                    Previous::None
+                };
+                let packet = tail.encode(self.pipeline, previous, &mut current.image, size, 0);
+                let digest = digest(tail.packet_bytes(&packet));
+                tail.reject(false);
+                case.push(Emitted { packet, digest });
+            }
+            self.source.release(&mut current);
+            cases.push(case);
+        }
+        self.source.release(&mut base);
+        cases
+    }
+
+    /// The median completion time of each stage prefix of one tail.
+    fn prefixes(
+        &mut self,
+        tail: usize,
+        base: &mut Held,
+        current: &mut Held,
+        (size, compared): ((u32, u32), bool),
+    ) -> Vec<f64> {
+        let tail = &mut self.tails[tail];
+        let mut prefix = Vec::new();
+        for stages in 1..=tail.variant().stage_names().count() {
+            let mut samples = [0.0; ROUNDS];
+            for round in 0..WARMUP + ROUNDS {
+                let previous = if compared {
+                    Previous::Image(&mut base.image)
+                } else {
+                    Previous::None
+                };
+                let ms =
+                    tail.time_stages(self.pipeline, previous, &mut current.image, size, stages);
+                if let Some(sample) = round.checked_sub(WARMUP) {
+                    samples[sample] = ms;
+                }
+            }
+            prefix.push(median(&mut samples));
+        }
+        prefix
+    }
+
+    /// Times every case at one geometry and prints its records.
+    fn timed(&mut self, size: (u32, u32), emitted: &[Vec<Emitted>], first: &mut bool) {
+        let mut base = self.base(size);
+        for ((name, scenario, compared), emitted) in CASES.into_iter().zip(emitted) {
+            let mut current = self.source.acquire(size.0, size.1, scenario);
+            let mut variants = Vec::with_capacity(self.tails.len());
+            for (tail, emitted) in emitted.iter().enumerate() {
+                let prefix = self.prefixes(tail, &mut base, &mut current, (size, compared));
+                let values: Vec<String> = prefix.iter().map(|ms| format!("{ms:.6}")).collect();
+                variants.push(format!(
+                    "{{\"name\":\"{}\",\"outputBytes\":{},\"outputDigest\":\"{:016x}\",\"prefixMs\":[{}]}}",
+                    self.tails[tail].variant().name(),
+                    emitted.packet.size,
+                    emitted.digest,
+                    values.join(",")
+                ));
+            }
+            self.source.release(&mut current);
+            let packet = emitted[0].packet;
+            print!(
+                "{}{{\"width\":{},\"height\":{},\"name\":\"{name}\",\"scenario\":{scenario},\
+                 \"compared\":{compared},\"skipped\":{},\"fills\":{},\"refs\":{},\"qoi\":{},\"scroll\":{},\
+                 \"variants\":[{}]}}",
+                if *first { "" } else { "," },
+                size.0,
+                size.1,
+                packet.skipped,
+                packet.fills,
+                packet.refs,
+                packet.qoi,
+                packet.scroll,
+                variants.join(",")
+            );
+            require!(std::io::stdout().flush().is_ok());
+            *first = false;
+        }
+        self.source.release(&mut base);
+    }
+}
+
+/// The `variants` array of the report: each name with its stage names.
+fn variants_json() -> String {
+    let variants: Vec<String> = Variant::ALL
+        .into_iter()
+        .map(|variant| {
+            let stages: Vec<String> = variant
+                .stage_names()
+                .map(|name| format!("\"{name}\""))
+                .collect();
+            format!(
+                "{{\"name\":\"{}\",\"stages\":[{}]}}",
+                variant.name(),
+                stages.join(",")
+            )
+        })
+        .collect();
+    variants.join(",")
+}
+
 /// Runs the diagnostic and prints its JSON document.
 pub fn tail_stages_main(pipeline: &Pipeline, validation: bool) -> i32 {
-    let mut tail = Tail::open(pipeline);
     let connection = (!pipeline.software).then(LeaseConnection::connect);
     let display = connection.as_ref().map(|connection| {
         let painter = require_some!(RootPainter::create(connection.xcb()));
@@ -46,53 +195,42 @@ pub fn tail_stages_main(pipeline: &Pipeline, validation: bool) -> i32 {
             painter,
         }
     });
-    let source = Source { pipeline, display };
-    let names = STAGES.map(|name| format!("\"{name}\"")).join(",");
+    let mut bench = Bench {
+        pipeline,
+        source: Source { pipeline, display },
+        tails: Variant::ALL
+            .into_iter()
+            .map(|variant| Tail::open(pipeline, variant))
+            .collect(),
+    };
+    // Every geometry is emitted before anything is timed: timing submits a
+    // different number of packets per variant, which separates the serials.
+    let emitted: Vec<Vec<Vec<Emitted>>> = DIMENSIONS
+        .map(|size| bench.emitted(size))
+        .into_iter()
+        .collect();
+    let identical = emitted.iter().flatten().all(|case| {
+        case.iter().all(|emitted| {
+            (emitted.packet.size, emitted.digest) == (case[0].packet.size, case[0].digest)
+        })
+    });
+    // The software fixture is the gate. Hardware reports a difference instead
+    // of stopping, so that its timings are not lost with it.
+    require!(identical || !pipeline.software);
     print!(
-        "{{\"schema\":1,\"mode\":\"vulkan-gpu-tail-stages\",\"software\":{},\"validation\":{validation},\
-         \"warmup\":{WARMUP},\"rounds\":{ROUNDS},\"stages\":[{names}],\"cases\":[",
-        pipeline.software
+        "{{\"schema\":2,\"mode\":\"vulkan-gpu-tail-stages\",\"software\":{},\"validation\":{validation},\
+         \"warmup\":{WARMUP},\"rounds\":{ROUNDS},\"identicalOutput\":{identical},\"variants\":[{}],\"cases\":[",
+        pipeline.software,
+        variants_json()
     );
     let mut first = true;
-    for (w, h) in DIMENSIONS {
-        tail.reset();
-        source.resize(w, h);
-        let mut base = source.acquire(w, h, 0);
-        let packet = tail.encode(pipeline, Previous::None, &mut base.image, (w, h), 0);
-        require!(tail.ack(packet.serial));
-        for (name, scenario, compared) in CASES {
-            let mut current = source.acquire(w, h, scenario);
-            let mut prefix = [0.0; STAGES.len()];
-            for (index, slot) in prefix.iter_mut().enumerate() {
-                let mut samples = [0.0; ROUNDS];
-                for round in 0..WARMUP + ROUNDS {
-                    let previous = if compared {
-                        Previous::Image(&mut base.image)
-                    } else {
-                        Previous::None
-                    };
-                    let ms =
-                        tail.time_stages(pipeline, previous, &mut current.image, (w, h), index + 1);
-                    if let Some(sample) = round.checked_sub(WARMUP) {
-                        samples[sample] = ms;
-                    }
-                }
-                *slot = median(&mut samples);
-            }
-            source.release(&mut current);
-            let values = prefix.map(|ms| format!("{ms:.6}")).join(",");
-            print!(
-                "{}{{\"width\":{w},\"height\":{h},\"name\":\"{name}\",\"scenario\":{scenario},\
-                 \"compared\":{compared},\"prefixMs\":[{values}]}}",
-                if first { "" } else { "," }
-            );
-            require!(std::io::stdout().flush().is_ok());
-            first = false;
-        }
-        source.release(&mut base);
+    for (size, emitted) in DIMENSIONS.into_iter().zip(&emitted) {
+        bench.timed(size, emitted, &mut first);
     }
-    tail.close(pipeline);
-    if let Some(display) = source.display {
+    for tail in bench.tails.drain(..) {
+        tail.close(pipeline);
+    }
+    if let Some(display) = bench.source.display {
         display.painter.free();
     }
     drop(connection);

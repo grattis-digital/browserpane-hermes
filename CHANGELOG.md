@@ -31,7 +31,14 @@ is unchanged.
   the software fixture, which has no lease consumer. The coupling to the lease
   extension and any effect have not run on V3D.
 - Vulkan pilot: `--tail-stages` attributes the worker's completion time to its
-  seven GPU stages for fixed frame pairs.
+  GPU stages for fixed frame pairs, for every tail variant in one run, and
+  reports whether the variants emitted identical packets.
+- Vulkan worker: two alternative stage lists, `lean` and `split`, selectable
+  with `--tail-variant` or `BPANE_GPU_TAIL_VARIANT`; `base` stays the default.
+  They put a lean difference pass before the classification, merge the motion
+  stages, and (`lean`) write the stream a word at a time. The Docker build
+  requires each to export the default's exact wire bytes on software Vulkan.
+  Not yet run or timed on V3D; see `native/vulkan-lease/README.md`.
 - Render pilot: allow-listed Chromium raster settings, CPU weight and
   `RLIMIT_NICE` can be selected for matched A/B runs.
 - `docs/BPH_00009_GPU_LAB_PLAN.md` records the evaluated designs and the

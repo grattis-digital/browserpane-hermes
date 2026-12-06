@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tail-common.glsl"
+layout(local_size_x=256) in;
+// tail-scan and tail-clear as one job: the header, every tile's stream offset
+// and the cleared words that neighbouring frames share.
+shared uint scan[512];
+shared uint counts[4];
+shared uint end;
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    if (lane<4u) counts[lane]=0u;
+    barrier();
+    for (uint i=lane;i<512u;i+=256u) {
+        scan[i]=i<tiles()?frame_size(i):0u;
+        if (i<tiles()) atomicAdd(counts[min(work[i].x,3u)],1u);
+    }
+    barrier();
+    for (uint step=1u;step<512u;step*=2u) {
+        uint i=(lane+1u)*step*2u-1u; if (i<512u) scan[i]+=scan[i-step]; barrier();
+    }
+    if (lane==0u) {
+        outputWords[0]=0x42504754u; outputWords[1]=1u;
+        end=control.y+scan[511]+10u;
+        outputWords[2]=end; outputWords[3]=p.serial;
+        outputWords[4]=counts[0]; outputWords[5]=counts[1]; outputWords[6]=counts[2]; outputWords[7]=counts[3];
+        outputWords[8]=control.x; outputWords[9]=tiles(); outputWords[10]=p.flags;
+        for (uint i=11u;i<16u;i++) outputWords[i]=0u;
+        scan[511]=0u;
+    }
+    barrier();
+    for (uint step=256u;step>0u;step/=2u) {
+        uint i=(lane+1u)*step*2u-1u;
+        if (i<512u) { uint left=scan[i-step]; scan[i-step]=scan[i]; scan[i]+=left; } barrier();
+    }
+    for (uint tile=lane;tile<tiles();tile+=256u) {
+        uint at=control.y+scan[tile],size=frame_size(tile);
+        offsets[tile]=at;
+        if (size==0u) continue;
+        // Only the words a frame shares with its neighbours are cleared here.
+        atomicExchange(outputWords[16u+at/4u],0u);
+        atomicExchange(outputWords[16u+(at+size-1u)/4u],0u);
+    }
+    if (lane<(control.y+3u)/4u) atomicExchange(outputWords[16u+lane],0u);
+    if (lane<4u) {
+        uint word=(end-10u)/4u+lane;
+        if (word<(end+3u)/4u) atomicExchange(outputWords[16u+word],0u);
+    }
+}

@@ -9,7 +9,7 @@ use bpane_vulkan_lease::live::watch::{HEALTH_PATH, health_check};
 use bpane_vulkan_lease::live::{live_listen, live_main};
 use bpane_vulkan_lease::pipeline::Pipeline;
 use bpane_vulkan_lease::require;
-use bpane_vulkan_lease::tail::{tail_main, tail_stages_main};
+use bpane_vulkan_lease::tail::{Variant, tail_main, tail_stages_main};
 use bpane_vulkan_lease::video::{video_gpu_test, video_probe, video_tile_tests};
 
 /// Flags of the benchmark, audit and tail modes.
@@ -23,6 +23,7 @@ struct Options {
     tail: bool,
     export_wire: bool,
     tail_stages: bool,
+    variant: Variant,
 }
 
 fn env_is_one(name: &str) -> bool {
@@ -42,7 +43,10 @@ fn parse(arguments: &[String]) -> Result<Options, &str> {
             "--tail-export" => (options.tail, options.export_wire) = (true, true),
             "--tail-stages" => options.tail_stages = true,
             "--audit-counters" => (options.audit, options.counters) = (true, true),
-            unknown => return Err(unknown),
+            other => match other.strip_prefix("--tail-variant=").map(Variant::parse) {
+                Some(Some(variant)) => options.variant = variant,
+                _ => return Err(other),
+            },
         }
     }
     Ok(options)
@@ -96,6 +100,9 @@ fn run() -> i32 {
     require!(!(options.tail && (options.audit || options.inspect_inputs)));
     let other = options.tail || options.audit || options.inspect_inputs;
     require!(!(options.tail_stages && other));
+    // The variant selects the stages of the evidence run only; the stage
+    // diagnostic times every variant.
+    require!(options.tail || options.variant == Variant::default());
     require!(options.software || env_is_one("BPANE_GPU_VULKAN_PILOT"));
     let mut pipeline = Pipeline::open(options.software, options.validation);
     if options.software {
@@ -108,7 +115,12 @@ fn run() -> i32 {
         return result;
     }
     if options.tail {
-        let result = tail_main(&pipeline, options.validation, options.export_wire);
+        let result = tail_main(
+            &pipeline,
+            options.validation,
+            options.export_wire,
+            options.variant,
+        );
         pipeline.close();
         return result;
     }

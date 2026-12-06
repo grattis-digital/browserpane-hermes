@@ -159,13 +159,70 @@ must not be accepted as clean timing.
 
 `--tail-stages` is a separate attribution diagnostic. For five fixed frame
 pairs at each geometry (unchanged, a small change, a scroll, noise and a full
-refresh) it submits only the first one to seven tail stages and reports the
-median completion time of each prefix over eight rounds after two warm-ups.
+refresh) it submits only the first one to N stages of **every tail variant**
+(below) and reports the median completion time of each prefix over eight
+rounds after two warm-ups, so one run ranks the variants on the same frames.
 The difference between two prefixes is what a stage adds, including its job
 submission; a negative difference is measurement noise and is kept as measured.
-These are completion latencies of an isolated worker. They are not frame rates
-and do not include a browser competing for the GPU. The mode leaves no packet
-pending and is covered by `scripts/test-vulkan-stage-results.py`.
+Before timing, each variant encodes every pair once and the report carries the
+size and a digest of each packet: `identicalOutput` is true only if all
+variants emitted the same bytes for all pairs. The software run fails on a
+difference; a hardware run reports it and keeps its timings, which must then
+not be used to adopt a variant. These are completion latencies of an isolated
+worker. They are not frame rates and do not include a browser competing for
+the GPU. The mode leaves no packet pending and is covered by
+`scripts/test-vulkan-stage-results.py`. The pilot allows it fifteen minutes.
+
+### Tail variants
+
+The tail's stage list is selectable. Every variant must produce the same
+packet bytes for the same frames; they differ only in GPU work.
+
+| Variant | Stages |
+|---|---|
+| `base` (default) | `tail-index`, `tail-select`, `tail-analyze`, `tail-qoi`, `tail-scan`, `tail-clear`, `tail-pack` |
+| `lean` | `tail-motion`, `tail-compare`, `tail-classify`, `tail-segments`, `tail-layout`, `tail-emit` |
+| `split` | `tail-motion`, `tail-compare`, `tail-classify`, then `base`'s last four |
+
+- `tail-motion` is `tail-index` and `tail-select` in one workgroup: a lane
+  loads its sample once and walks the 129 offsets.
+- `tail-compare` only answers "does any pixel of this tile differ from the
+  acknowledged image at the selected offset", with no shared memory, barrier
+  or colour packing, and marks such a tile with the packet's serial. It is not
+  dispatched for a refresh. `tail-classify` makes `tail-analyze`'s decisions
+  and returns before its first pixel load for an unmarked tile; tiles that a
+  stable video region crosses, and video repair, keep the per-pixel path.
+- `tail-segments` encodes the same 256 QOI segments per tile without a
+  per-invocation byte array or a division per pixel and stages whole words;
+  `tail-layout` is `tail-scan` and `tail-clear` in one job; `tail-emit` places
+  the staged words instead of assembling every output word from single bytes.
+- `split` exists to rank the two halves separately on hardware.
+
+`--tail-variant=<name>` selects the stages of `--tail`/`--tail-export` (the
+report names them in `variant`); the pilot passes its `--tail-variant` through.
+The live worker reads `BPANE_GPU_TAIL_VARIANT` from the display container's
+environment. An unknown name is an error in both places, not a fallback. The
+default is `base` everywhere.
+
+What is verified: on software Vulkan with validation, the Docker build exports
+the full 63-step fixture with each variant and requires the default's exact
+wire bytes, the video tile tests run every variant and compare their packets,
+and the stage diagnostic compares its fifteen pairs. That is correctness on
+llvmpipe only. **No variant has been timed or run on V3D**; which one is
+faster there, and whether the hardware output is identical too, is what
+`--tail-stages` on a Pi is for. The cache lookup's way order depends on the
+order in which invocations insert, as it always did; software execution makes
+it repeatable, hardware need not, so two hardware runs of even one variant
+could choose a different, equally valid cache reference for duplicated tiles.
+
+The new shaders were shaped against the instruction and thread counts that
+Mesa's V3D compiler reports for them (`VK_KHR_pipeline_executable_properties`
+on a no-op DRM device, no hardware). Those are properties of the compiled
+programs, not timings: `tail-analyze` compiles to a two-thread program whose
+comparison loop is not unrolled, `tail-compare` to a four-thread one whose
+whole body executes roughly a tenth of the instructions of that loop, by
+count in the generated code. A store of four words at once is what forces two
+threads, hence `set_work`/`set_metadata` in `tail-common.glsl`.
 
 The harness uses a new labelled, network-disabled, read-only UID10000 container,
 512 MiB memory, 128 PIDs, low CPU shares and only the V3D render node. It checks

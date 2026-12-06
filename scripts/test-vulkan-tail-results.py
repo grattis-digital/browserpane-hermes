@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Deterministic evidence parser tests: no GPU, network, Docker or browser."""
 import unittest
-from vulkan_tail_results import summary, STEPS, DIMENSIONS
+from vulkan_tail_results import summary, STEPS, DIMENSIONS, VARIANTS
 
 
 def fixture():
-    result = {"schema": 1, "mode": "vulkan-gpu-tail", "software": False, "validation": False,
+    result = {"schema": 1, "mode": "vulkan-gpu-tail", "software": False, "validation": False, "variant": "base",
         "intermediateReadbacks": 0, "senderRawPixelCopies": 0, "validationErrors": 0, "pixelErrors": 0,
         "accepted": 57, "dropped": 3, "cacheMisses": 3, "steps": []}
     for width, height in DIMENSIONS:
@@ -36,6 +36,18 @@ class TailResultsTest(unittest.TestCase):
                 result = fixture(); result[key] = value; summary(result)
         result = fixture(); result["steps"].pop()
         with self.assertRaises(AssertionError):
+            summary(result)
+
+    def test_variant(self):
+        for name in VARIANTS:
+            result = fixture(); result["variant"] = name
+            self.assertEqual(len(summary(result, variant=name)), 63)
+        # The report must name the stage list that was asked for.
+        for reported, expected in (("lean", "base"), ("base", "lean"), ("fast", "fast"), (None, "base")):
+            with self.subTest(reported=reported), self.assertRaises(AssertionError):
+                result = fixture(); result["variant"] = reported; summary(result, variant=expected)
+        result = fixture(); del result["variant"]
+        with self.assertRaises(KeyError):
             summary(result)
 
     def test_invalid_sample(self):

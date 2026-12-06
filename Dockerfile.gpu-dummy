@@ -149,6 +149,21 @@ RUN timeout 110 ./vulkan-probe --software --validate
 RUN timeout 180 ./vulkan-probe --software --validate --audit > /build/vulkan-audit-software.json
 RUN timeout 180 ./vulkan-probe --software --validate --tail-export > /build/vulkan-tail-software.json
 RUN timeout 180 ./vulkan-probe --software --validate --tail-stages > /build/vulkan-stages-software.json
+# Every stage list the worker can select must emit the default's exact bytes
+# for the whole fixture. The names are the ones the diagnostic itself reports,
+# and the default's export stays as the evidence artifact.
+RUN variants=$(grep -o '{"name":"[a-z]*","stages"' /build/vulkan-stages-software.json | cut -d'"' -f4) \
+    && test "$(echo $variants | cut -d' ' -f1)" = base && test "$(echo $variants | wc -w)" -ge 2 \
+    && cp /tmp/bpane-gpu-tail.wire /build/tail-base.wire \
+    && for variant in $variants; do \
+      test "$variant" = base && continue; \
+      rm /tmp/bpane-gpu-tail.wire \
+      && timeout 180 ./vulkan-probe --software --validate --tail-export "--tail-variant=$variant" \
+           > "/build/vulkan-tail-$variant.json" \
+      && cmp /build/tail-base.wire /tmp/bpane-gpu-tail.wire || exit 1; \
+      echo "tail variant $variant: wire identical to base"; \
+    done \
+    && mv -f /build/tail-base.wire /tmp/bpane-gpu-tail.wire
 
 FROM gpu-check AS vulkan-check
 USER root
