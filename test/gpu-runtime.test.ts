@@ -111,6 +111,15 @@ test('the advertised refresh is a display-only lab setting whose default changes
   assert.doesNotMatch(readFileSync('compose.yaml', 'utf8'), /BPANE_GPU_REFRESH_HZ/);
   assert.match(readFileSync('native/gpu-dummy/src/policy.rs', 'utf8'), /pub const NATIVE_REFRESH_HZ: u32 = 60;/);
 });
+test('the capture worker stage list is a display-only lab setting that defaults to the original stages', () => {
+  const [browser, display] = readFileSync('compose.gpu.yaml', 'utf8').split('\n  gpu-display:\n');
+  assert(browser !== undefined && display !== undefined, 'Expected a gpu-display service in the GPU layer');
+  assert.match(display, /BPANE_GPU_TAIL_VARIANT: \$\{BPANE_GPU_TAIL_VARIANT:-base\}/);
+  assert.doesNotMatch(browser, /BPANE_GPU_TAIL_VARIANT/);
+  assert.doesNotMatch(readFileSync('compose.yaml', 'utf8'), /BPANE_GPU_TAIL_VARIANT/);
+  // The worker refuses an unknown name instead of falling back.
+  assert.match(readFileSync('native/vulkan-lease/src/live/main.rs', 'utf8'), /BPANE_GPU_TAIL_VARIANT/);
+});
 test('hardware readiness rejects silent fallback, lost sandbox and GPU crashes', () => {
   const good = { auxAttributes: { glRenderer: 'ANGLE (Broadcom, V3D 4.2)', sandboxed: true, processCrashCount: 0 },
     featureStatus: { gpu_compositing: 'enabled', rasterization: 'enabled_force' } };

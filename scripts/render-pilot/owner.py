@@ -69,6 +69,7 @@ class RenderOwner:
         flags, shares, nice = config.get("chromiumFlags", []), config.get("cpuShares", 128), config.get("niceLimit", False)
         refresh = config.get("refreshHz", 60)
         pacing, hold = config.get("presentPacing", "off"), config.get("presentHoldMs", 100)
+        variant = config.get("tailVariant", "base")
         assert type(flags) is list and len(flags) <= 8 and all(type(flag) is str for flag in flags), "Chromium flags must be a short list"
         assert all(any(re.fullmatch(pattern, flag) for pattern in cls.LAB_FLAGS) for flag in flags), "Unqualified Chromium flag"
         assert len({flag.split("=")[0] for flag in flags}) == len(flags), "Repeated Chromium flag"
@@ -82,8 +83,11 @@ class RenderOwner:
         assert pacing == "off" or config.get("mode") == "gpu-tail", "presentPacing needs the gpu-tail display"
         assert type(hold) is int and 20 <= hold <= 500, "presentHoldMs must be a whole number from 20 to 500"
         assert hold == 100 or pacing == "paced", "presentHoldMs needs presentPacing paced"
+        # The worker's stage list; every variant must emit the same bytes.
+        assert variant in ("base", "lean", "split"), "tailVariant must be base, lean or split"
+        assert variant == "base" or config.get("mode") == "gpu-tail", "tailVariant needs the gpu-tail display"
         return {"chromiumFlags": flags, "cpuShares": shares, "niceLimit": nice, "refreshHz": refresh,
-                "presentPacing": pacing, "presentHoldMs": hold}
+                "presentPacing": pacing, "presentHoldMs": hold, "tailVariant": variant}
 
     @staticmethod
     def docker(*args, timeout=20):
@@ -220,7 +224,8 @@ class RenderOwner:
                 "--tmpfs=/tmp:size=128m,mode=1777,nosuid,nodev", *self.gpu(), "--mount", "type=volume,src=" + self.volume + ",dst=/tmp/.X11-unix",
                 "-e", "BPANE_GPU_REFRESH_HZ=" + str(self.lab["refreshHz"]),
                 "-e", "BPANE_GPU_PRESENT_PACING=" + str(int(self.lab["presentPacing"] == "paced")),
-                "-e", "BPANE_GPU_PRESENT_HOLD_MS=" + str(self.lab["presentHoldMs"])])
+                "-e", "BPANE_GPU_PRESENT_HOLD_MS=" + str(self.lab["presentHoldMs"]),
+                "-e", "BPANE_GPU_TAIL_VARIANT=" + self.lab["tailVariant"]])
             self.ready("display")
             extra = [*self.gpu(), "--ipc=container:" + self.containers["display"], "--mount", "type=volume,src=" + self.volume + ",dst=/tmp/.X11-unix"]
         else:

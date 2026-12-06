@@ -30,6 +30,10 @@ discovery, paired builds, enablement, validation, video options and rollback.
   pace present completion on the display, each frame waiting at most
   `BPANE_GPU_PRESENT_HOLD_MS` (display service, 20 to 500, default `100`). See
   [present pacing](GPU_LIVE_TEST.md#present-pacing-by-the-capture-worker).
+- `BPANE_GPU_TAIL_VARIANT` (display service, default `base`) is a lab setting:
+  `lean` or `split` selects another stage list for the capture worker. Every
+  list emits the same bytes; an unknown name stops the worker. See the
+  [worker's notes](../native/vulkan-lease/README.md).
 - Only `dummy` and `gpu-dummy` are accepted X11 backends; both use the exact
   sole-output `DUMMY0` resize contract. GPU mode requires `gpu-dummy`.
 

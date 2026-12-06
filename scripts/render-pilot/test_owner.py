@@ -25,10 +25,11 @@ class OwnerTests(unittest.TestCase):
 
     def test_rendering_experiments_accept_only_qualified_flags_and_resources(self):
         self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60,
-                                                    "presentPacing": "off", "presentHoldMs": 100})
+                                                    "presentPacing": "off", "presentHoldMs": 100, "tailVariant": "base"})
         chosen = {"chromiumFlags": ["--gpu-rasterization-msaa-sample-count=0", "--num-raster-threads=3",
                                     "--default-tile-width=512", "--default-tile-height=512", "--enable-zero-copy"],
-                  "cpuShares": 1024, "niceLimit": True, "refreshHz": 60, "presentPacing": "off", "presentHoldMs": 100}
+                  "cpuShares": 1024, "niceLimit": True, "refreshHz": 60, "presentPacing": "off", "presentHoldMs": 100,
+                  "tailVariant": "base"}
         self.assertEqual(RenderOwner.lab_from(chosen), chosen)
         for flags in (["--no-sandbox"], ["--disable-gpu-sandbox"], ["--use-angle=vulkan"], ["--disable-gpu-rasterization"],
                       ["--num-raster-threads=3 --no-sandbox"], ["--num-raster-threads=9"], ["--enable-zero-copy=1"],
@@ -110,6 +111,16 @@ class OwnerTests(unittest.TestCase):
         owner.firewall.close.assert_not_called()
         self.assertFalse(owner.record["cleaned"])
         self.assertTrue(owner.record["cleanupErrors"])
+
+    def test_tail_variant_is_a_known_stage_list_of_the_gpu_display(self):
+        for variant in ("base", "lean", "split"):
+            self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail", "tailVariant": variant})["tailVariant"], variant)
+        self.assertEqual(RenderOwner.lab_from({"mode": "cpu", "tailVariant": "base"})["tailVariant"], "base")
+        for config in ({"mode": "cpu", "tailVariant": "lean"}, {"tailVariant": "lean"},
+                       {"mode": "gpu-tail", "tailVariant": "fast"}, {"mode": "gpu-tail", "tailVariant": True},
+                       {"mode": "gpu-tail", "tailVariant": ""}):
+            with self.subTest(config=config), self.assertRaises(AssertionError):
+                RenderOwner.lab_from(config)
 
 
 if __name__ == "__main__":
