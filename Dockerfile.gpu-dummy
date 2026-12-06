@@ -191,6 +191,29 @@ FROM scratch AS vulkan-tail-evidence
 COPY --from=vulkan-build /tmp/bpane-gpu-tail.wire /tail-wire.bin
 COPY --from=vulkan-build /build/vulkan-tail-software.json /tail-software.json
 
+# Optional and ARM64 only; no default target depends on it. What the packaged
+# Mesa V3D compiler makes of the tail programs, on Mesa's no-op DRM shim: no
+# kernel driver, no GPU, nothing dispatched. Compile statistics, not timings.
+FROM vulkan-build AS vulkan-v3dv-compile
+RUN apt-get update && apt-get install -y --no-install-recommends mesa-drm-shim libvulkan-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY native/vulkan-lease/tools/v3dv-statistics /build/v3dv-statistics
+RUN gcc -O1 -Wall -Wextra -Werror -shared -fPIC -o /build/v3dv-param-shim.so v3dv-statistics/param-shim.c -ldl \
+    && gcc -O1 -Wall -Wextra -Werror -o /build/v3dv-statistics-tool v3dv-statistics/statistics.c -lvulkan
+RUN mkdir /build/v3dv && shim="/usr/lib/$(gcc -print-multiarch)/libv3d_noop_drm_shim.so" && test -f "$shim" \
+    && DUMP=/build/v3dv LD_PRELOAD="/build/v3dv-param-shim.so:$shim" \
+       VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/broadcom_icd.json \
+       timeout 120 /build/v3dv-statistics-tool /usr/share/bpane-vulkan/tail-*.spv > /build/v3dv/statistics.txt \
+    && cat /build/v3dv/statistics.txt && grep -q '^# device: V3D 4\.2' /build/v3dv/statistics.txt \
+    # The lean stages were written to keep four QPU threads (see set_work in
+    # tail-common.glsl); a change that loses them should be a decision.
+    && for name in compare classify motion segments emit; do \
+         grep -q "^tail-$name\.spv .*Thread Count=4" /build/v3dv/statistics.txt || { echo "tail-$name: threads"; exit 1; }; \
+       done
+
+FROM scratch AS vulkan-v3dv-statistics
+COPY --from=vulkan-v3dv-compile /build/v3dv /
+
 # Keep the fail-closed driver binary as the default target.
 FROM runtime-base AS gpu-display
 COPY --from=abi-build /build/bpane_drv.so /usr/lib/xorg/modules/drivers/bpane_drv.so

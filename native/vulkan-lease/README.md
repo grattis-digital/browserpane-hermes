@@ -217,8 +217,22 @@ could choose a different, equally valid cache reference for duplicated tiles.
 
 The new shaders were shaped against the instruction and thread counts that
 Mesa's V3D compiler reports for them (`VK_KHR_pipeline_executable_properties`
-on a no-op DRM device, no hardware). Those are properties of the compiled
-programs, not timings: `tail-analyze` compiles to a two-thread program whose
+on a no-op DRM device, no hardware). The optional, ARM64-only target
+reproduces them with the image's own Mesa package and exports the report, the
+final NIR and the QPU assembly of every tail program:
+
+```sh
+docker build -f Dockerfile.gpu-dummy --target vulkan-v3dv-statistics --output "type=local,dest=$directory" .
+```
+
+It preloads Mesa's `libv3d_noop_drm_shim.so` and a few lines answering the
+kernel parameters that shim lacks (`tools/v3dv-statistics`), creates the
+pipelines and dispatches nothing. It fails if one of `lean`'s per-tile or
+motion programs no longer compiles to four threads. No default target or CI
+job builds it.
+
+The statistics are properties of the compiled programs, not timings:
+`tail-analyze` compiles to a two-thread program whose
 comparison loop is not unrolled, `tail-compare` to a four-thread one whose
 whole body executes roughly a tenth of the instructions of that loop, by
 count in the generated code. A store of four words at once is what forces two

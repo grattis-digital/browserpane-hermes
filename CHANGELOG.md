@@ -39,6 +39,9 @@ is unchanged.
   stages, and (`lean`) write the stream a word at a time. The Docker build
   requires each to export the default's exact wire bytes on software Vulkan.
   Not yet run or timed on V3D; see `native/vulkan-lease/README.md`.
+- Optional `vulkan-v3dv-statistics` build target: the instruction and thread
+  counts Mesa's V3D compiler reports for the tail programs, on Mesa's no-op
+  DRM shim. Compile statistics without hardware, not timings.
 - Render pilot: allow-listed Chromium raster settings, CPU weight and
   `RLIMIT_NICE` can be selected for matched A/B runs.
 - `docs/BPH_00009_GPU_LAB_PLAN.md` records the evaluated designs and the
