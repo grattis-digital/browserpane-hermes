@@ -94,13 +94,15 @@ impl Tail {
         unsafe { pipeline.device.update_descriptor_sets(&writes, &[]) };
     }
 
-    /// Records all seven stages; `old` is `None` when it is the current image.
+    /// Records the first `stages` stages, all seven for a packet; `old` is
+    /// `None` when it is the current image.
     fn record(
         &self,
         pipeline: &Pipeline,
         old: Option<&FrameImage>,
         current: &FrameImage,
         params: TailParams,
+        stages: usize,
     ) {
         self.bind(pipeline, old.unwrap_or(current), current);
         pipeline.begin();
@@ -128,7 +130,7 @@ impl Tail {
             );
         }
         let (x, y) = (params.width.div_ceil(64), params.height.div_ceil(64));
-        for (stage, program) in self.stages.iter().enumerate() {
+        for (stage, program) in self.stages.iter().enumerate().take(stages) {
             pipeline.storage_barrier();
             let (columns, rows) = match stage {
                 0 => (129, 1),
@@ -211,6 +213,51 @@ impl Tail {
         (w, h): (u32, u32),
         flags: u32,
     ) -> TailPacket {
+        let timing = self.run(
+            pipeline,
+            previous,
+            current,
+            (w, h),
+            flags,
+            self.stages.len(),
+        );
+        TailPacket {
+            record_ms: timing.record_ms,
+            completion_ms: timing.completion_ms,
+            cpu_ms: timing.cpu_ms,
+            ..self.finish_packet(pipeline, (w, h))
+        }
+    }
+
+    /// Diagnostic: runs only the first `stages` stages for this frame pair and
+    /// returns how long they took to complete, in milliseconds.
+    ///
+    /// Nothing becomes pending and the acknowledged state is untouched; the
+    /// working state it leaves behind is rewritten by the next packet.
+    pub fn time_stages(
+        &mut self,
+        pipeline: &Pipeline,
+        previous: Previous<'_>,
+        current: &mut FrameImage,
+        size: (u32, u32),
+        stages: usize,
+    ) -> f64 {
+        require!((1..=self.stages.len()).contains(&stages));
+        self.run(pipeline, previous, current, size, 0, stages)
+            .completion_ms
+    }
+
+    /// Records, submits and waits for the first `stages` stages; the returned
+    /// packet carries the timings only.
+    fn run(
+        &mut self,
+        pipeline: &Pipeline,
+        previous: Previous<'_>,
+        current: &mut FrameImage,
+        (w, h): (u32, u32),
+        flags: u32,
+        stages: usize,
+    ) -> TailPacket {
         let sized = w >= 32 && h >= 32 && w <= 1920 && h <= 1080;
         require!(!self.pending && sized && self.serial < u32::MAX);
         require!((flags & !28) == 0); // diagnostics plus explicit video-region integration
@@ -222,7 +269,7 @@ impl Tail {
         };
         let params = self.begin_packet(retained, (w, h), flags);
         let (cpu, start) = (process_now(), now_ms());
-        self.record(pipeline, old.as_deref(), current, params);
+        self.record(pipeline, old.as_deref(), current, params, stages);
         let recorded = now_ms();
         let waits: Vec<vk::Semaphore> = std::iter::once(&*current)
             .chain(old.as_deref())
@@ -240,7 +287,7 @@ impl Tail {
             record_ms: recorded - start,
             completion_ms: done - recorded,
             cpu_ms: cpu,
-            ..self.finish_packet(pipeline, (w, h))
+            ..TailPacket::default()
         }
     }
 }

@@ -7,6 +7,7 @@ mod commands;
 mod main;
 mod qoi;
 mod selftest;
+mod stages;
 mod transport;
 
 use ash::vk;
@@ -19,6 +20,7 @@ pub use client::TailClient;
 pub use main::tail_main;
 pub use qoi::qoi_decode;
 pub use selftest::{client_negative, decoder_tests};
+pub use stages::tail_stages_main;
 pub use transport::tail_transport;
 
 pub const TAIL_STATE_BYTES: u64 = 7813 * 4;

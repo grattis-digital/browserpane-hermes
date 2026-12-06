@@ -20,7 +20,7 @@ use crate::pipeline::{FrameImage, Params, Pipeline};
 use crate::{require, require_some};
 
 const WIRE_PATH: &str = "/tmp/bpane-gpu-tail.wire";
-const DIMENSIONS: [(u32, u32); 3] = [(1280, 720), (1365, 767), (1920, 1080)];
+pub(super) const DIMENSIONS: [(u32, u32); 3] = [(1280, 720), (1365, 767), (1920, 1080)];
 
 /// What happens to a step's packet: delivered, dropped in transit, decoded
 /// after a cache eviction, or sent after a reconnect.
@@ -60,25 +60,25 @@ const STEPS: [(u32, u32, &str, Action); 21] = [
 ];
 
 /// The leased display, on hardware runs.
-struct Display<'c> {
-    connection: &'c LeaseConnection,
-    painter: RootPainter<'c>,
+pub(super) struct Display<'c> {
+    pub(super) connection: &'c LeaseConnection,
+    pub(super) painter: RootPainter<'c>,
 }
 
 /// One retained frame: its image and, on hardware, the lease behind it.
 #[derive(Default)]
-struct Held {
-    image: FrameImage,
+pub(super) struct Held {
+    pub(super) image: FrameImage,
     lease: Option<LeaseFrame>,
 }
 
-struct Source<'a> {
-    pipeline: &'a Pipeline,
-    display: Option<Display<'a>>,
+pub(super) struct Source<'a> {
+    pub(super) pipeline: &'a Pipeline,
+    pub(super) display: Option<Display<'a>>,
 }
 
 impl Source<'_> {
-    fn acquire(&self, w: u32, h: u32, scenario: u32) -> Held {
+    pub(super) fn acquire(&self, w: u32, h: u32, scenario: u32) -> Held {
         let Some(display) = &self.display else {
             // Never overwrite the retained acknowledged image during fixture setup.
             let mut pair = [
@@ -113,7 +113,7 @@ impl Source<'_> {
         }
     }
 
-    fn release(&self, frame: &mut Held) {
+    pub(super) fn release(&self, frame: &mut Held) {
         if !frame.image.is_held() {
             return;
         }
@@ -123,7 +123,7 @@ impl Source<'_> {
         }
     }
 
-    fn resize(&self, w: u32, h: u32) {
+    pub(super) fn resize(&self, w: u32, h: u32) {
         if self.display.is_none() {
             return;
         }

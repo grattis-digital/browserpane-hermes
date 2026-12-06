@@ -16,6 +16,8 @@ is unchanged.
   per-interval timing spans; shader loops whose length comes from GPU memory
   are bounded; a capture waiting for its spacing sleeps once instead of waking
   every millisecond. Software fixtures only, not yet run on V3D.
+- Vulkan pilot: `--tail-stages` attributes the worker's completion time to its
+  seven GPU stages for fixed frame pairs.
 - Render pilot: allow-listed Chromium raster settings, CPU weight and
   `RLIMIT_NICE` can be selected for matched A/B runs.
 - `docs/BPH_00009_GPU_LAB_PLAN.md` records the evaluated designs and the

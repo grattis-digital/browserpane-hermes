@@ -157,6 +157,16 @@ diagnostic run; do not combine its timings with clean qualification.
 to investigate readiness/layout failures; its output is separately labelled and
 must not be accepted as clean timing.
 
+`--tail-stages` is a separate attribution diagnostic. For five fixed frame
+pairs at each geometry (unchanged, a small change, a scroll, noise and a full
+refresh) it submits only the first one to seven tail stages and reports the
+median completion time of each prefix over eight rounds after two warm-ups.
+The difference between two prefixes is what a stage adds, including its job
+submission; a negative difference is measurement noise and is kept as measured.
+These are completion latencies of an isolated worker. They are not frame rates
+and do not include a browser competing for the GPU. The mode leaves no packet
+pending and is covered by `scripts/test-vulkan-stage-results.py`.
+
 The harness uses a new labelled, network-disabled, read-only UID10000 container,
 512 MiB memory, 128 PIDs, low CPU shares and only the V3D render node. It checks
 exact identity before actions, uses a 90-second workload deadline, checks host

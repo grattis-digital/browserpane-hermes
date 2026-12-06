@@ -167,6 +167,7 @@ jobs:
           python3 scripts/test-vulkan-lease-results.py
           python3 scripts/test-vulkan-audit-results.py
           python3 scripts/test-vulkan-tail-results.py
+          python3 scripts/test-vulkan-stage-results.py
           docker build -f Dockerfile.gpu-dummy --target test-display -t browserpane-gpu-dummy:fixture .
           docker build -f Dockerfile.gpu-dummy --target gpu-display -t browserpane-gpu-dummy:driver .
           docker build -f Dockerfile.gpu-dummy --target gpu-check -t browserpane-gpu-dummy:check .

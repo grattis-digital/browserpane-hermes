@@ -9,6 +9,7 @@ import subprocess
 from vulkan_lease_results import summary
 from vulkan_audit_results import summary as audit_summary
 from vulkan_tail_results import summary as tail_summary
+from vulkan_stage_results import summary as stage_summary
 
 spec = importlib.util.spec_from_file_location("gpu_dummy_pilot", Path(__file__).with_name("gpu-dummy-pilot.py"))
 module = importlib.util.module_from_spec(spec)
@@ -26,9 +27,10 @@ class VulkanPilot(module.DisplayPilot):
         self.require_layout(item)
         return item
 
-    def run_vulkan(self, validation, inspect_inputs=False, audit=False, counters=False, tail=False):
+    def run_vulkan(self, validation, inspect_inputs=False, audit=False, counters=False, tail=False, stages=False):
         assert not (audit and inspect_inputs)
         assert not (tail and (audit or inspect_inputs))
+        assert not (stages and (tail or audit or inspect_inputs))
         assert not counters or audit
         # Reject an incompatible image before creating any owned container.
         self.require_layout(self.inspect("image", self.image))
@@ -40,12 +42,13 @@ class VulkanPilot(module.DisplayPilot):
         self.probe("bpane-egl-probe", "v3d_x11_egl_swap_pixels=passed")
         self.owned()
         self.report["vulkanHostBefore"] = self.pressure()
-        deadline = 180 if audit or tail else 90
+        deadline = 180 if audit or tail or stages else 90
         result = self.docker("exec", "--env=BPANE_GPU_VULKAN_PILOT=1", self.container,
             "timeout", str(deadline), "bpane-vulkan-probe", *(["--validate"] if validation else []),
             *(["--inspect-inputs"] if inspect_inputs else []),
             *(["--audit-counters" if counters else "--audit"] if audit else []),
             *(["--tail-export" if validation else "--tail"] if tail else []),
+            *(["--tail-stages"] if stages else []),
             timeout=deadline+5, check=False)
         self.report["consumerLog"] = result.stderr[-60000:]
         self.report["consumerExit"] = result.returncode
@@ -53,7 +56,8 @@ class VulkanPilot(module.DisplayPilot):
             self.report["partialOutput"] = result.stdout[-10000:]
             raise RuntimeError("Vulkan gate failed: " + result.stderr[-6000:])
         self.report["vulkan"] = json.loads(result.stdout)
-        self.report["summary"] = (tail_summary(self.report["vulkan"], validation=validation) if tail else
+        self.report["summary"] = (stage_summary(self.report["vulkan"], validation=validation) if stages else
+            tail_summary(self.report["vulkan"], validation=validation) if tail else
             audit_summary(self.report["vulkan"], validation=validation, counters=counters) if audit else
             summary(self.report["vulkan"], validation=validation, inspect_inputs=inspect_inputs))
         self.report["vulkanHostAfter"] = self.pressure()
@@ -87,13 +91,15 @@ def main():
     parser.add_argument("--audit", action="store_true", help="Stage/serial/batch audit; no browser or timed output copies")
     parser.add_argument("--audit-counters", action="store_true", help="Separate audit with own-client DRM engine/job counters")
     parser.add_argument("--tail", action="store_true", help="GPU cache/QOI/wire state machine; no live browser")
+    parser.add_argument("--tail-stages", action="store_true", help="Per-stage completion times of the tail; attribution only")
     args = parser.parse_args()
     pilot = VulkanPilot(args.image, args.render, args.render_gid, args.output_dir, lease=True)
     def interrupted(signum, frame):
         raise RuntimeError("Vulkan pilot interrupted")
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        pilot.run_vulkan(args.validate, args.inspect_inputs, args.audit or args.audit_counters, args.audit_counters, args.tail)
+        pilot.run_vulkan(args.validate, args.inspect_inputs, args.audit or args.audit_counters, args.audit_counters,
+                         args.tail, args.tail_stages)
     except Exception as error:
         pilot.report["error"] = str(error)[-6000:]
         raise

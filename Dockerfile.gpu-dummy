@@ -148,6 +148,7 @@ COPY --from=vulkan-client-build /clients/vulkan-lease/target/release/vulkan-prob
 RUN timeout 110 ./vulkan-probe --software --validate
 RUN timeout 180 ./vulkan-probe --software --validate --audit > /build/vulkan-audit-software.json
 RUN timeout 180 ./vulkan-probe --software --validate --tail-export > /build/vulkan-tail-software.json
+RUN timeout 180 ./vulkan-probe --software --validate --tail-stages > /build/vulkan-stages-software.json
 
 FROM gpu-check AS vulkan-check
 USER root

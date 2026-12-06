@@ -9,7 +9,7 @@ use bpane_vulkan_lease::live::watch::{HEALTH_PATH, health_check};
 use bpane_vulkan_lease::live::{live_listen, live_main};
 use bpane_vulkan_lease::pipeline::Pipeline;
 use bpane_vulkan_lease::require;
-use bpane_vulkan_lease::tail::tail_main;
+use bpane_vulkan_lease::tail::{tail_main, tail_stages_main};
 use bpane_vulkan_lease::video::{video_gpu_test, video_probe, video_tile_tests};
 
 /// Flags of the benchmark, audit and tail modes.
@@ -22,6 +22,7 @@ struct Options {
     counters: bool,
     tail: bool,
     export_wire: bool,
+    tail_stages: bool,
 }
 
 fn env_is_one(name: &str) -> bool {
@@ -39,6 +40,7 @@ fn parse(arguments: &[String]) -> Result<Options, &str> {
             "--audit" => options.audit = true,
             "--tail" => options.tail = true,
             "--tail-export" => (options.tail, options.export_wire) = (true, true),
+            "--tail-stages" => options.tail_stages = true,
             "--audit-counters" => (options.audit, options.counters) = (true, true),
             unknown => return Err(unknown),
         }
@@ -92,11 +94,18 @@ fn run() -> i32 {
     require!(!(options.audit && options.inspect_inputs));
     require!(!(options.counters && options.software));
     require!(!(options.tail && (options.audit || options.inspect_inputs)));
+    let other = options.tail || options.audit || options.inspect_inputs;
+    require!(!(options.tail_stages && other));
     require!(options.software || env_is_one("BPANE_GPU_VULKAN_PILOT"));
     let mut pipeline = Pipeline::open(options.software, options.validation);
     if options.software {
         video_gpu_test(&pipeline);
         video_tile_tests(&pipeline);
+    }
+    if options.tail_stages {
+        let result = tail_stages_main(&pipeline, options.validation);
+        pipeline.close();
+        return result;
     }
     if options.tail {
         let result = tail_main(&pipeline, options.validation, options.export_wire);
