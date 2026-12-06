@@ -138,12 +138,13 @@ memory can turn a dispatch into a long-running job. For valid state the output
 is unchanged, which the software fixture's byte and pixel checks cover.
 
 Only the llvmpipe (`--software`) paths, the supervision code and the argument
-and exit-status handling run in this build. **The Rust port has not been run on
-a Raspberry Pi**: V3DV device selection, DMA-BUF lease import, producer-fence
-semaphores, the live listener/worker against a real display, the V3D engine
-counters and the `bcm2835-codec` video path are compiled and reviewed against
-the C original but unexecuted. Pi results recorded in this repository were
-produced by the C predecessor and must be repeated before relying on the port.
+and exit-status handling run in this build. On one Raspberry Pi 4 the Rust
+port has since run V3DV device selection, DMA-BUF lease import, producer-fence
+semaphores, the live listener and worker against a real display and the V3D
+engine counters, in the pilots recorded in
+[the lab plan](../../docs/BPH_00009_GPU_LAB_PLAN.md). **The `bcm2835-codec`
+video path of the port is still unexecuted**, and older Pi results in this
+repository were produced by the C predecessor.
 `ash` 0.38.0 (MIT OR Apache-2.0) is pinned exactly and linked against the system
 loader (`libvulkan.so.1`); `Cargo.lock` is committed and the stage builds with
 `--locked`.
@@ -301,8 +302,16 @@ occur in the runs above.
 steps and the scaled limit of the motion vote came after those runs: they are
 verified on software Vulkan only. With the scaled limit and without the new
 steps, every variant still exported the earlier fixture's exact bytes, so no
-existing step changed; the new steps append to it. **`dense` has not been run
-or timed on V3D.** Its fingerprints
+existing step changed; the new steps append to it. On one Raspberry Pi 4
+`dense` has since passed the 72-step evidence run and completed the `changed`
+pair in 28.4 ms where `lean` took 32.4 ms at 1280×720 (digest 9.8 against
+classify 13.2 ms, encode 9.7 against segments 10.2 ms), and 60.8 against
+69.5 ms at 1920×1080. In that stage diagnostic and in two evidence runs of
+`lean`, one tile-scroll packet differed by one tile sent encoded instead of
+as a cache reference, between variants and between runs of the same variant:
+with exact pixels each time. That is the insertion-order dependence described
+above showing as a lookup that misses; it costs bytes, not correctness, and
+has not been made deterministic. Its fingerprints
 never leave the GPU, so the wire comparison shows that `dense` is consistent
 with itself and emits the default's bytes for the fixture, not that each
 fingerprint equals `tail-classify`'s; that equality rests on the arithmetic

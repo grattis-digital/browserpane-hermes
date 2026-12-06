@@ -184,34 +184,96 @@ acknowledgement, one after the other.
 No job timeout, reset or stalled queue in about 67,000 compute and 79,000
 render jobs since boot.
 
+## Third round: scroll vote, acknowledgement window and keeping the GPU awake
+
+Same device, boot, network and page; the same caution applies.
+
+**Whole-tile scroll.** The motion vote wanted three quarters of its samples to
+match whatever the offset, although the rows an offset exposes cannot. Under
+the static rows of a browser's own interface a 64-row scroll fell short, every
+tile was fingerprinted, and the frame went out as cache references. With the
+limit scaled to the rows an offset can explain, the 64-pixel scroll phase used
+a scroll copy in 20 of 20 batches instead of none and its p50 went from
+64–67 ms to 53–59 ms in eight of nine runs (CPU mode 52–55 ms). The ninth run
+had latency outliers in every phase, up to 170 ms at p95, that a repeat with
+the same settings did not show; their cause is not known. The scroll back
+over seen content still used a scroll copy in 11 of 20 batches and stayed at
+62–65 ms.
+
+**A shorter path for frames in which most tiles change.** The `dense` stage
+list, timed in isolation against `lean` on a pair in which every tile differs:
+28.4 against 32.4 ms at 1280×720, 60.8 against 69.5 ms at 1920×1080. It passed
+the 72-step state machine with exact pixels. In these runs one tile-scroll
+packet differed by one tile encoded instead of referenced, between stage lists
+and between two runs of the same list: the cache lookup depends on the order
+in which GPU invocations insert. Pixels were exact; bytes are not repeatable
+there.
+
+**Acknowledgement window.** With a window of two the worker captures and
+encodes the next frame while one is in flight. Heavy workloads, batches
+reaching the viewer per second:
+
+| Workload | CPU mode, five runs | GPU, paced, four runs | GPU, paced, window 2, one run | GPU, paced, window 2, `dense`, two runs | GPU, window 2, not paced, one run |
+| --- | --- | --- | --- | --- | --- |
+| Composited layers | 12.5–13.2 | 12.4–13.4 | 18.4 | 20.4–21.1 | 9.5 |
+| Full-viewport canvas | 14.1–15.0 | 9.6–10.0 | 17.6 | 18.2–19.7 | 8.9 |
+| Full repaint of text cards | 11.9–12.5 | 6.8–7.9 | 11.4 | 11.5–12.6 | 11.2 |
+| Sustained scroll of dense content | 26.5–27.0 | 17.7–19.7 | 25.7 | 25.4–25.6 | 24.3 |
+
+With pacing, the window and the `dense` stages the GPU mode delivered about
+1.6 times the CPU mode's batches on composited layers and 1.3 times on the
+canvas, and the same on the repaint and the scroll, using 1.6–1.9, 1.8–2.1,
+2.2–2.5 and 1.7–1.8 CPU cores where the CPU mode used 1.8, 2.8, 3.2 and 2.0.
+The worker wrote about seven of ten packets while an older one was
+unacknowledged and its wait before a capture fell from about 25 ms to 1 to
+2 ms. Without pacing the window is harmful on the two workloads Chromium can
+render fastest: it then produces about 40 frames per second and four of five
+are never taken. The window does not open at 1920×1080 and rarely at 1365×767,
+because two full batches exceed the gateway's queue of 512 messages for one
+viewer; these runs were 1280 pixels wide.
+
+**Inputs after a pause.** The V3D device suspends about 100 ms after its last
+job. An input after a 300 ms pause cost about 17 ms more in GPU mode and
+nothing more in CPU mode; the worker's keep-warm window removes it. See
+[keeping the GPU awake](GPU_LIVE_TEST.md#keeping-the-gpu-awake-between-inputs).
+With pacing, the window of two and a 3 s keep-warm window, paused inputs
+measured 42, 58, 59 and 65 ms for the four latency phases in one run, against
+33, 55, 55 and 54 ms in CPU mode.
+
+No job timeout, reset or stalled queue in about 127,000 compute and 163,000
+render jobs since boot.
+
 ## Ordered work
 
-1. **Pace the producer.** Done as two opt-in settings; see
+1. **Decide the defaults.** Pacing, the window of two and the keep-warm window
+   are opt-in. They belong together: the window needs pacing on heavy pages.
+   Before any becomes a default they need a soak on a real session, a second
+   device, a slow or lossy link and a viewer on a slow client.
+2. **Open the window at larger sizes.** The bound is the gateway's message
+   count per viewer, not bytes. Count what is in flight instead of assuming
+   full batches, or raise the gateway's bound with a patch.
+3. **Pace the producer.** Done as two opt-in settings; see
    [present pacing](GPU_LIVE_TEST.md#present-pacing-by-the-capture-worker).
    Open: whether releasing a present when the worker has finished its GPU
    work, instead of when it acquired the frame, avoids render and compute jobs
    overlapping; whether pacing should become the default.
-2. **Halve the fixed cost.** Done for unchanged and sparse frames with the
-   `lean` stages. Next: the path where every tile changed (classification,
-   QOI, emit), which is what heavy pages run continuously.
-3. **Acknowledgement window.** Let the worker capture and encode the next
-   frame while one is in flight, with a small fixed window. A rejected or
-   missing acknowledgement already drops everything pending and forces a
-   refresh, so the recovery rule is unchanged. On heavy pages encode and the
-   acknowledgement wait are about equal, so this is the largest remaining
-   step in frame rate.
-4. **Stop redrawing everything.** A producer that submits partial damage
+4. **Fixed cost.** Done for unchanged and sparse frames with the `lean`
+   stages, now the default. `dense` takes about an eighth off a frame in
+   which every tile changes; that frame still costs 28 ms at 1280×720, split
+   about evenly between fingerprinting and encoding.
+5. **Stop redrawing everything.** A producer that submits partial damage
    (Chromium's Vulkan presenter, Wayland, or the source-only Chromium patch)
    would let the worker skip undamaged tiles entirely. No stock X11 GL
    configuration does; read from source.
-5. **Motion mode.** Sustained full-viewport change costs 4 to 15 MB per second
+6. **Motion mode.** Sustained full-viewport change costs 4 to 16 MB per second
    as lossless tiles in either mode. Carrying it through the hardware H.264
    encoder and repairing with lossless tiles at rest is the only candidate
    that addresses the byte volume. Decide after the encoder cadence probe has
    run on the device.
-6. **Tile-aligned scroll and cached return.** Find the 10 ms the GPU mode
-   loses against its own half-tile scroll.
-7. **Per-frame bookkeeping.** Cache imports per lease slot and pre-record
+7. **Scroll back over seen content.** It is taken as a scroll in about half
+   the batches and is 10 ms slower than CPU mode. Make the cache lookup
+   independent of insertion order while there.
+8. **Per-frame bookkeeping.** Cache imports per lease slot and pre-record
    commands; lease the presented buffer instead of a copy of the root (2 to
    4 ms per frame). Small next to the items above.
 

@@ -15,12 +15,15 @@ is unchanged.
   empty batch that the next change had to wait behind; the worker logs
   per-interval timing spans; shader loops whose length comes from GPU memory
   are bounded; a capture waiting for its spacing sleeps once instead of waking
-  every millisecond. Software fixtures only, not yet run on V3D.
+  every millisecond. Since run on one Raspberry Pi 4 in every pilot recorded
+  in `docs/BPH_00009_GPU_LAB_PLAN.md`.
 - Display: `BPANE_GPU_REFRESH_HZ` (10–59, off by default) makes the custom
   display advertise a lower refresh, which is where Chromium takes its frame
   rate from on this stack; the render pilot accepts it as `refreshHz`. The
-  reported mode is checked in a real Xorg on the software fixture; Chromium's
-  reaction and the effect on the worker are not yet measured on V3D.
+  reported mode is checked in a real Xorg on the software fixture. On one
+  Raspberry Pi 4 Chromium followed the rate: at 30 Hz the render queue's busy
+  share fell from 57 % to 16 % and four times as many animation batches
+  reached the viewer, at the price of latency for a single change.
 - Display and launcher: `BPANE_GPU_PRESENT_PACING=1` (off by default) starts
   Chromium without `--disable-gpu-vsync` and lets the capture worker pace
   present completion: a frame waits until the worker acquired the previous one
@@ -28,8 +31,10 @@ is unchanged.
   disconnects holds nothing. The display logs pacing counters; the render pilot
   accepts `presentPacing` and `presentHoldMs`. The rules are unit-tested and
   simulated, and a real Xorg passes its Present checks with pacing enabled on
-  the software fixture, which has no lease consumer. The coupling to the lease
-  extension and any effect have not run on V3D.
+  the software fixture, which has no lease consumer. On one Raspberry Pi 4,
+  with the original stages, pacing delivered three times the animation batches
+  without added latency; on heavy pages it roughly doubled them, and the
+  acknowledgement window below needs it there.
 - Vulkan pilot: `--tail-stages` attributes the worker's completion time to its
   GPU stages for fixed frame pairs, for every tail variant in one run, and
   reports whether the variants emitted identical packets.
@@ -53,13 +58,18 @@ is unchanged.
   is now three quarters of the rows the offset can explain. The existing
   fixture steps export the same bytes; three steps and two stage-diagnostic
   pairs for a 64-row scroll in each direction are new, so the exported
-  fixture is longer. Software Vulkan only; not yet run on V3D.
+  fixture is longer. On one Raspberry Pi 4 the live pilot's 64-pixel scroll
+  phase then used a scroll copy in 20 of 20 batches instead of none, and its
+  keyboard-to-pixel p50 fell from 64–67 ms to 53–59 ms; the scroll back over
+  seen content still used one in only 11 of 20.
 - Vulkan worker: a fourth stage list, `dense`, for frames in which most tiles
   change: `lean` with shorter uniformity and fingerprint passes
   (`tail-digest`) and one encoding path per non-run pixel (`tail-encode`). The
   stage diagnostic gained a sixth pair, `changed`, in which every tile differs
   from a valid acknowledged frame. Byte-identical to the default on software
-  Vulkan; not yet run or timed on V3D, and not the default.
+  Vulkan. On one Raspberry Pi 4 it passed the 72-step evidence run with exact
+  pixels and completed the `changed` pair in 28.4 ms instead of 32.4 ms at
+  1280×720 (60.8 instead of 69.5 ms at 1920×1080). Not the default.
 - Vulkan worker and viewer (patch 0039): `BPANE_GPU_ACK_WINDOW=2` on the
   display service, off by default (`ackWindow` in the render pilot), lets the
   worker encode and send one tile batch while the previous one is
@@ -70,9 +80,10 @@ is unchanged.
   only sent where both fit the gateway's queue for one viewer, which excludes
   1920×1080. The viewer now acknowledges each batch by its own completion.
   Packet bytes are unchanged; with the default the worker behaves as before.
-  Unit tests and a software evidence run (`--tail-window`) only: not run on
-  V3D or against a browser viewer, and no speed is claimed. See
-  `docs/GPU_LIVE_TEST.md`.
+  Unit tests and a software evidence run (`--tail-window`). On one Raspberry
+  Pi 4 at 1280 pixels wide, with present pacing, heavy pages delivered 1.5 to
+  1.8 times the batches of a window of one, with exact pixels and no
+  out-of-order acknowledgement; see `docs/BPH_00009_GPU_LAB_PLAN.md`.
 - Optional `vulkan-v3dv-statistics` build target: the instruction and thread
   counts Mesa's V3D compiler reports for the tail programs, on Mesa's no-op
   DRM shim. Compile statistics without hardware, not timings.
@@ -82,8 +93,9 @@ is unchanged.
   load Chromium's renderer (composited layers, a full-viewport canvas, a full
   repaint of text cards, sustained wheel scrolling of dense content) and
   reports the frames the remote page produced beside the tile batches that
-  reached the viewer. These are counters over a window, not latency. The page
-  logic was checked in a local headless Chrome only; not yet run on a Pi.
+  reached the viewer. These are counters over a window, not latency. A frame
+  interval of zero from the page is counted instead of rejected, as one Pi run
+  produced.
 - Vulkan worker: `BPANE_GPU_KEEP_WARM_MS` (off by default) keeps the GPU from
   runtime-suspending for that long after a captured frame by submitting empty
   command buffers. On one Pi 4 an input after a 300 ms pause was about 17 ms

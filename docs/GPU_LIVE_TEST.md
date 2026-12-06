@@ -124,9 +124,16 @@ acknowledgement of two batches. The Docker build runs
 `bpane-vulkan-probe --software --validate --tail-window`, in which a sender
 encodes each packet against the one it has just written and a receiver applies
 them in order through the same cases, checking every pixel, once per stage list
-with identical bytes required. **It has not run on V3D or against a browser
-viewer, and no frame rate is claimed.** Compare a pair of otherwise identical
-runs and read the `wait` and `ack` spans, `sent`, `overlapped`, the resets in
+with identical bytes required. The `--tail-window` run itself has not run on
+V3D. The live worker has, on one Raspberry Pi 4 at 1280 pixels wide against the
+pilot's browser viewer: with present pacing, about seven of ten packets were
+written while an older one was unacknowledged, the `wait` span fell from about
+25 ms to 1 to 2 ms on heavy pages, no acknowledgement arrived out of order and
+every pixel oracle passed; the numbers are in the
+[lab plan](BPH_00009_GPU_LAB_PLAN.md#third-round-scroll-vote-acknowledgement-window-and-keeping-the-gpu-awake).
+Without present pacing the window made heavy pages worse, because Chromium
+then renders far more frames than are taken. Compare a pair of otherwise
+identical runs and read the `wait` and `ack` spans, `sent`, `overlapped`, the resets in
 the worker's closing line and the viewer's tile batch counters.
 
 ## Frame production and the advertised refresh
@@ -168,8 +175,10 @@ that, and every page-visible rate (`requestAnimationFrame`, CSS animation,
 video presentation) and the delay before an input's first frame follow the
 lower rate. Evidence: the accepted values are unit-tested, and the software
 fixture checks in a real Xorg that the reported mode carries the rate before
-and after client mode switches. That Chromium follows the reported rate, and
-any effect on the worker, have not been measured on V3D.
+and after client mode switches. On one Raspberry Pi 4 Chromium followed the
+reported rate; see the
+[lab plan](BPH_00009_GPU_LAB_PLAN.md#second-round-pacing-and-a-leaner-compare)
+for what that did to the worker and to latency.
 
 ## Present pacing by the capture worker
 
@@ -242,14 +251,19 @@ separate the effect of the swap interval from the pacing, the
 [render pilot](../scripts/render-pilot/README.md) can also run the browser half
 alone.
 
-Evidence so far, all without a GPU: the pacing rules are unit-tested as pure
+On one Raspberry Pi 4 the coupling to the lease extension, Chromium and Mesa
+with a swap interval, and the counters worked as described in more than ten
+pilot runs with exact pixels; no run parked. The numbers are in the
+[lab plan](BPH_00009_GPU_LAB_PLAN.md#second-round-pacing-and-a-leaner-compare).
+One of those runs had latency outliers up to 170 ms at p95 that a repeat did
+not show; their cause is not known.
+
+Evidence without a GPU: the pacing rules are unit-tested as pure
 logic, including a model of a two-buffer producer against consumers of
 different speeds, one that stalls and one that returns; a real Xorg on the
 software fixture passes its timed Present checks with pacing enabled, but that
 fixture has no frame lease and therefore no consumer; the launcher and the
-readiness check are unit-tested. Not run anywhere: the driver's coupling to
-the lease extension, Chromium and Mesa with a swap interval of one on this
-display, and any effect on the worker or the viewer. An earlier native test on
+readiness check are unit-tested. An earlier native test on
 the retired display waited for an idle server's next tick with a swap interval
 of one, see [native damage metadata](NATIVE_DAMAGE_METADATA.md); delivering the
 first present after a pause at once is meant for that case and is equally
