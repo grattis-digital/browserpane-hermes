@@ -8,6 +8,24 @@ license.
 
 ## Patch map
 
+Patch `0039-viewer-gpu-ack-per-batch.patch` is frontend-only and changes no
+wire format. `0027`'s viewer remembered one GPU batch awaiting acknowledgement
+and every batch begin replaced it, which is exact while the capture worker
+sends one batch per acknowledgement. The worker's opt-in acknowledgement window
+of two (`BPANE_GPU_ACK_WINDOW=2`, in `native/vulkan-lease`, not in this series)
+can have a second difference arrive before the first is drawn; the first would
+then never be acknowledged or rejected. The viewer now keeps the batches in
+flight in order (at most four, one stream epoch, ascending sequence),
+acknowledges or rejects each when it has been drawn, forgets those a later
+completion passed, and retires everything before a snapshot when its grid
+configuration arrives. It depends on `0027` and on the batch sequencer applying
+batches in arrival order. Without it a window of two is still safe but useless:
+the worker sees the out-of-order acknowledgement, refreshes and returns to one.
+Host and gateway relay batches and acknowledgements unchanged. Backport the
+cases in `gpu-frame-ack.test.ts` and `tile-compositor.test.ts` with it,
+including the retained one that a batch cancelled by a snapshot is not
+acknowledged.
+
 Patch `0038-gateway-concurrent-connection-admission.patch` is gateway-only and
 changes no wire format, listener or setting. The accept loop awaited each
 incoming connection's QUIC and HTTP/3 handshake, and each refusal, in turn; one
@@ -191,6 +209,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0036 host recovery bounds | Host `session.rs`, `tiles/emitter.rs`, `tile_loop/{run,emit,scroll_send}.rs`, `capture/ffmpeg.rs`, `cdp_video.rs`, `config/` | Idle damage tracker, snapshot and telemetry rate limits, decodable backpressure |
 | 0037 gateway shared frames | Gateway `transport/{egress,egress_lanes,bootstrap,negotiation,session,ingress}.rs`; protocol `frame/envelope.rs` | Per-viewer copy/decode removal, egress lifetime, held-input release |
 | 0038 gateway connection admission | Gateway `transport.rs`, `transport/admission.rs` | Concurrent, deadline-bounded handshakes; one stalled peer no longer blocks later viewers |
+| 0039 viewer GPU acknowledgement per batch | Client `render/gpu-frame-ack.ts`, `tile-compositor.ts` | Each GPU batch in flight is acknowledged by its own completion; a snapshot retires older ones |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback
