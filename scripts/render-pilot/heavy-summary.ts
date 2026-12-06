@@ -5,7 +5,8 @@ import type { CadenceRecord } from './batch-cadence.ts';
 
 export type Spread = { n: number; p50: number | null; p95: number | null; max: number | null };
 export type HeavyProducer = { frames: number; windowMs: number; prepareMs: number; intervalMs: Spread; intervalsDropped: number;
-  hiddenFrames: number; visibilityChanges: number; scroll: HeavyScroll | null; invalid: string[] };
+  zeroIntervals: number; negativeIntervals: number; hiddenFrames: number; visibilityChanges: number; scroll: HeavyScroll | null; invalid: string[] };
+export type HeavyRaw = { text: string; truncated: boolean };
 export type HeavyDelivery = { batches: number; arrivalFrames: number; viewerFrames: number; observedMs: number;
   arrivalIntervalMs: Spread; invalid: string[]; scope: string };
 export type HeavyRates = { producedFramesPerSecond: number; deliveredBatchesPerSecond: number; deliveredTileBytesPerSecond: number;
@@ -20,6 +21,7 @@ const rounded = (value: number): number => Math.round(value * 100) / 100;
 // Strict reading of the heavy-workload records and the two derived rates. Pure: no page, no owner.
 export class HeavySummary {
   static readonly ENDS: readonly unknown[] = ['completed', 'deadline', 'error'];
+  static readonly RAW_LIMIT = 32768;
 
   // Nearest-rank percentiles, as the latency phases report them.
   static spread(values: readonly number[]): Spread {
@@ -42,16 +44,29 @@ export class HeavySummary {
     assert(run.phase === 'done' && HeavySummary.ENDS.includes(run.end), 'Heavy workload did not end: ' + name);
     assert(count(run.frames) && count(run.intervalsDropped) && count(run.hiddenFrames) && count(run.visibilityChanges)
       && duration(run.prepareMs) && duration(run.windowMs), 'Malformed heavy counters: ' + name);
-    assert(Array.isArray(run.intervalsMs) && run.intervalsMs.length <= 512 && run.intervalsMs.every(value => duration(value) && value > 0)
-      && run.intervalsMs.length + run.intervalsDropped === Math.max(0, run.frames - 1), 'Malformed heavy frame intervals: ' + name);
+    // Any finite number is a well-formed interval. Frame timestamps are coarse, so two frames can share one and give 0;
+    // producer() counts those and judges an interval below zero. Only what the fixture cannot write is rejected here.
+    assert(Array.isArray(run.intervalsMs) && run.intervalsMs.length <= 512 && run.intervalsMs.every(value => Number.isFinite(value)),
+      'Malformed heavy frame intervals: ' + name);
+    assert.equal(run.intervalsMs.length + run.intervalsDropped, Math.max(0, run.frames - 1), 'Heavy frame intervals do not match the frame count: ' + name);
     const scroll = run.scroll;
     assert(scroll === null || (readable(scroll) && count(scroll.wheels) && count(scroll.events) && duration(scroll.leadPx) && duration(scroll.distancePx)
       && duration(scroll.maxY) && Number.isFinite(scroll.rangePx) && typeof scroll.restored === 'boolean'), 'Malformed heavy scroll record');
     return run as HeavyRun; // Every field HeavyRun names was checked above.
   }
 
+  // What the page reported for one workload, as bounded text, for a report whose strict reading failed. Never parsed again.
+  static raw(heavy: unknown, name: string): HeavyRaw {
+    const runs: unknown[] = readable(heavy) && Array.isArray(heavy.runs) ? heavy.runs.filter(run => readable(run) && run.name === name) : [];
+    const text = JSON.stringify(runs.length ? runs : heavy) ?? String(heavy);
+    return { text: text.slice(0, HeavySummary.RAW_LIMIT), truncated: text.length > HeavySummary.RAW_LIMIT };
+  }
+
   static producer(run: HeavyRun): HeavyProducer {
     const invalid: string[] = [], scroll = run.scroll;
+    const zeroIntervals = run.intervalsMs.filter(value => value === 0).length, negativeIntervals = run.intervalsMs.filter(value => value < 0).length;
+    // Frames that share a timestamp are still frames. A timestamp that went backwards is not something to average over.
+    if (negativeIntervals > 0) invalid.push('frame-time-went-backwards');
     if (run.end !== 'completed') invalid.push('ended-by-' + run.end);
     // rAF does not run in a hidden page: frames counted there would be a throttled producer, not a slow renderer.
     if (run.hiddenFrames > 0 || run.visibilityChanges > 0) invalid.push('producer-hidden');
@@ -64,7 +79,8 @@ export class HeavySummary {
     if (scroll && scroll.distancePx < 1000) invalid.push('scroll-not-sustained');
     if (scroll && scroll.maxY >= scroll.rangePx) invalid.push('scroll-left-dense-content');
     return { frames: run.frames, windowMs: run.windowMs, prepareMs: run.prepareMs, intervalMs: HeavySummary.spread(run.intervalsMs),
-      intervalsDropped: run.intervalsDropped, hiddenFrames: run.hiddenFrames, visibilityChanges: run.visibilityChanges, scroll, invalid };
+      intervalsDropped: run.intervalsDropped, zeroIntervals, negativeIntervals, hiddenFrames: run.hiddenFrames,
+      visibilityChanges: run.visibilityChanges, scroll, invalid };
   }
 
   static delivery(cadence: unknown): HeavyDelivery {

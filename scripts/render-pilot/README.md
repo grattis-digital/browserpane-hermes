@@ -204,7 +204,11 @@ Each entry of the report's `heavyWorkloads` holds:
   so the page has built its content; the window opens at the first frame after
   wheel input reached the page and closes at the last frame that still moved.
   `scroll.leadPx` is what had scrolled before it opened, and `scroll.events`
-  includes the page's own jump to the top of the block.
+  includes the page's own jump to the top of the block. The page records
+  intervals to 0.1 ms from frame timestamps that are themselves coarse, so two
+  frames can share a timestamp: `zeroIntervals` counts those, and each is still
+  a produced frame. If the page's record cannot be read at all, `producerRaw`
+  keeps it as at most 32,768 characters of text beside the failure.
 - `pipeline`: the usual viewer counters between two settled checkpoints around
   the workload (`delta.tileBatches`, `delta.tileCommandBytes`, cache and scroll
   reuse). `resources`: container CPU, memory and network from the start key
@@ -230,7 +234,8 @@ Read the rates as counters over a window, not as latency or smoothness:
   page has no video element, so the expected value is 0.
 - A producer whose page was hidden is throttled, not slow. `hiddenFrames` or
   `visibilityChanges` above zero, an end other than `completed`, a window under
-  two seconds or an unusable viewer observer fail the workload, and its record
+  two seconds, a frame timestamp earlier than the one before it
+  (`negativeIntervals`) or an unusable viewer observer fail the workload, and its record
   stays in the report with the reasons in `producer.invalid` and
   `delivery.invalid`. `scroll` also fails if more than 320 px had scrolled
   before its window opened, if it covered less than 1000 px, if it reached the

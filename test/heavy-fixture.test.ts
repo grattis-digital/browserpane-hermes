@@ -116,6 +116,17 @@ test('frame intervals beyond the bound are counted, not stored', async () => {
   assert.equal(run.frames, 601); assert.equal(run.intervalsMs.length, 512); assert.equal(run.intervalsDropped, 88);
 });
 
+test('two frames that share a timestamp are both counted, with an interval of zero', async () => {
+  const page = new FakePage(); page.install(); await page.key('h');
+  page.frame(); page.frame(0); page.frame(0.04); page.frame(); // The second and third arrive within the 0.1 ms the page records.
+  while (page.heavy.active) page.frame();
+  const run = page.run('layers'), producer = HeavySummary.producer(run);
+  assert.deepEqual(run.intervalsMs.slice(0, 3), [0, 0, 20]);
+  assert.equal(run.intervalsMs.length, run.frames - 1);
+  assert.deepEqual([producer.zeroIntervals, producer.negativeIntervals, producer.invalid], [2, 0, []]);
+  page.assertStatic();
+});
+
 test('a hidden producer is recorded and invalidates the sample', async () => {
   const page = new FakePage(); page.install(); await page.key('k');
   for (let frame = 0; frame < 10; frame++) page.frame();

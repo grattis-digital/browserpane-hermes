@@ -4,7 +4,7 @@ import { runInNewContext } from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { HeavySummary } from '../scripts/render-pilot/heavy-summary.ts';
-import { HeavyWorkloads } from '../scripts/render-pilot/heavy-workloads.ts';
+import { HeavyWorkloads, type HeavyPhase } from '../scripts/render-pilot/heavy-workloads.ts';
 import { BatchCadence, type CadenceRecord } from '../scripts/render-pilot/batch-cadence.ts';
 import { ViewerPipelineMetrics, type ViewerPipelineSnapshot } from '../scripts/viewer-pipeline-metrics.ts';
 
@@ -38,17 +38,52 @@ test('a heavy run is read strictly: one finished, self-consistent record per wor
   for (const heavy of [undefined, null, {}, { ...fixture(), runs: [null] }, { ...fixture(record()), active: 'canvas' },
     { ...fixture(record()), rejectedInputs: 1 }, fixture(), fixture(record(), record()), fixture(record({ phase: 'running' })),
     fixture(record({ end: null })), fixture(record({ end: 'paused' })), fixture(record({ frames: '4' })), fixture(record({ frames: -1 })),
-    fixture(record({ windowMs: Number.NaN })), fixture(record({ intervalsMs: [1000, 1000] })), fixture(record({ intervalsMs: [1000, 0, 1000] })),
+    fixture(record({ windowMs: Number.NaN })), fixture(record({ intervalsMs: [1000, 1000] })), fixture(record({ intervalsMs: [1000, null, 1000] })),
+    fixture(record({ intervalsMs: [1000, Number.NaN, 1000] })), fixture(record({ intervalsMs: [1000, Number.POSITIVE_INFINITY, 1000] })),
+    fixture(record({ intervalsMs: 'none' })), fixture(record({ frames: 514, intervalsMs: Array(513).fill(16.7) })),
     fixture(record({ intervalsMs: [1000, '1000', 1000] })), fixture(record({ intervalsDropped: 1 })), fixture(record({ hiddenFrames: null })),
     fixture(record({ scroll: {} })), fixture(record({ scroll: scrolling({ restored: 'yes' }) })), fixture(record({ scroll: scrolling({ wheels: 1.5 }) })), fixture(record({ scroll: scrolling({ leadPx: null }) }))]) {
     assert.throws(() => HeavySummary.run(heavy, 'canvas'), assert.AssertionError, JSON.stringify(heavy));
   }
+  // The two ways an interval list can be wrong are named apart.
+  assert.throws(() => HeavySummary.run(fixture(record({ intervalsMs: [1000, '0', 1000] })), 'canvas'), /Malformed heavy frame intervals: canvas/);
+  assert.throws(() => HeavySummary.run(fixture(record({ frames: 5 })), 'canvas'), /do not match the frame count: canvas/);
+});
+
+test('frames that share a coarse timestamp are counted, and a timestamp that went backwards invalidates the sample', () => {
+  const read = (intervalsMs: number[]) => HeavySummary.producer(HeavySummary.run(fixture(record({ frames: intervalsMs.length + 1, intervalsMs })), 'canvas'));
+  const shared = read([16.7, 0, 33.3, 0, 0, 2949.9]);
+  assert.deepEqual([shared.zeroIntervals, shared.negativeIntervals, shared.invalid], [3, 0, []]);
+  assert.deepEqual(shared.intervalMs, { n: 6, p50: 0, p95: 2949.9, max: 2949.9 });
+  // Every callback is a produced frame, whatever its timestamp: six intervals over the three-second window.
+  assert.equal(HeavySummary.rates(shared, interval(30, 3000)).producedFramesPerSecond, 2);
+  const backwards = read([16.7, -0.1, 16.7]);
+  assert.deepEqual([backwards.zeroIntervals, backwards.negativeIntervals, backwards.invalid], [0, 1, ['frame-time-went-backwards']]);
+});
+
+test('a record that cannot be read is kept as bounded text beside the failure', () => {
+  const broken = fixture(record({ name: 'layers' }), record({ intervalsMs: [1000, null, 1000] }));
+  assert.deepEqual(HeavySummary.raw(broken, 'canvas'), { text: JSON.stringify([record({ intervalsMs: [1000, null, 1000] })]), truncated: false });
+  // Without a run of that name the whole reply is kept; nothing readable is kept as its own text.
+  assert.deepEqual(HeavySummary.raw(broken, 'scroll'), { text: JSON.stringify(broken), truncated: false });
+  assert.deepEqual([HeavySummary.raw(undefined, 'canvas').text, HeavySummary.raw(null, 'canvas').text, HeavySummary.raw('x', 'canvas').text], ['undefined', 'null', '"x"']);
+  const huge = HeavySummary.raw(fixture(record({ intervalsMs: Array(20000).fill(16.7) })), 'canvas');
+  assert.deepEqual([huge.text.length, huge.truncated], [HeavySummary.RAW_LIMIT, true]);
+
+  const failed: HeavyPhase = { name: 'canvas', key: 'j', scope: '' };
+  assert.throws(() => HeavyWorkloads.producer(failed, broken), /Malformed heavy frame intervals: canvas/);
+  assert.equal(failed.producer, undefined);
+  assert.deepEqual(failed.producerRaw, HeavySummary.raw(broken, 'canvas'));
+  const read: HeavyPhase = { name: 'canvas', key: 'j', scope: '' };
+  assert.deepEqual(HeavyWorkloads.producer(read, fixture(record({ intervalsMs: [1000, 0, 2000] }))).zeroIntervals, 1);
+  assert.equal(read.producer?.frames, 4); assert.equal(read.producerRaw, undefined);
 });
 
 test('producer validity names why a sample cannot be compared', () => {
   const invalid = (extra: object) => HeavySummary.producer(HeavySummary.run(fixture(record(extra)), 'canvas')).invalid;
   assert.deepEqual(HeavySummary.producer(HeavySummary.run(fixture(record()), 'canvas')), { frames: 4, windowMs: 3000, prepareMs: 12,
-    intervalMs: { n: 3, p50: 1000, p95: 1000, max: 1000 }, intervalsDropped: 0, hiddenFrames: 0, visibilityChanges: 0, scroll: null, invalid: [] });
+    intervalMs: { n: 3, p50: 1000, p95: 1000, max: 1000 }, intervalsDropped: 0, zeroIntervals: 0, negativeIntervals: 0, hiddenFrames: 0,
+    visibilityChanges: 0, scroll: null, invalid: [] });
   assert.deepEqual(invalid({ end: 'deadline' }), ['ended-by-deadline']);
   assert.deepEqual(invalid({ end: 'error' }), ['ended-by-error']);
   assert.deepEqual(invalid({ hiddenFrames: 1 }), ['producer-hidden']);

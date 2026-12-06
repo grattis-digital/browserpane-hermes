@@ -5,13 +5,13 @@ import { ViewerPipelineMetrics } from '../viewer-pipeline-metrics.ts';
 import { ViewerInputProbe } from '../viewer-input-probe.ts';
 import { PilotTab } from './single-tab.ts';
 import { BatchCadence } from './batch-cadence.ts';
-import { HeavySummary, type HeavyDelivery, type HeavyProducer, type HeavyRates } from './heavy-summary.ts';
+import { HeavySummary, type HeavyDelivery, type HeavyProducer, type HeavyRates, type HeavyRaw } from './heavy-summary.ts';
 
 type WorkloadRpc = { call(op: 'sample' | 'inspect' | 'pixels'): Promise<unknown> };
 type HeavyOwner = { readonly token: string; readonly tabState: unknown };
 // Filled in as the workload proceeds, so a failed workload keeps what it had recorded.
 export type HeavyPhase = { name: string; key: string; before?: FixtureState; after?: FixtureState; resources?: ResourceDelta;
-  pipeline?: ReturnType<ViewerPipelineMetrics['observe']>; cadence?: unknown; producer?: HeavyProducer; delivery?: HeavyDelivery;
+  pipeline?: ReturnType<ViewerPipelineMetrics['observe']>; cadence?: unknown; producer?: HeavyProducer; producerRaw?: HeavyRaw; delivery?: HeavyDelivery;
   rates?: HeavyRates; oracle?: OracleMatch; staticFrameRestored?: boolean; scope: string };
 
 // Finite workloads that are expensive for a software renderer, started by real viewer keys on the one synthetic tab.
@@ -34,6 +34,12 @@ export class HeavyWorkloads {
     assert(Number.isInteger(step) && step >= 0 && step < HeavyWorkloads.WHEEL_STEPS);
     // The index is always within the eight entries.
     return [60, 120, 30, 90, 60, 150, 30, 60][step % 8]! * (Math.floor(step / 25) % 3 === 2 ? -1 : 1);
+  }
+
+  // Reads the page's record into the phase. A record that cannot be read is kept as bounded text, so the failure can be diagnosed.
+  static producer(phase: HeavyPhase, heavy: unknown): HeavyProducer {
+    try { return phase.producer = HeavySummary.producer(HeavySummary.run(heavy, phase.name)); }
+    catch (error) { phase.producerRaw = HeavySummary.raw(heavy, phase.name); throw error; }
   }
 
   static async run(page: Page, rpc: WorkloadRpc, owner: HeavyOwner, output: HeavyPhase[] = []): Promise<HeavyPhase[]> {
@@ -77,10 +83,10 @@ export class HeavyWorkloads {
       const after = RenderOracle.fixture(await rpc.call('inspect'));
       phase.after = after;
       PilotTab.assertSame(owner.tabState, after.tabState);
-      phase.producer = HeavySummary.producer(HeavySummary.run(after.heavy, name));
+      const producer = HeavyWorkloads.producer(phase, after.heavy);
       phase.delivery = HeavySummary.delivery(phase.cadence);
-      assert.deepEqual([...phase.producer.invalid, ...phase.delivery.invalid], [], name + ' workload is not a valid sample');
-      phase.rates = HeavySummary.rates(phase.producer, phase.pipeline);
+      assert.deepEqual([...producer.invalid, ...phase.delivery.invalid], [], name + ' workload is not a valid sample');
+      phase.rates = HeavySummary.rates(producer, phase.pipeline);
       assert(after.scrollY === initial.scrollY && after.sequence === initial.sequence && after.trusted === initial.trusted,
         name + ' workload changed the static fixture state');
       phase.oracle = await RenderOracle.checkpoint(page, rpc);
@@ -88,7 +94,7 @@ export class HeavyWorkloads {
       phase.staticFrameRestored = phase.oracle.sha256 === settled;
       if (!phase.staticFrameRestored) changed.push(name);
       settled = phase.oracle.sha256;
-      console.log(JSON.stringify({ stage: 'heavy-workload', name, rates: phase.rates, producer: { ...phase.producer, scroll: undefined },
+      console.log(JSON.stringify({ stage: 'heavy-workload', name, rates: phase.rates, producer: { ...producer, scroll: undefined },
         resources: phase.resources, staticFrameRestored: phase.staticFrameRestored }));
     }
     assert.deepEqual(changed, [], 'Heavy workloads did not return to the previous static frame');
