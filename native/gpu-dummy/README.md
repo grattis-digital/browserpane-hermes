@@ -117,6 +117,13 @@ probes need a V3D render node, and **their Rust builds have not been run on
 hardware**. Pi results recorded in this repository were produced by the C
 predecessors and must be repeated before relying on the ported probes.
 
+`bpane-gpu-stall-check` is not a probe of the display: it reads the V3D
+driver's `gpu_stats` counters from sysfs without opening the device and reports
+a job queue that stopped completing work (`clients/src/gpu_stats.rs`, with the
+verdict as a pure function over parsed readings). The live display's start
+script uses it to stay parked on such a device; see
+[stalled device](../../docs/GPU_LIVE_TEST.md#stalled-gpu-device).
+
 From the repository root:
 
 ```sh

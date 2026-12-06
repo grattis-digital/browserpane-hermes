@@ -17,6 +17,7 @@ pub mod egl;
 mod ffi;
 pub mod gles;
 mod gles_compute;
+pub mod gpu_stats;
 pub mod lease;
 pub mod lease_wire;
 pub mod painter;

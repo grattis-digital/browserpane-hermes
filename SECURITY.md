@@ -108,3 +108,6 @@ enable global tracing or change the host scheduler. See [audit scope](docs/GPU_S
 Experimental live capture recovery adds a same-UID, mode-0600 health socket in
 the private X11 volume, without new network listeners or privileges. Deploy its
 browser/display health changes together; see [recovery limits](docs/GPU_LIVE_TEST.md#capture-failure-recovery).
+The display additionally reads the driver's world-readable device-wide job
+counters in sysfs to avoid opening a GPU that stopped completing work; it adds
+no device, privilege or listener. See [stalled device](docs/SECURITY.md).

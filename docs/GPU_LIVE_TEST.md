@@ -88,6 +88,49 @@ events that the video worker's round trips moved into the X client queue; idle
 polling is unchanged. These paths ran only against software fixtures and socket
 pairs, not on Pi/V3D hardware.
 
+### Stalled GPU device
+
+The recovery above assumes the device still executes jobs. One observed failure
+does not: on a Raspberry Pi 4 a binner and a render job timed out together, the
+kernel's two timeout handlers blocked each other in the reset path, and from
+then on no job of any client completed. Chromium's GPU process then exits at
+start-up and the display cannot initialise, so the old behaviour was an endless
+restart loop. Weeks later the kernel still held about 740 MB of device buffers
+with no client left to free them. Only a host reboot ends that state.
+
+`bpane-gpu-stall-check` recognises it without opening the device. It resolves
+`/dev/bpane-render` to the kernel's `gpu_stats` attribute in sysfs and reads it
+four times over three seconds. A queue is stalled when its completed-job count
+stays the same while its busy time advances with the kernel's own clock for the
+whole window: a job that occupies the queue and never finishes. It prints one
+line and exits with status 0 (`BPANE_GPU_DEVICE_OK`, or
+`BPANE_GPU_DEVICE_STATS_UNAVAILABLE` when the attribute is missing or
+unreadable, which is no evidence and never treated as a stall) or status 3
+(`BPANE_GPU_DEVICE_STALLED queues=…`).
+
+The display start script runs the check before Xorg, the first device client.
+While the device is stalled it starts nothing, logs the verdict on the first
+round and then every ten minutes, and checks again every 30 seconds; the
+container stays up and unhealthy, so Compose does not start the browser against
+it. A running display repeats the check in a loop of its own and closes after
+two consecutive stalled observations, about fifteen seconds, then parks at the
+next start. The browser container loses its display and keeps restarting
+without a GPU client. There is no automatic change to CPU rendering.
+
+The verdict is deliberately narrow. It needs a kernel that publishes
+`gpu_stats`, and it cannot see a device that is slow, lost its context or
+recovered through a successful reset. One job that legitimately runs for the
+whole window is also reported; the repeated check lets the display start once
+it completes.
+
+Evidence: the verdict is unit-tested against readings recorded from that Pi,
+and the parking and running-display loops against a scripted checker. On the Pi
+itself, still in the stalled state, the check reported `queues=bin,render` from
+inside an unprivileged container, and the display image parked for a 40-second
+observation with no Xorg process, no restart, an unhealthy status and an
+unchanged kernel buffer count. That is one device and one fault. A running
+display closing after its device stalls has not been observed on hardware.
+
 ## Optional Pi 4 hardware video regions
 
 `compose.gpu-video.yaml` adds video to this experimental GPU pipeline. It is

@@ -99,3 +99,48 @@ test('display readiness drains large xdpyinfo output under pipefail', () => {
   assert.throws(() => execFileSync('bash', ['-c', fixture('BPANE-GPU-LEASE').replace('grep BPANE-GPU-LEASE >/dev/null', 'grep -q BPANE-GPU-LEASE')],
     { timeout: 5000 }), error => status(error) !== 0);
 });
+// Runs fragments of the real start script against a scripted checker: `statuses` are the
+// exit statuses of its successive calls, and every `sleep` is counted instead of waited.
+const stallFixture = (statuses: readonly number[], body: string) => `set -euo pipefail
+  sleeps=0; log=$(mktemp); trap 'rm -f "$log"' EXIT
+  # The script calls the checker in a command substitution, so count calls in a file.
+  count() { calls=$(($(wc -l < "$log"))); }
+  bpane-gpu-stall-check() {
+    local list=(${statuses.join(' ')}) status
+    count; status=\${list[calls]:-0}; echo call >> "$log"
+    echo "verdict-$status"; return "$status"
+  }
+  ${body}`;
+test('a stalled GPU device parks the display before anything opens it, and is re-checked', () => {
+  const source = readFileSync('runtime/gpu-dummy-start.sh', 'utf8');
+  const gate = source.match(/(device_stalled\(\) \{[\s\S]+?\n)rm -f \/tmp\/\.X99-lock/)?.[1];
+  assert(gate, 'Test must exercise the actual start-up gate');
+  assert(source.indexOf(gate) < source.indexOf('/usr/lib/xorg/Xorg'), 'The gate must precede the first device client');
+  const run = (statuses: readonly number[], tail: string) => execFileSync('bash', ['-c', stallFixture(statuses,
+    `sleep() { sleeps=$((sleeps + 1)); }\n${gate}\n${tail}`)], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const started = 'count; echo "started calls=$calls sleeps=$sleeps"';
+  assert.equal(run([0], started), 'started calls=1 sleeps=0\n');
+  // Stalled for three checks, then clear: parked for exactly those rounds.
+  assert.equal(run([3, 3, 3, 0], started), 'started calls=4 sleeps=3\n');
+  // A failing, misused or absent checker is "no evidence", never a reason to park.
+  for (const other of [1, 64, 127]) assert.equal(run([other], started), 'started calls=1 sleeps=0\n');
+  // 25 parked rounds announce the state twice (rounds 0 and 20), not every 30 seconds.
+  const parked = execFileSync('bash', ['-c', `exec 2>&1\n${stallFixture(Array<number>(25).fill(3),
+    `sleep() { sleeps=$((sleeps + 1)); }\n${gate}`)}`], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(parked.match(/Reboot the host to recover/g)?.length, 2);
+  assert.equal(parked.match(/^verdict-3$/gm)?.length, 2);
+});
+test('a running display closes only after two consecutive stall observations', () => {
+  const source = readFileSync('runtime/gpu-dummy-start.sh', 'utf8');
+  const stalled = source.match(/device_stalled\(\) \{[\s\S]+?\n\}\n/)?.[0];
+  const watch = source.match(/watch_device\(\) \{[\s\S]+?\n\}\n/)?.[0];
+  assert(stalled && watch, 'Test must exercise the actual device loop');
+  assert.match(source, /wait -n "\$display_pid" "\$encoder_pid" "\$watch_pid" "\$device_watch_pid"/);
+  const run = (statuses: readonly number[]) => execFileSync('bash', ['-c', stallFixture(statuses,
+    `sleep() { sleeps=$((sleeps + 1)); [ "$sleeps" -le ${statuses.length} ]; }
+    ${stalled}${watch}
+    status=0; watch_device 2>/dev/null || status=$?; count; echo "status=$status calls=$calls"`)],
+    { encoding: 'utf8', timeout: 5000 });
+  assert.equal(run([0, 3, 0, 3, 0]), 'status=0 calls=5\n');
+  assert.equal(run([0, 3, 3, 0, 0]), 'status=1 calls=3\n');
+});

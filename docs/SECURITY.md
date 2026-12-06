@@ -15,6 +15,14 @@ policy; the browser's display-generation watchdog restarts its session. This is
 recovery, not isolation from shared-kernel GPU faults or a guarantee that unsaved
 in-memory page state survives. See [recovery limits](GPU_LIVE_TEST.md#capture-failure-recovery).
 
+The display also reads the V3D driver's world-readable `gpu_stats` attribute in
+sysfs, found through the already mapped render node's device number, to notice
+a device whose job queues stopped completing work. This is a read of kernel
+counters only: no device is opened, nothing is written, and no mapping,
+privilege, listener or mount is added. The counters describe every client of
+the shared GPU, so the display learns that other workloads exist, not what they
+draw. See [stalled device](GPU_LIVE_TEST.md#stalled-gpu-device).
+
 The optional `compose.gpu-video.yaml` extends the trusted display service's
 kernel-driver surface with one explicitly selected `bcm2835-codec-encode` node.
 Do not map all `/dev/video*`, DMA heaps or `/dev` wholesale. The service remains

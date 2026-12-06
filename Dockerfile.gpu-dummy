@@ -76,7 +76,8 @@ WORKDIR /build
 COPY --from=client-build /clients/gpu-dummy/clients/target/release/probe \
      /clients/gpu-dummy/clients/target/release/egl-probe \
      /clients/gpu-dummy/clients/target/release/lease-probe \
-     /clients/gpu-dummy/clients/target/release/compare-probe /build/
+     /clients/gpu-dummy/clients/target/release/compare-probe \
+     /clients/gpu-dummy/clients/target/release/gpu-stall-check /build/
 
 # Dependency-independent policy used by the default-off Chromium source patch.
 # This never checks out, builds or launches Chromium, and needs no GPU/display.
@@ -111,7 +112,12 @@ COPY --from=abi-build /build/probe /usr/local/bin/bpane-display-probe
 COPY --from=abi-build /build/egl-probe /usr/local/bin/bpane-egl-probe
 COPY --from=abi-build /build/lease-probe /usr/local/bin/bpane-lease-probe
 COPY --from=abi-build /build/compare-probe /usr/local/bin/bpane-compare-probe
+COPY --from=abi-build /build/gpu-stall-check /usr/local/bin/bpane-gpu-stall-check
 RUN bpane-egl-probe --check-runtime
+# No V3D counters exist at build time: "no evidence" must stay a success, and a
+# malformed invocation must not be mistaken for either verdict.
+RUN bpane-gpu-stall-check --device /dev/null | grep -q '^BPANE_GPU_DEVICE_STATS_UNAVAILABLE ' \
+    && { bpane-gpu-stall-check --window-ms 1 2>/dev/null; test "$?" -eq 64; }
 
 FROM runtime-base AS asan-test-display
 USER root

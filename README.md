@@ -370,6 +370,14 @@ generation: a failed worker triggers display/session recovery. This can lose
 unsaved page state and does not guarantee recovery from a wedged kernel.
 See [capture recovery](docs/GPU_LIVE_TEST.md#capture-failure-recovery).
 
+A V3D device whose kernel job queues have stopped completing work is a different
+case: restarting containers cannot repair it, and every new client pins more
+device memory. The display recognises this state from the kernel's read-only
+counters, logs `BPANE_GPU_DEVICE_STALLED`, and stays parked and unhealthy
+instead of opening the device or restarting in a loop. Reboot the host, or
+return to CPU mode as below until you can. See
+[stalled device](docs/GPU_LIVE_TEST.md#stalled-gpu-device).
+
 To return to the baseline, finish agent work and stop the GPU pair with the
 same override set used to start it; then recreate the base browser:
 

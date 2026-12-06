@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — GPU mode stability and performance lab
+
+Experimental work on the opt-in custom Xorg/Vulkan mode. The default CPU mode
+is unchanged.
+
+- Display: a V3D device whose kernel job queues stopped completing work is
+  recognised from the driver's read-only `gpu_stats` counters before anything
+  opens it. The display then stays parked and unhealthy instead of restarting
+  in a loop, and a running display closes after two consecutive observations.
+  The verdict and the parked start were checked on one Raspberry Pi 4 in that
+  state; see `docs/GPU_LIVE_TEST.md`.
+
 ## Unreleased — protocol hardening
 
 Review of the migrated tree for defects and of the wire path against common
