@@ -25,6 +25,25 @@ advance either cache; cache misses, reconnects and geometry changes request an
 independent snapshot. A five-second missing ACK releases leases and parks capture
 until refresh. Disconnect closes the worker connection and releases its GPU state.
 
+A wake-up whose frame equals the acknowledged one produces no packet. The
+worker still compares the frames, then drops its pending state and returns the
+lease instead of sending an empty batch and holding the next change back until
+that batch is acknowledged. This applies only to a difference with no fill,
+cache reference, encoded tile or scroll and with the acknowledged video region;
+a refresh or a video-region change is always sent and acknowledged. Packet
+serials therefore have gaps, which host and viewer accept. A producer that
+reports damage without changing pixels is now compared at the capture spacing
+rather than at the acknowledgement rate; the `unchanged` counter below shows
+how often that happens.
+
+About once a minute while frames flow, and at the end of a session, the worker
+logs one `GPU tail stats:` line: packets sent, unchanged frames, bytes, and for
+the spans wait (change noticed to capture), acquire, encode, write and ack the
+count, mean, maximum and a bucketed distribution in milliseconds. These are
+wall-clock spans of the tile thread, including scheduling and the wait for the
+GPU. They are not shader time, viewer latency or a frame rate. Both behaviours
+are unit-tested and pass the software fixtures; neither has run on V3D.
+
 ## Setup and limitations
 
 Build the current paired application from the pinned source plus all patches,

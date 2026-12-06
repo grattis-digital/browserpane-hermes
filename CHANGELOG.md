@@ -11,6 +11,14 @@ is unchanged.
   in a loop, and a running display closes after two consecutive observations.
   The verdict and the parked start were checked on one Raspberry Pi 4 in that
   state; see `docs/GPU_LIVE_TEST.md`.
+- Vulkan worker: a frame equal to the acknowledged one is no longer sent as an
+  empty batch that the next change had to wait behind; the worker logs
+  per-interval timing spans; shader loops whose length comes from GPU memory
+  are bounded. Software fixtures only, not yet run on V3D.
+- Render pilot: allow-listed Chromium raster settings, CPU weight and
+  `RLIMIT_NICE` can be selected for matched A/B runs.
+- `docs/BPH_00009_GPU_LAB_PLAN.md` records the evaluated designs and the
+  ordered experiments.
 
 ## Unreleased — protocol hardening
 

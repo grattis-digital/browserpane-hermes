@@ -10,7 +10,7 @@ void main() {
     barrier();
     for (uint i=lane;i<512u;i+=256u) {
         scan[i]=i<tiles()?frame_size(i):0u;
-        if (i<tiles()) atomicAdd(counts[work[i].x],1u);
+        if (i<tiles()) atomicAdd(counts[min(work[i].x,3u)],1u);
     }
     barrier();
     for (uint step=1u;step<512u;step*=2u) {

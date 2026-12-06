@@ -51,7 +51,7 @@ impl Live<'_> {
             || self.video_width != width
             || self.video_height != height;
         if changed {
-            self.dirty = true;
+            self.mark_dirty();
             self.video_stop();
         }
         (self.desired_video, self.video_width, self.video_height) = (rect, width, height);

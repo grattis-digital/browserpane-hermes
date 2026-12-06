@@ -131,6 +131,12 @@ behavior and error propagation against a fake wait under a five-second limit;
 a stopped worker, idle progress, a receiver that closes mid-packet or with
 output unread, health replies, stale sockets) under a fifteen-second limit.
 
+The tail shaders take the length of an encoded tile from GPU memory that an
+earlier stage wrote. `frame_size` clamps it to the largest encodable tile
+(16,406 bytes) and the scan stage clamps the tile mode, so no content of that
+memory can turn a dispatch into a long-running job. For valid state the output
+is unchanged, which the software fixture's byte and pixel checks cover.
+
 Only the llvmpipe (`--software`) paths, the supervision code and the argument
 and exit-status handling run in this build. **The Rust port has not been run on
 a Raspberry Pi**: V3DV device selection, DMA-BUF lease import, producer-fence

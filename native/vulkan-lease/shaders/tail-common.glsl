@@ -25,7 +25,11 @@ uvec2 origin(uint tile) { return uvec2(tile%columns(),tile/columns())*64u; }
 uvec2 extent(uint tile) { return min(uvec2(64),uvec2(p.width,p.height)-origin(tile)); }
 uint pixel(vec4 value) { return packUnorm4x8(vec4(value.rgb,1)); }
 uint mix32(uint v) { v^=v>>16; v*=0x7feb352du; v^=v>>15; v*=0x846ca68bu; return v^(v>>16); }
+// One tile encodes to at most 256 lanes of 64 bytes plus its 22-byte QOI frame.
+// The loops that walk an encoded tile take their length from GPU memory; this
+// bound keeps every such loop short whatever that memory holds.
+const uint MAX_QOI_BYTES=16406u;
 uint frame_size(uint tile) {
     uint mode=work[tile].x;
-    return mode==0u?0u:mode==1u?14u:mode==2u?18u:22u+work[tile].w;
+    return mode==0u?0u:mode==1u?14u:mode==2u?18u:22u+min(work[tile].w,MAX_QOI_BYTES);
 }

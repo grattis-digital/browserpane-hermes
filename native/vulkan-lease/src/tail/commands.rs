@@ -150,6 +150,7 @@ impl Tail {
     fn begin_packet(&mut self, retained: bool, (w, h): (u32, u32), flags: u32) -> TailParams {
         let valid = self.valid && retained && self.width == w && self.height == h;
         (self.width, self.height) = (w, h);
+        self.pending_refresh = !valid;
         self.serial += 1;
         self.pending_bank = 1 - self.bank;
         let none = VideoRect::default();

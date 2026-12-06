@@ -74,6 +74,8 @@ pub struct Tail {
     height: u32,
     pending_bank: u32,
     pending: bool,
+    /// The pending packet is a full refresh, not a difference.
+    pending_refresh: bool,
     valid: bool,
     /// Video region excluded from lossless tiles when flag 16 is set.
     pub video: VideoRect,
@@ -144,6 +146,7 @@ impl Tail {
             height: 0,
             pending_bank: 0,
             pending: false,
+            pending_refresh: false,
             valid: false,
             video: VideoRect::default(),
             acked_video: VideoRect::default(),
@@ -219,6 +222,17 @@ impl Tail {
     /// Whether a packet awaits its ACK.
     pub fn pending(&self) -> bool {
         self.pending
+    }
+
+    /// Whether the pending `packet` would change nothing at the receiver: it
+    /// is a difference with no fill, cache reference, encoded tile or scroll,
+    /// and it keeps the acknowledged video region. Such a packet can be
+    /// dropped with `reject(false)`; the acknowledged state already matches.
+    pub fn unchanged(&self, packet: &TailPacket) -> bool {
+        self.pending
+            && !self.pending_refresh
+            && self.pending_video == self.acked_video
+            && (packet.fills, packet.refs, packet.qoi, packet.scroll) == (0, 0, 0, 0)
     }
 
     /// Serial of the last acknowledged packet.

@@ -103,11 +103,14 @@ impl<'p> Live<'p> {
             current: LiveImage::default(),
             epoch,
             dirty: true,
+            dirty_at: now_ms(),
             parked: false,
             sent_at: 0.0,
             captured_at: 0.0,
             frames: 0,
+            unchanged: 0,
             resets: 0,
+            stats: super::stats::LiveStats::default(),
             shared,
             worker,
             desired_video: VideoRect::default(),
@@ -123,8 +126,17 @@ impl<'p> Live<'p> {
     fn event(&mut self, code: u8) {
         require!(code != 0);
         if code == self.damage.event_code() {
-            self.dirty = true;
+            self.mark_dirty();
         }
+    }
+
+    /// Notes a change to capture; the first one since the last capture
+    /// starts the clock for how long it waits.
+    pub(super) fn mark_dirty(&mut self) {
+        if !self.dirty {
+            self.dirty_at = now_ms();
+        }
+        self.dirty = true;
     }
 
     /// Drains X events from the socket and libxcb's queue.
@@ -161,7 +173,10 @@ impl<'p> Live<'p> {
         }
         if self.active_video.w != 0 && (video.failed || now - self.video_hint_at > HINT_LIFETIME_MS)
         {
-            self.dirty = true;
+            self.mark_dirty();
+        }
+        if self.stats.due(now) {
+            eprintln!("{}", self.stats.report(now));
         }
         if self.tail.pending() && now - self.sent_at > ACK_TIMEOUT_MS {
             // No receiver: release leases and park until an explicit join/reset.
@@ -209,11 +224,13 @@ pub fn live_main(pipeline: &mut Pipeline, heartbeat: Option<BorrowedFd<'_>>) -> 
     }
     live.reset();
     let video = live.video_join();
+    eprintln!("{}", live.stats.report(now_ms()));
     let Live {
         tail,
         x,
         damage,
         frames,
+        unchanged,
         resets,
         ..
     } = live;
@@ -221,7 +238,7 @@ pub fn live_main(pipeline: &mut Pipeline, heartbeat: Option<BorrowedFd<'_>>) -> 
     damage.destroy(x.xcb());
     drop(x);
     eprintln!(
-        "GPU tail stopped: frames={frames} resets={resets} videoFrames={} videoBytes={}",
+        "GPU tail stopped: frames={frames} unchanged={unchanged} resets={resets} videoFrames={} videoBytes={}",
         video.frames, video.bytes
     );
     0

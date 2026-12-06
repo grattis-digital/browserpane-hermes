@@ -6,6 +6,7 @@ mod io;
 mod listener;
 mod main;
 mod state;
+mod stats;
 mod video;
 mod video_worker;
 pub mod watch;
@@ -89,11 +90,15 @@ pub(crate) struct Live<'p> {
     current: LiveImage,
     epoch: u64,
     dirty: bool,
+    /// When the oldest change not yet captured was noticed.
+    dirty_at: f64,
     parked: bool,
     sent_at: f64,
     captured_at: f64,
     frames: u32,
+    unchanged: u32,
     resets: u32,
+    stats: stats::LiveStats,
     shared: Arc<VideoShared>,
     worker: Option<JoinHandle<VideoStats>>,
     desired_video: VideoRect,

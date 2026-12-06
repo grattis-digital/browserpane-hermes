@@ -276,6 +276,9 @@ impl Run {
         };
         let packet = tail.encode(source.pipeline, previous, &mut current.image, (w, h), flags);
         require!(!tail.ack(packet.serial.wrapping_sub(1)) && tail.pending());
+        // These steps use no video region, so a packet changes nothing exactly
+        // when the GPU emitted the ten-byte end marker and nothing else.
+        require!(tail.unchanged(&packet) == (packet.size == 10));
         if action == Action::Drop {
             tail.reject(false);
             source.release(&mut current);

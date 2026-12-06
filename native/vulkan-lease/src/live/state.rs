@@ -39,7 +39,7 @@ impl Live<'_> {
         );
         self.release(&mut current);
         self.release(&mut acknowledged);
-        self.dirty = true;
+        self.mark_dirty();
         self.parked = false;
         self.resets += 1;
     }
@@ -74,6 +74,7 @@ impl Live<'_> {
             return true;
         }
         require!(self.tail.ack(serial));
+        self.stats.ack.add(now_ms() - self.sent_at);
         let mut acknowledged = std::mem::take(&mut self.acknowledged);
         self.release(&mut acknowledged);
         self.acknowledged = std::mem::take(&mut self.current);
@@ -88,6 +89,7 @@ impl Live<'_> {
     pub(super) fn capture(&mut self) -> Result<(), Disconnected> {
         require!(!self.tail.pending() && !self.current.image.is_held());
         self.captured_at = now_ms();
+        self.stats.wait.add(self.captured_at - self.dirty_at);
         // Acknowledge XDamage before acquisition; later changes remain pending.
         self.damage.subtract_all(self.x.xcb());
         // A failed flush surfaces as a connection error in the main loop.
@@ -116,9 +118,23 @@ impl Live<'_> {
         } else {
             Previous::None
         };
+        let acquired = now_ms();
         let packet = self
             .tail
             .encode(self.pipeline, previous, &mut self.current.image, (w, h), 16);
+        let encoded = now_ms();
+        self.stats.acquire.add(acquired - self.captured_at);
+        self.stats.encode.add(encoded - acquired);
+        if self.tail.unchanged(&packet) {
+            // Nothing for the receiver to apply, so nothing to acknowledge: a
+            // packet here would hold the next real change back for a round trip.
+            self.tail.reject(false);
+            let mut current = std::mem::take(&mut self.current);
+            self.release(&mut current);
+            self.unchanged += 1;
+            self.stats.unchanged += 1;
+            return Ok(());
+        }
         {
             let _output = locked(&self.shared.output);
             live_begin(self.epoch, packet.serial)?;
@@ -127,6 +143,9 @@ impl Live<'_> {
             live_write(self.tail.packet_bytes(&packet))?;
         }
         self.sent_at = now_ms();
+        self.stats.write.add(self.sent_at - encoded);
+        self.stats.sent += 1;
+        self.stats.bytes += u64::from(packet.size);
         self.frames += 1;
         Ok(())
     }
