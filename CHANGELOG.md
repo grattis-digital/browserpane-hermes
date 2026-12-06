@@ -61,17 +61,18 @@ is unchanged.
   from a valid acknowledged frame. Byte-identical to the default on software
   Vulkan; not yet run or timed on V3D, and not the default.
 - Vulkan worker and viewer (patch 0039): `BPANE_GPU_ACK_WINDOW=2` on the
-  display service, off by default, lets the worker encode
-  and send one tile batch while the previous one is unacknowledged, instead of
-  waiting out the viewer's round trip first. The newer batch is encoded against
-  the unconfirmed one; any rejection, reset, out-of-order acknowledgement or
-  timeout drops both, and the next batch is a full refresh. Batches with a video
-  region still wait, and a second batch is only sent where both fit the
-  gateway's queue for one viewer, which excludes 1920×1080. The viewer now
-  acknowledges each batch by its own completion. Packet bytes are unchanged;
-  with the default the worker behaves as before. Unit tests and a software
-  evidence run (`--tail-window`) only: not run on V3D or against a browser
-  viewer, and no speed is claimed. See `docs/GPU_LIVE_TEST.md`.
+  display service, off by default (`ackWindow` in the render pilot), lets the
+  worker encode and send one tile batch while the previous one is
+  unacknowledged, instead of waiting out the viewer's round trip first. The
+  newer batch is encoded against the unconfirmed one; any rejection, reset,
+  out-of-order acknowledgement or timeout drops both, and the next batch is a
+  full refresh. Batches with a video region still wait, and a second batch is
+  only sent where both fit the gateway's queue for one viewer, which excludes
+  1920×1080. The viewer now acknowledges each batch by its own completion.
+  Packet bytes are unchanged; with the default the worker behaves as before.
+  Unit tests and a software evidence run (`--tail-window`) only: not run on
+  V3D or against a browser viewer, and no speed is claimed. See
+  `docs/GPU_LIVE_TEST.md`.
 - Optional `vulkan-v3dv-statistics` build target: the instruction and thread
   counts Mesa's V3D compiler reports for the tail programs, on Mesa's no-op
   DRM shim. Compile statistics without hardware, not timings.

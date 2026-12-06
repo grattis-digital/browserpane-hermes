@@ -87,7 +87,7 @@ classifier optimization. New diagnostic runs require a 0025-capable image and
 include damage admission reasons and current/previous/reused/inactive hash counts;
 see [the follow-up evidence](../../docs/DAMAGE_DIRECTED_ANALYSIS.md).
 
-Six further optional settings select a rendering experiment for a matched A/B;
+Seven further optional settings select a rendering experiment for a matched A/B;
 each is recorded in the owner record and the report. `chromiumFlags` is a list
 of at most eight flags from a fixed set: `--gpu-rasterization-msaa-sample-count`
 (0, 2, 4, 8), `--num-raster-threads` (1–4), `--default-tile-width`/`-height`
@@ -114,6 +114,12 @@ Chromium without `--disable-gpu-vsync`, `paced` also sets
 `keepWarmMs` (0 default, at most 60000, `gpu-tail` only) sets
 `BPANE_GPU_KEEP_WARM_MS` on the display; see
 [keeping the GPU awake](../../docs/GPU_LIVE_TEST.md#keeping-the-gpu-awake-between-inputs).
+`ackWindow` (1 default, or 2, `gpu-tail` only) sets `BPANE_GPU_ACK_WINDOW` on
+the display: with 2 the worker may encode and send one tile batch while the
+previous one is unacknowledged, see
+[the acknowledgement window](../../docs/GPU_LIVE_TEST.md#acknowledgement-window).
+Both images must be built from a tree that has the setting; the browser image
+carries the viewer that acknowledges each batch separately.
 Change one setting per pair of runs and keep images and workload identical.
 
 `samplePauseMs` (local config only, 0 default, at most 2000) adds idle time

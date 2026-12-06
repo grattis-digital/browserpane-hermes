@@ -37,11 +37,11 @@ class OwnerTests(unittest.TestCase):
     def test_rendering_experiments_accept_only_qualified_flags_and_resources(self):
         self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60,
                                                     "presentPacing": "off", "presentHoldMs": 100, "tailVariant": "lean",
-                                                    "keepWarmMs": 0})
+                                                    "keepWarmMs": 0, "ackWindow": 1})
         chosen = {"chromiumFlags": ["--gpu-rasterization-msaa-sample-count=0", "--num-raster-threads=3",
                                     "--default-tile-width=512", "--default-tile-height=512", "--enable-zero-copy"],
                   "cpuShares": 1024, "niceLimit": True, "refreshHz": 60, "presentPacing": "off", "presentHoldMs": 100,
-                  "tailVariant": "lean", "keepWarmMs": 0}
+                  "tailVariant": "lean", "keepWarmMs": 0, "ackWindow": 1}
         self.assertEqual(RenderOwner.lab_from(chosen), chosen)
         for flags in (["--no-sandbox"], ["--disable-gpu-sandbox"], ["--use-angle=vulkan"], ["--disable-gpu-rasterization"],
                       ["--num-raster-threads=3 --no-sandbox"], ["--num-raster-threads=9"], ["--enable-zero-copy=1"],
@@ -142,6 +142,18 @@ class OwnerTests(unittest.TestCase):
         for config in ({"mode": "cpu", "keepWarmMs": 3000}, {"keepWarmMs": 3000}, {"mode": "gpu-tail", "keepWarmMs": -1},
                        {"mode": "gpu-tail", "keepWarmMs": 60001}, {"mode": "gpu-tail", "keepWarmMs": "3000"},
                        {"mode": "gpu-tail", "keepWarmMs": 3000.0}, {"mode": "gpu-tail", "keepWarmMs": True}):
+            with self.subTest(config=config), self.assertRaises(AssertionError):
+                RenderOwner.lab_from(config)
+
+    def test_ack_window_is_one_or_two_batches_of_the_gpu_display(self):
+        for window in (1, 2):
+            self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail", "ackWindow": window})["ackWindow"], window)
+        self.assertEqual(RenderOwner.lab_from({"mode": "cpu", "ackWindow": 1})["ackWindow"], 1)
+        self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail"})["ackWindow"], 1)
+        for config in ({"mode": "cpu", "ackWindow": 2}, {"ackWindow": 2}, {"mode": "gpu-tail", "ackWindow": 0},
+                       {"mode": "gpu-tail", "ackWindow": 3}, {"mode": "gpu-tail", "ackWindow": "2"},
+                       {"mode": "gpu-tail", "ackWindow": 2.0}, {"mode": "gpu-tail", "ackWindow": True},
+                       {"mode": "gpu-tail", "ackWindow": None}):
             with self.subTest(config=config), self.assertRaises(AssertionError):
                 RenderOwner.lab_from(config)
 

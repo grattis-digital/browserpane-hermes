@@ -133,6 +133,9 @@ test('the acknowledgement window is a display-only lab setting that defaults to 
   assert.match(worker, /var_os\("BPANE_GPU_ACK_WINDOW"\) \{\n\s+None => 1,\n\s+Some\(value\) => require_some!\(/);
   const flight = readFileSync('native/vulkan-lease/src/live/flight.rs', 'utf8');
   assert.match(flight, /match value \{\n\s+"1" => Some\(1\),\n\s+"2" => Some\(2\),\n\s+_ => None,\n\s+\}/);
+  // The pilot passes it to the display container only.
+  const owner = readFileSync('scripts/render-pilot/owner.py', 'utf8');
+  assert.equal(owner.match(/BPANE_GPU_ACK_WINDOW/g)?.length, 1);
 });
 test('hardware readiness rejects silent fallback, lost sandbox and GPU crashes', () => {
   const good = { auxAttributes: { glRenderer: 'ANGLE (Broadcom, V3D 4.2)', sandboxed: true, processCrashCount: 0 },
