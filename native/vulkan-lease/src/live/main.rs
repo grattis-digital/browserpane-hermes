@@ -10,6 +10,7 @@ use bpane_gpu_clients::xcb_damage::{DamageWatch, poll_event_code, queued_event_c
 
 use super::io::{errno, live_read};
 use super::video::{HINT_LIFETIME_MS, video_start};
+use super::warm::Warm;
 use super::watch::pulse;
 use super::{Live, LiveImage, VideoShared, locked};
 use crate::pipeline::Pipeline;
@@ -74,6 +75,14 @@ fn tail_variant() -> Variant {
         None => Variant::default(),
         Some(name) => require_some!(name.to_str().and_then(Variant::parse)),
     }
+}
+
+/// The window named by `BPANE_GPU_KEEP_WARM_MS`; off when unset. A value
+/// that is not a plain number of milliseconds is a configuration error.
+fn keep_warm() -> Warm {
+    let value = std::env::var_os("BPANE_GPU_KEEP_WARM_MS");
+    let text = value.as_ref().map(|value| value.to_str().unwrap_or("?"));
+    require_some!(Warm::parse(text))
 }
 
 /// Polls descriptors; an interrupted call counts as "nothing ready".
@@ -231,11 +240,19 @@ pub fn live_main(pipeline: &mut Pipeline, heartbeat: Option<BorrowedFd<'_>>) -> 
     let pipeline = &*pipeline;
     let mut live = Live::open(pipeline);
     eprintln!("GPU tail live: V3DV leases, bounded ACK pipeline, no CPU image capture");
+    let mut warm = keep_warm();
+    if warm.keep_ms() != 0.0 {
+        eprintln!("GPU tail keep-warm: {} ms after a capture", warm.keep_ms());
+    }
     loop {
         // Progress, not pixel changes: static screens and parked ACKs are healthy.
         require!(pulse(heartbeat, &mut last_pulse));
         if !live.turn() {
             break;
+        }
+        // Between turns nothing of this thread is in flight on the queue.
+        if warm.due(live.frames.wrapping_add(live.unchanged), now_ms()) {
+            pipeline.submit_empty();
         }
     }
     live.reset();
@@ -254,8 +271,8 @@ pub fn live_main(pipeline: &mut Pipeline, heartbeat: Option<BorrowedFd<'_>>) -> 
     damage.destroy(x.xcb());
     drop(x);
     eprintln!(
-        "GPU tail stopped: frames={frames} unchanged={unchanged} resets={resets} videoFrames={} videoBytes={}",
-        video.frames, video.bytes
+        "GPU tail stopped: frames={frames} unchanged={unchanged} resets={resets} videoFrames={} videoBytes={} warmJobs={}",
+        video.frames, video.bytes, warm.jobs
     );
     0
 }

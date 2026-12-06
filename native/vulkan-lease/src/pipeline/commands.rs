@@ -100,6 +100,15 @@ impl Pipeline {
         }
     }
 
+    /// Submits an empty command buffer and waits for it. The driver still
+    /// queues work to signal the fence, which is all a keep-warm needs.
+    pub fn submit_empty(&self) {
+        self.begin();
+        self.end();
+        self.submit(&[]);
+        vk_ok!(self.wait());
+    }
+
     /// Ends recording.
     pub fn end(&self) {
         // SAFETY: the command buffer is recording.

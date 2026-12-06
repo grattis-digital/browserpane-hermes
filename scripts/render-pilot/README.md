@@ -111,7 +111,16 @@ Chromium without `--disable-gpu-vsync`, `paced` also sets
 `tailVariant` (`base` default, `lean` or `split`, `gpu-tail` only) sets
 `BPANE_GPU_TAIL_VARIANT` on the display, selecting the worker's
 [stage list](../../native/vulkan-lease/README.md); the wire bytes do not change.
+`keepWarmMs` (0 default, at most 60000, `gpu-tail` only) sets
+`BPANE_GPU_KEEP_WARM_MS` on the display; see
+[keeping the GPU awake](../../docs/GPU_LIVE_TEST.md#keeping-the-gpu-awake-between-inputs).
 Change one setting per pair of runs and keep images and workload identical.
+
+`samplePauseMs` (local config only, 0 default, at most 2000) adds idle time
+before every latency input and is recorded in the report. The default inputs
+follow each other within about 50 ms, which keeps a GPU with runtime power
+management awake; a pause longer than its autosuspend delay measures an input
+that arrives at a suspended device instead.
 
 `nativeDamageTrace` is a separate default-false boolean. It replaces the normal
 latency phases with six finite CDP inputs on the token-checked synthetic page,

@@ -9,6 +9,7 @@ mod state;
 mod stats;
 mod video;
 mod video_worker;
+mod warm;
 pub mod watch;
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};

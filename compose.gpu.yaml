@@ -44,6 +44,9 @@ services:
       # Lab setting: the capture worker's stage list (base, lean or split); the
       # bytes it emits are the same for all of them.
       BPANE_GPU_TAIL_VARIANT: ${BPANE_GPU_TAIL_VARIANT:-base}
+      # Lab setting: milliseconds the capture worker keeps the GPU from
+      # suspending after a captured frame (0-60000). 0 changes nothing.
+      BPANE_GPU_KEEP_WARM_MS: ${BPANE_GPU_KEEP_WARM_MS:-0}
     restart: unless-stopped
     network_mode: none
     ipc: shareable

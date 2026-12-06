@@ -177,6 +177,46 @@ of one, see [native damage metadata](NATIVE_DAMAGE_METADATA.md); delivering the
 first present after a pause at once is meant for that case and is equally
 unmeasured there.
 
+## Keeping the GPU awake between inputs
+
+The Pi's V3D device uses runtime power management: the kernel suspends it a
+short time after its last job (100 ms on the device measured) and the next job
+waits for it to resume. The pilot's default inputs follow each other within
+about 50 ms and never see this. With `samplePauseMs: 300` in the pilot, so that
+every input arrives at a suspended device, one Pi 4 on a wired LAN gave these
+keyboard-to-pixel p50 values in milliseconds, 20 samples per phase, `lean`
+stages, one run per row unless two values are given:
+
+| | Sparse update | 32 px scroll | 64 px scroll |
+| --- | --- | --- | --- |
+| CPU mode, paused inputs | 33 | 55 | 55 |
+| GPU mode, inputs without pause | 38 | 56 | 66 |
+| GPU mode, paused inputs (two runs) | 54–55 | 73–74 | 83 |
+| The same with the kernel's autosuspend delay raised to 5 s | 39 | 57 | 65 |
+| The same with `BPANE_GPU_KEEP_WARM_MS=3000` and the kernel default | 36–38 | 58 | 66–68 |
+
+An input after a pause cost about 17 ms more in GPU mode and nothing more in
+CPU mode; keeping the device powered removes the difference.
+
+`BPANE_GPU_KEEP_WARM_MS` on the display service is an opt-in lab setting, off
+when unset or `0`, at most `60000`. For that many milliseconds after each
+captured frame the capture worker submits an empty command buffer whenever its
+loop has been idle for 30 ms, which keeps the device from suspending. The
+submissions read and write nothing. A value that is not a plain whole number
+in range stops the worker. The worker logs the setting at start and the number
+of submissions in its `GPU tail stopped:` line. The window only follows
+captured frames, so the first input after a longer silence still pays the
+resume once.
+
+The cost is that the GPU stays powered for the window after the last change;
+its effect on power draw and temperature has not been measured. The rule that
+decides when a submission is due is unit-tested. An operator who controls the
+host can instead raise
+`/sys/bus/platform/devices/<v3d device>/power/autosuspend_delay_ms`, which
+covers every GPU client and needs no worker setting; that is a host change
+outside this bundle and does not survive a reboot unless it is made
+persistent there.
+
 ## Setup and limitations
 
 Build the current paired application from the pinned source plus all patches,

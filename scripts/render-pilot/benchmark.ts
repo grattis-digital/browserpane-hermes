@@ -26,7 +26,7 @@ type Phase = TracedPhase & { name: string; warmup: InputSample[]; samples: Input
   pipeline?: PipelineObservation; inputBreakdown?: InputBreakdown; oracle?: OracleMatch;
   latency?: { n: number; p50: number | null | undefined; p95: number | null | undefined; max: number | null | undefined } };
 type Report = { date: string; phases: Phase[]; passed: boolean; scope: string; accounting: string;
-  owner?: unknown; diagnosticOnly?: boolean; tabState?: unknown; remoteGpu?: Fields; remoteGpuAfter?: Fields;
+  owner?: unknown; samplePauseMs?: number; diagnosticOnly?: boolean; tabState?: unknown; remoteGpu?: Fields; remoteGpuAfter?: Fields;
   viewerVersion?: string; errors?: string[]; downloads?: string[]; geometry?: FixtureState; viewerRenderer?: unknown;
   coldOracle?: OracleMatch; controlRoundTripBefore?: RoundTrip; controlRoundTripAfter?: RoundTrip; stockWorkloads?: StockPhase[]; heavyWorkloads?: HeavyPhase[];
   idle?: { resources: ResourceDelta; pipeline: PipelineObservation }; nativeDamageTrace?: Fields; nativeDamageOracle?: OracleMatch;
@@ -47,9 +47,13 @@ const message = (error: unknown): string => error instanceof Error ? error.messa
 const config = fields(JSON.parse(await readFile(process.argv[2] ?? '', 'utf8')));
 assert.equal(config.allowLan, true);
 assert(integer(config.samples) && config.samples >= 3 && config.samples <= 40);
+// Optional idle time before every latency input, so a device that powers down between inputs shows it.
+const samplePauseMs = config.samplePauseMs ?? 0;
+assert(integer(samplePauseMs) && samplePauseMs >= 0 && samplePauseMs <= 2000, 'samplePauseMs must be a whole number from 0 to 2000');
 const report: Report = { date: new Date().toISOString(), phases: [], passed: false,
   scope: 'Synthetic keyboard-to-readable-viewer-pixel latency; actual damage/tile/cache/QUIC stack; not native wheel, physical scanout, site load or video throughput',
   accounting: 'IP-layer bytes from owned firewall chain, not Ethernet bytes. CPU intervals include harness checkpoint/wait overhead. Full-surface correctness readbacks are outside measured intervals.' };
+if (samplePauseMs) report.samplePauseMs = samplePauseMs;
 const rpc = RenderRpc.launch(config);
 let browser: Browser | undefined, page: Page | undefined;
 try {
@@ -127,7 +131,7 @@ try {
       const result = await page.evaluate(PixelWaiter.result, ready.token);
       (i < 3 ? phase.warmup : phase.samples).push({ sequence, ...result });
       assert(result?.matched, `${name} input ${sequence}: ${result?.reason}`);
-      await page.waitForTimeout(23 + i % 5 * 7); // Avoid a fixed phase-lock to the capture cadence.
+      await page.waitForTimeout(samplePauseMs + 23 + i % 5 * 7); // Avoid a fixed phase-lock to the capture cadence.
     }
     assert(before && metrics, 'Measured interval never started');
     phase.resources = RenderOracle.delta(before, RenderOracle.sample(await rpc.call('sample')));

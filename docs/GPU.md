@@ -34,6 +34,10 @@ discovery, paired builds, enablement, validation, video options and rollback.
   `lean` or `split` selects another stage list for the capture worker. Every
   list emits the same bytes; an unknown name stops the worker. See the
   [worker's notes](../native/vulkan-lease/README.md).
+- `BPANE_GPU_KEEP_WARM_MS` (display service, default `0`) is a lab setting:
+  for that many milliseconds after a captured frame, at most 60000, the
+  capture worker keeps the GPU from suspending. See
+  [keeping the GPU awake](GPU_LIVE_TEST.md#keeping-the-gpu-awake-between-inputs).
 - Only `dummy` and `gpu-dummy` are accepted X11 backends; both use the exact
   sole-output `DUMMY0` resize contract. GPU mode requires `gpu-dummy`.
 

@@ -117,6 +117,8 @@ test('the capture worker stage list is a display-only lab setting that defaults 
   assert.match(display, /BPANE_GPU_TAIL_VARIANT: \$\{BPANE_GPU_TAIL_VARIANT:-base\}/);
   assert.doesNotMatch(browser, /BPANE_GPU_TAIL_VARIANT/);
   assert.doesNotMatch(readFileSync('compose.yaml', 'utf8'), /BPANE_GPU_TAIL_VARIANT/);
+  assert.match(display, /BPANE_GPU_KEEP_WARM_MS: \$\{BPANE_GPU_KEEP_WARM_MS:-0\}/);
+  assert.doesNotMatch(browser, /BPANE_GPU_KEEP_WARM_MS/);
   // The worker refuses an unknown name instead of falling back.
   assert.match(readFileSync('native/vulkan-lease/src/live/main.rs', 'utf8'), /BPANE_GPU_TAIL_VARIANT/);
 });

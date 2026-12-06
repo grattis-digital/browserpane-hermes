@@ -36,11 +36,12 @@ class OwnerTests(unittest.TestCase):
 
     def test_rendering_experiments_accept_only_qualified_flags_and_resources(self):
         self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60,
-                                                    "presentPacing": "off", "presentHoldMs": 100, "tailVariant": "base"})
+                                                    "presentPacing": "off", "presentHoldMs": 100, "tailVariant": "base",
+                                                    "keepWarmMs": 0})
         chosen = {"chromiumFlags": ["--gpu-rasterization-msaa-sample-count=0", "--num-raster-threads=3",
                                     "--default-tile-width=512", "--default-tile-height=512", "--enable-zero-copy"],
                   "cpuShares": 1024, "niceLimit": True, "refreshHz": 60, "presentPacing": "off", "presentHoldMs": 100,
-                  "tailVariant": "base"}
+                  "tailVariant": "base", "keepWarmMs": 0}
         self.assertEqual(RenderOwner.lab_from(chosen), chosen)
         for flags in (["--no-sandbox"], ["--disable-gpu-sandbox"], ["--use-angle=vulkan"], ["--disable-gpu-rasterization"],
                       ["--num-raster-threads=3 --no-sandbox"], ["--num-raster-threads=9"], ["--enable-zero-copy=1"],
@@ -130,6 +131,16 @@ class OwnerTests(unittest.TestCase):
         for config in ({"mode": "cpu", "tailVariant": "lean"}, {"tailVariant": "lean"},
                        {"mode": "gpu-tail", "tailVariant": "fast"}, {"mode": "gpu-tail", "tailVariant": True},
                        {"mode": "gpu-tail", "tailVariant": ""}):
+            with self.subTest(config=config), self.assertRaises(AssertionError):
+                RenderOwner.lab_from(config)
+
+    def test_keep_warm_is_a_bounded_window_of_the_gpu_display(self):
+        for warm in (0, 1, 3000, 60000):
+            self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail", "keepWarmMs": warm})["keepWarmMs"], warm)
+        self.assertEqual(RenderOwner.lab_from({"mode": "cpu", "keepWarmMs": 0})["keepWarmMs"], 0)
+        for config in ({"mode": "cpu", "keepWarmMs": 3000}, {"keepWarmMs": 3000}, {"mode": "gpu-tail", "keepWarmMs": -1},
+                       {"mode": "gpu-tail", "keepWarmMs": 60001}, {"mode": "gpu-tail", "keepWarmMs": "3000"},
+                       {"mode": "gpu-tail", "keepWarmMs": 3000.0}, {"mode": "gpu-tail", "keepWarmMs": True}):
             with self.subTest(config=config), self.assertRaises(AssertionError):
                 RenderOwner.lab_from(config)
 

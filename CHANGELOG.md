@@ -50,6 +50,14 @@ is unchanged.
   reports the frames the remote page produced beside the tile batches that
   reached the viewer. These are counters over a window, not latency. The page
   logic was checked in a local headless Chrome only; not yet run on a Pi.
+- Vulkan worker: `BPANE_GPU_KEEP_WARM_MS` (off by default) keeps the GPU from
+  runtime-suspending for that long after a captured frame by submitting empty
+  command buffers. On one Pi 4 an input after a 300 ms pause was about 17 ms
+  slower in GPU mode than an input without pause; with a 3 s window the
+  difference was gone. The render pilot accepts it as `keepWarmMs` and gained
+  `samplePauseMs` to measure inputs that follow a pause.
+- Vulkan worker: the statistics line has a `source` span, the part of `encode`
+  spent waiting for the display's copy into the leased frame.
 - `docs/BPH_00009_GPU_LAB_PLAN.md` records the evaluated designs and the
   ordered experiments.
 
