@@ -16,6 +16,11 @@ is unchanged.
   per-interval timing spans; shader loops whose length comes from GPU memory
   are bounded; a capture waiting for its spacing sleeps once instead of waking
   every millisecond. Software fixtures only, not yet run on V3D.
+- Display: `BPANE_GPU_REFRESH_HZ` (10–59, off by default) makes the custom
+  display advertise a lower refresh, which is where Chromium takes its frame
+  rate from on this stack; the render pilot accepts it as `refreshHz`. The
+  reported mode is checked in a real Xorg on the software fixture; Chromium's
+  reaction and the effect on the worker are not yet measured on V3D.
 - Vulkan pilot: `--tail-stages` attributes the worker's completion time to its
   seven GPU stages for fixed frame pairs.
 - Render pilot: allow-listed Chromium raster settings, CPU weight and

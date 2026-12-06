@@ -32,6 +32,9 @@ services:
       dockerfile: Dockerfile.gpu-dummy
       target: gpu-live-display
     image: browserpane-hermes-gpu-display:experimental
+    environment:
+      # Lab setting: the refresh advertised to Chromium, 10-60. 60 changes nothing.
+      BPANE_GPU_REFRESH_HZ: ${BPANE_GPU_REFRESH_HZ:-60}
     restart: unless-stopped
     network_mode: none
     ipc: shareable

@@ -5,7 +5,7 @@
 
 use crate::state::{self, ScreenPrivate};
 use crate::xorg::{self, FALSE, TRUE, x_bool};
-use crate::{RENDER_NODE, TEST_SOFTWARE, present, sys};
+use crate::{RENDER_NODE, TEST_SOFTWARE, config, present, sys};
 use bpane_gpu_dummy::clock::PresentClock;
 use bpane_gpu_dummy::geometry::geometry;
 use bpane_gpu_dummy::policy::renderer_is_v3d;
@@ -141,7 +141,17 @@ pub(crate) unsafe extern "C" fn pre_init(scrn: sys::ScrnInfoPtr, flags: c_int) -
     let Some(clock) = PresentClock::new(present::now_us(), u32::from(REFRESH_HZ)) else {
         return FALSE;
     };
-    let private = state::install(clock);
+    let Ok(refresh) = config::refresh() else {
+        let marker =
+            c"BPANE_GPU_REFRESH_INVALID: BPANE_GPU_REFRESH_HZ must be a whole rate from 10 to 60";
+        xorg::log_always(index, sys::X_ERROR, marker);
+        return FALSE;
+    };
+    if let Some(hz) = refresh {
+        let text = format!("BPANE_GPU_REFRESH advertised_hz={hz} present_clock_hz={REFRESH_HZ}");
+        xorg::log_text(index, sys::X_INFO, text);
+    }
+    let private = state::install(clock, refresh);
     // SAFETY: `scrn` is live; `private` was just installed and is released only
     // by `free_screen`, which Xorg also calls when PreInit fails.
     let private = unsafe {

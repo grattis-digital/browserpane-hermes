@@ -5,6 +5,25 @@ use crate::geometry::geometry;
 /// Largest physical dimension RandR may report, in millimetres.
 const MAX_MILLIMETRES: u32 = 32767;
 
+/// The refresh the driver advertises unless `BPANE_GPU_REFRESH_HZ` lowers it.
+pub const NATIVE_REFRESH_HZ: u32 = 60;
+/// Lowest refresh the override accepts, in hertz.
+const MIN_REFRESH_HZ: u32 = 10;
+
+/// Whether a mode's active size, totals and scan type are acceptable.
+fn mode_shape_is_supported(
+    width: u16,
+    height: u16,
+    h_total: u16,
+    v_total: u16,
+    interlaced_or_doublescan: bool,
+) -> bool {
+    geometry(u32::from(width), u32::from(height)).is_some()
+        && h_total >= width
+        && v_total >= height
+        && !interlaced_or_doublescan
+}
+
 /// Whether a RandR mode is an in-bounds progressive mode refreshing at 59–61 Hz.
 /// Arbitrary accepted modelines never change the fixed 60 Hz Present clock.
 pub fn mode_is_supported(
@@ -16,11 +35,56 @@ pub fn mode_is_supported(
     interlaced_or_doublescan: bool,
 ) -> bool {
     let period = u64::from(h_total) * u64::from(v_total);
-    geometry(u32::from(width), u32::from(height)).is_some()
-        && h_total >= width
-        && v_total >= height
+    mode_shape_is_supported(width, height, h_total, v_total, interlaced_or_doublescan)
         && (period * 59..=period * 61).contains(&u64::from(dot_clock))
-        && !interlaced_or_doublescan
+}
+
+/// `BPANE_GPU_REFRESH_HZ` is not a whole rate from 10 to 60.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidRefresh;
+
+/// Advertised refresh selected by `BPANE_GPU_REFRESH_HZ`.
+///
+/// Unset or `60` is `Ok(None)`: modes are reported exactly as requested. A
+/// whole rate from 10 to 59 is `Ok(Some(rate))`.
+///
+/// # Errors
+/// Any other spelling is rejected, not defaulted.
+pub fn refresh_override(value: Option<&[u8]>) -> Result<Option<u32>, InvalidRefresh> {
+    // Exactly two decimal digits: no sign, space, leading zero or suffix.
+    let rate = match value {
+        None => return Ok(None),
+        Some([tens @ b'1'..=b'9', ones @ b'0'..=b'9']) => {
+            u32::from(tens - b'0') * 10 + u32::from(ones - b'0')
+        }
+        Some(_) => return Err(InvalidRefresh),
+    };
+    if !(MIN_REFRESH_HZ..=NATIVE_REFRESH_HZ).contains(&rate) {
+        return Err(InvalidRefresh);
+    }
+    Ok((rate != NATIVE_REFRESH_HZ).then_some(rate))
+}
+
+/// Dot clock at which a mode with these totals refreshes at exactly `hz`.
+pub fn retimed_dot_clock(h_total: u16, v_total: u16, hz: u32) -> Option<u32> {
+    (u32::from(h_total) * u32::from(v_total))
+        .checked_mul(hz)
+        .filter(|clock| *clock != 0)
+}
+
+/// Whether a RandR mode is the driver's own copy of an acceptable mode,
+/// retimed to refresh at exactly `hz`.
+pub fn mode_is_retimed(
+    width: u16,
+    height: u16,
+    h_total: u16,
+    v_total: u16,
+    dot_clock: u32,
+    interlaced_or_doublescan: bool,
+    hz: u32,
+) -> bool {
+    mode_shape_is_supported(width, height, h_total, v_total, interlaced_or_doublescan)
+        && retimed_dot_clock(h_total, v_total, hz) == Some(dot_clock)
 }
 
 /// Whether a RandR screen-size request has in-bounds pixels and millimetres.

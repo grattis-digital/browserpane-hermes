@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 import subprocess
 import time
 import uuid
@@ -11,8 +12,9 @@ import uuid
 class DisplayCheck:
     LABEL = "io.browserpane.test.gpu-dummy"
 
-    def __init__(self, image):
+    def __init__(self, image, environment=()):
         self.token = uuid.uuid4().hex
+        self.environment = [item for value in environment for item in ("--env", value)]
         self.image = self.docker("image", "inspect", image, "--format", "{{.Id}}")
         self.container = None
 
@@ -39,7 +41,7 @@ class DisplayCheck:
         self.container = self.docker("create", "--name", "bph-dummy-check-" + self.token,
             "--label", self.LABEL + "=" + self.token, "--network", "none", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--memory", "512m", "--pids-limit", "64",
-            "--shm-size", "64m", self.image)
+            "--shm-size", "64m", *self.environment, self.image)
         self.owned()
         self.docker("start", self.container)
 
@@ -52,11 +54,25 @@ class DisplayCheck:
             time.sleep(0.1)
         raise AssertionError("Xorg readiness deadline")
 
-    def verify(self):
+    def current_mode(self):
+        """Name and refresh of the mode xrandr marks as current."""
+        listing = self.docker("exec", self.container, "xrandr", "--query")
+        modes = re.findall(r"^ +(\S+) +(\d+\.\d+)\*", listing, re.MULTILINE)
+        assert len(modes) == 1, listing
+        return modes[0]
+
+    def verify(self, refresh=None):
         self.ready()
         log = self.docker("exec", self.container, "cat", "/tmp/Xorg.log")
         assert "BPANE_TEST_SOFTWARE_ONLY" in log and "BPANE_V3D_EGL_READY" not in log
+        advertised = refresh is not None
+        assert ("BPANE_GPU_REFRESH advertised_hz=%s present_clock_hz=60" % refresh in log) == advertised
+        assert self.current_mode() == ("1280x720", "%d.00" % (refresh or 60))
         output = self.docker("exec", self.container, "timeout", "15", "bpane-display-probe", timeout=20)
+        # The probe ends on its own 60 Hz 1280x720 mode. With an override the driver
+        # reports its retimed copy instead, which is what a client reads its rate from.
+        expected = ("1280x720@%d" % refresh, "%d.00" % refresh) if advertised else ("probe-1280x720", "60.00")
+        assert self.current_mode() == expected
         assert "getimage=passed mit_shm=passed present=passed" in output, output
         assert "live_window_resize=passed overlap_scroll=passed rejected_resize_unchanged=passed" in output, output
         assert not self.owned()["State"]["OOMKilled"]
@@ -69,12 +85,12 @@ class DisplayCheck:
         assert "current 1280 x 720" in self.docker("exec", self.container, "xrandr", "--query")
         return output
 
-    def reject(self):
+    def reject(self, marker="BPANE_GPU_INIT_FAILED"):
         code = self.docker("wait", self.container, timeout=15)
         assert code != "0"
         # Read stopped-container log without modifying it or a host path.
         log = self.docker("logs", self.container, check=False)
-        assert "BPANE_GPU_INIT_FAILED" in log.stdout + log.stderr
+        assert marker in log.stdout + log.stderr
 
     def close(self):
         if self.container:
@@ -89,17 +105,25 @@ def main():
     parser.add_argument("--software-image", required=True)
     parser.add_argument("--gpu-image", required=True)
     args = parser.parse_args()
-    for image, mode in ((args.software_image, "software"), (args.gpu_image, "reject")):
-        check = DisplayCheck(image)
+    runs = ((args.software_image, (), "software"), (args.gpu_image, (), "reject"),
+            (args.software_image, ("BPANE_GPU_REFRESH_HZ=30",), "refresh"),
+            (args.software_image, ("BPANE_GPU_REFRESH_HZ=61",), "invalid-refresh"))
+    for image, environment, mode in runs:
+        check = DisplayCheck(image, environment)
         try:
             check.start()
             if mode == "software":
                 print(check.verify())
+            elif mode == "refresh":
+                check.verify(refresh=30)
+            elif mode == "invalid-refresh":
+                check.reject("BPANE_GPU_REFRESH_INVALID")
             else:
                 check.reject()
         finally:
             check.close()
     print(json.dumps({"passed": True, "realXorgSoftwareFixture": True, "hardwareMissingFailsClosed": True,
+                      "advertisedRefreshOverride": True, "invalidRefreshFailsClosed": True,
                       "scope": "No DRM, Pi, browser profile or hardware performance qualification"}))
 
 

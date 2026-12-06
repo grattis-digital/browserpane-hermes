@@ -24,10 +24,10 @@ class OwnerTests(unittest.TestCase):
         self.assertTrue(RenderOwner.features_from({"stockGpuTrace": True, "stockGpuWorkloads": True})["stockGpuTrace"])
 
     def test_rendering_experiments_accept_only_qualified_flags_and_resources(self):
-        self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False})
+        self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60})
         chosen = {"chromiumFlags": ["--gpu-rasterization-msaa-sample-count=0", "--num-raster-threads=3",
                                     "--default-tile-width=512", "--default-tile-height=512", "--enable-zero-copy"],
-                  "cpuShares": 1024, "niceLimit": True}
+                  "cpuShares": 1024, "niceLimit": True, "refreshHz": 60}
         self.assertEqual(RenderOwner.lab_from(chosen), chosen)
         for flags in (["--no-sandbox"], ["--disable-gpu-sandbox"], ["--use-angle=vulkan"], ["--disable-gpu-rasterization"],
                       ["--num-raster-threads=3 --no-sandbox"], ["--num-raster-threads=9"], ["--enable-zero-copy=1"],
@@ -37,6 +37,15 @@ class OwnerTests(unittest.TestCase):
         for key, value in (("cpuShares", 2048), ("cpuShares", "512"), ("cpuShares", True), ("niceLimit", 1), ("niceLimit", "true")):
             with self.assertRaises(AssertionError, msg=key):
                 RenderOwner.lab_from({key: value})
+
+    def test_advertised_refresh_is_bounded_and_needs_the_custom_display(self):
+        self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail", "refreshHz": 30})["refreshHz"], 30)
+        self.assertEqual(RenderOwner.lab_from({"mode": "cpu", "refreshHz": 60})["refreshHz"], 60)
+        for config in ({"mode": "cpu", "refreshHz": 30}, {"refreshHz": 30}, {"mode": "gpu-tail", "refreshHz": 9},
+                       {"mode": "gpu-tail", "refreshHz": 61}, {"mode": "gpu-tail", "refreshHz": "30"},
+                       {"mode": "gpu-tail", "refreshHz": 30.0}, {"mode": "gpu-tail", "refreshHz": True}):
+            with self.assertRaises(AssertionError, msg=config):
+                RenderOwner.lab_from(config)
 
     def fixture(self):
         owner = RenderOwner.__new__(RenderOwner)

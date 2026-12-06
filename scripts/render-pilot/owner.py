@@ -67,12 +67,16 @@ class RenderOwner:
     @classmethod
     def lab_from(cls, config):
         flags, shares, nice = config.get("chromiumFlags", []), config.get("cpuShares", 128), config.get("niceLimit", False)
+        refresh = config.get("refreshHz", 60)
         assert type(flags) is list and len(flags) <= 8 and all(type(flag) is str for flag in flags), "Chromium flags must be a short list"
         assert all(any(re.fullmatch(pattern, flag) for pattern in cls.LAB_FLAGS) for flag in flags), "Unqualified Chromium flag"
         assert len({flag.split("=")[0] for flag in flags}) == len(flags), "Repeated Chromium flag"
         assert type(shares) is int and shares in (128, 512, 1024), "CPU shares must be 128, 512 or 1024"
         assert type(nice) is bool, "niceLimit must be a boolean"
-        return {"chromiumFlags": flags, "cpuShares": shares, "niceLimit": nice}
+        # The custom display advertises this rate to Chromium; the CPU display has no such setting.
+        assert type(refresh) is int and 10 <= refresh <= 60, "refreshHz must be a whole rate from 10 to 60"
+        assert refresh == 60 or config.get("mode") == "gpu-tail", "refreshHz needs the gpu-tail display"
+        return {"chromiumFlags": flags, "cpuShares": shares, "niceLimit": nice, "refreshHz": refresh}
 
     @staticmethod
     def docker(*args, timeout=20):
@@ -206,7 +210,8 @@ class RenderOwner:
             self.record["socketVolume"] = self.volume
             display_memory = "768m" if config["mode"] == "gpu-tail" else "256m"
             self.create("display", ["--network=none", "--ipc=shareable", "--shm-size=256m", "--memory=" + display_memory, "--memory-swap=" + display_memory, "--pids-limit=128",
-                "--tmpfs=/tmp:size=128m,mode=1777,nosuid,nodev", *self.gpu(), "--mount", "type=volume,src=" + self.volume + ",dst=/tmp/.X11-unix"])
+                "--tmpfs=/tmp:size=128m,mode=1777,nosuid,nodev", *self.gpu(), "--mount", "type=volume,src=" + self.volume + ",dst=/tmp/.X11-unix",
+                "-e", "BPANE_GPU_REFRESH_HZ=" + str(self.lab["refreshHz"])])
             self.ready("display")
             extra = [*self.gpu(), "--ipc=container:" + self.containers["display"], "--mount", "type=volume,src=" + self.volume + ",dst=/tmp/.X11-unix"]
         else:

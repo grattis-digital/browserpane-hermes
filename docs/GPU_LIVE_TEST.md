@@ -48,6 +48,48 @@ wall-clock spans of the tile thread, including scheduling and the wait for the
 GPU. They are not shader time, viewer latency or a frame rate. Both behaviours
 are unit-tested and pass the software fixtures; neither has run on V3D.
 
+## Frame production and the advertised refresh
+
+What sets Chromium's frame rate here was read from the pinned sources
+(Chromium 152.0.7977.75, its ANGLE revision, Mesa 25.0.7, Xorg 21.1.16), not
+measured:
+
+- Chromium starts frames from a timer. With `--use-angle=gles-egl`, ANGLE does
+  not pass `EGL_CHROMIUM_sync_control` through, so Chromium takes the timer's
+  interval from RandR alone: the current mode's dot clock divided by its
+  horizontal and vertical totals, or 60 Hz when that is zero. The mode this
+  display reports is therefore Chromium's frame rate. It reports 60 Hz.
+- `--disable-gpu-vsync`, which the GPU launcher adds, only sets the EGL swap
+  interval to zero. Mesa then presents with the asynchronous option and Xorg
+  copies each frame at once; nothing in the display holds a frame back. The
+  timer still limits Chromium to the advertised rate.
+- The Vulkan worker takes at most one frame per acknowledged batch. A page that
+  changes continuously is therefore rendered and copied up to 60 times a second
+  on the same V3D job queue the worker encodes on, however few of those frames
+  the worker takes.
+
+`BPANE_GPU_REFRESH_HZ` on the display service is an opt-in lab setting for
+that last point: a whole rate from 10 to 59 that the display advertises instead
+of 60. The host keeps requesting its usual 60 Hz modes; the driver reports a
+copy of each with the lower rate, which is what Chromium reads. `60`, the
+Compose default, changes nothing, and any other value stops the display at
+start-up with `BPANE_GPU_REFRESH_INVALID`.
+
+```sh
+BPANE_GPU_REFRESH_HZ=30 docker compose -f compose.yaml -f compose.gpu.yaml up -d browserpane
+docker compose -f compose.yaml -f compose.gpu.yaml exec gpu-display xrandr --query
+```
+
+The second command should list a current mode such as `1280x720@30   30.00*+`.
+This is a fixed ceiling, not feedback from the worker: at 30 Hz Chromium still
+renders frames the worker does not take whenever the worker is slower than
+that, and every page-visible rate (`requestAnimationFrame`, CSS animation,
+video presentation) and the delay before an input's first frame follow the
+lower rate. Evidence: the accepted values are unit-tested, and the software
+fixture checks in a real Xorg that the reported mode carries the rate before
+and after client mode switches. That Chromium follows the reported rate, and
+any effect on the worker, have not been measured on V3D.
+
 ## Setup and limitations
 
 Build the current paired application from the pinned source plus all patches,

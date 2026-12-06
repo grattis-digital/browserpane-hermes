@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The only environment reads of the module. No variable can select the
+//! software fixture or relax the V3D requirement.
+
+use bpane_gpu_dummy::policy::{InvalidRefresh, LeaseLayout, lease_is_enabled, refresh_override};
+use std::os::unix::ffi::OsStrExt;
+
+/// `BPANE_GPU_LEASE=1` enables the frame-lease extension.
+pub(crate) fn lease_enabled() -> bool {
+    let value = std::env::var_os("BPANE_GPU_LEASE");
+    lease_is_enabled(value.as_deref().map(OsStrExt::as_bytes))
+}
+
+/// `BPANE_GPU_LEASE_LAYOUT`: unset or `legacy`, or `uif`; anything else is
+/// `None` and fails the acquire instead of silently choosing a layout.
+pub(crate) fn lease_layout() -> Option<LeaseLayout> {
+    let value = std::env::var_os("BPANE_GPU_LEASE_LAYOUT");
+    LeaseLayout::parse(value.as_deref().map(OsStrExt::as_bytes))
+}
+
+/// `BPANE_GPU_REFRESH_HZ`: unset or `60` reports modes as requested; a whole
+/// rate from 10 to 59 is advertised instead. Anything else fails `PreInit`.
+pub(crate) fn refresh() -> Result<Option<u32>, InvalidRefresh> {
+    let value = std::env::var_os("BPANE_GPU_REFRESH_HZ");
+    refresh_override(value.as_deref().map(OsStrExt::as_bytes))
+}

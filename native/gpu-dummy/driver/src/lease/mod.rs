@@ -3,7 +3,6 @@
 //! damage accumulated by the Rust pool, and the extension that hands them out.
 
 mod buffer;
-mod config;
 mod copy;
 mod extension;
 mod tiled;
@@ -11,7 +10,7 @@ mod v3d_uapi;
 
 use crate::screen::{Screen, pixmap_size};
 use crate::xorg::{self, TRUE};
-use crate::{TEST_SOFTWARE, sys};
+use crate::{TEST_SOFTWARE, config, sys};
 use bpane_gpu_dummy::lease::{Pool, SLOTS};
 use core::cell::RefCell;
 use core::ffi::c_void;
@@ -125,7 +124,7 @@ pub(crate) unsafe fn root_replaced(screen: Screen, root: sys::PixmapPtr) {
 /// Enables capture when `BPANE_GPU_LEASE=1`. Returns `false` only if it was
 /// requested and could not be set up, which fails screen creation.
 pub(crate) fn init(screen: Screen) -> bool {
-    if !config::enabled() {
+    if !config::lease_enabled() {
         return true;
     }
     let Some(private) = screen.private() else {

@@ -65,6 +65,13 @@ repeat the [hardware qualification](#isolated-raspberry-pi-qualification) first.
   multihead. Revalidation uses Xorg's full root-clip lifecycle, including existing
   GCs and child windows. Arbitrary accepted mode names do not change the 60 Hz
   clock; only 59–61 Hz progressive modelines are accepted in this experiment.
+  With the opt-in `BPANE_GPU_REFRESH_HZ` (a whole rate from 10 to 59; unset or
+  `60` changes nothing, any other value fails `PreInit` with
+  `BPANE_GPU_REFRESH_INVALID`) the default mode advertises that rate, and each
+  accepted mode is reported as a driver-owned copy named `WIDTHxHEIGHT@RATE`
+  with the same timings and a dot clock for exactly that rate. Clients still
+  request 59–61 Hz modes; the Present clock stays at 60 Hz. See
+  [frame production](../../docs/GPU_LIVE_TEST.md#frame-production-and-the-advertised-refresh).
 - `driver/src/present.rs`: real copy-present via Xorg, bounded timer delivery and
   GPU submission. No fictitious pageflip, scanout-completion or explicit-fence claim.
 - `driver/src/dri3.rs`: fresh render-node file context per client, with device

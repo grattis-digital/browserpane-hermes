@@ -22,6 +22,9 @@ discovery, paired builds, enablement, validation, video options and rollback.
   inherited by Chromium only, never the host/gateway/display processes.
   Readiness rejects software fallback, missing rasterization/compositing,
   GPU-process crashes and an unresponsive capture worker.
+- `BPANE_GPU_REFRESH_HZ` (display service, default `60`) is a lab setting: a
+  whole rate from 10 to 59 that the display advertises to Chromium instead of
+  60. See [frame production](GPU_LIVE_TEST.md#frame-production-and-the-advertised-refresh).
 - Only `dummy` and `gpu-dummy` are accepted X11 backends; both use the exact
   sole-output `DUMMY0` resize contract. GPU mode requires `gpu-dummy`.
 

@@ -4,10 +4,10 @@
 //! No `glFinish`, CPU map or pixel readback.
 
 use super::buffer::{Bo, owned_fd};
-use super::{CaptureCell, config, tiled};
+use super::{CaptureCell, tiled};
 use crate::screen::{Screen, pixmap_size};
-use crate::sys;
 use crate::xorg::{self, FALSE};
+use crate::{config, sys};
 use bpane_gpu_dummy::lease_wire::{LeaseReply, MAX_PLANES};
 use bpane_gpu_dummy::policy::LeaseLayout;
 use core::ffi::{c_int, c_uint};
@@ -22,7 +22,7 @@ pub(super) type ExportFds = [Option<OwnedFd>; MAX_PLANES + 1];
 /// # Safety
 /// `root` must be the live root pixmap of `screen`.
 unsafe fn create_snapshot(screen: Screen, root: sys::PixmapPtr) -> sys::PixmapPtr {
-    let Some(layout) = config::layout() else {
+    let Some(layout) = config::lease_layout() else {
         return null_mut();
     };
     // SAFETY: live per the contract.

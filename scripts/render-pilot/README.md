@@ -87,7 +87,7 @@ classifier optimization. New diagnostic runs require a 0025-capable image and
 include damage admission reasons and current/previous/reused/inactive hash counts;
 see [the follow-up evidence](../../docs/DAMAGE_DIRECTED_ANALYSIS.md).
 
-Three further optional settings select a rendering experiment for a matched A/B;
+Four further optional settings select a rendering experiment for a matched A/B;
 each is recorded in the owner record and the report. `chromiumFlags` is a list
 of at most eight flags from a fixed set: `--gpu-rasterization-msaa-sample-count`
 (0, 2, 4, 8), `--num-raster-threads` (1–4), `--default-tile-width`/`-height`
@@ -99,6 +99,10 @@ default, 512 or 1024) replaces the low weight of both disposable containers;
 a higher weight takes CPU from the host's other services for the run.
 `niceLimit: true` gives the browser container `RLIMIT_NICE` 28, so Chromium's
 own request for a higher GPU-process priority can succeed without a capability.
+`refreshHz` (60 default, a whole rate from 10 to 60, `gpu-tail` only) sets
+`BPANE_GPU_REFRESH_HZ` on the display, which then advertises that refresh to
+Chromium; it needs a display image that knows the setting, see
+[frame production](../../docs/GPU_LIVE_TEST.md#frame-production-and-the-advertised-refresh).
 Change one setting per pair of runs and keep images and workload identical.
 
 `nativeDamageTrace` is a separate default-false boolean. It replaces the normal

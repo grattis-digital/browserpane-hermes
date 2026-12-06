@@ -42,6 +42,8 @@ pub(crate) struct ScreenState {
     pub(crate) capture: *const CaptureCell,
     pub(crate) test_pixels: Option<PixelBuffer>,
     pub(crate) clock: PresentClock,
+    /// Refresh advertised instead of each requested mode's own; usually `None`.
+    pub(crate) refresh: Option<u32>,
     /// Present timer; freed by `CloseScreen` before this state is released.
     pub(crate) timer: sys::OsTimerPtr,
     pub(crate) crtc: sys::RRCrtcPtr,
@@ -75,12 +77,13 @@ impl ScreenPrivate {
 }
 
 /// Allocates the private and returns the pointer for `driverPrivate`.
-pub(crate) fn install(clock: PresentClock) -> *mut c_void {
+pub(crate) fn install(clock: PresentClock, refresh: Option<u32>) -> *mut c_void {
     let state = ScreenState {
         render: None,
         capture: null(),
         test_pixels: None,
         clock,
+        refresh,
         timer: null_mut(),
         crtc: null_mut(),
         output: null_mut(),

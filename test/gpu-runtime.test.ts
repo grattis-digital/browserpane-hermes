@@ -50,6 +50,15 @@ test('GPU display stays private and explicit; discovery uses stable driver ident
   assert.match(supervisor, /watch-x11\.sh/);
   assert.match(supervisor, /wait -n/);
 });
+test('the advertised refresh is a display-only lab setting whose default changes nothing', () => {
+  const [browser, display] = readFileSync('compose.gpu.yaml', 'utf8').split('\n  gpu-display:\n');
+  assert(browser !== undefined && display !== undefined, 'Expected a gpu-display service in the GPU layer');
+  // 60 is the value the driver treats as "report modes as requested".
+  assert.match(display, /BPANE_GPU_REFRESH_HZ: \$\{BPANE_GPU_REFRESH_HZ:-60\}/);
+  assert.doesNotMatch(browser, /BPANE_GPU_REFRESH_HZ/);
+  assert.doesNotMatch(readFileSync('compose.yaml', 'utf8'), /BPANE_GPU_REFRESH_HZ/);
+  assert.match(readFileSync('native/gpu-dummy/src/policy.rs', 'utf8'), /pub const NATIVE_REFRESH_HZ: u32 = 60;/);
+});
 test('hardware readiness rejects silent fallback, lost sandbox and GPU crashes', () => {
   const good = { auxAttributes: { glRenderer: 'ANGLE (Broadcom, V3D 4.2)', sandboxed: true, processCrashCount: 0 },
     featureStatus: { gpu_compositing: 'enabled', rasterization: 'enabled_force' } };
