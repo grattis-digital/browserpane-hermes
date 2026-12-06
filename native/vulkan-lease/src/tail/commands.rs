@@ -61,6 +61,20 @@ fn image_boundary(pipeline: &Pipeline, image: &FrameImage, release: bool) {
     }
 }
 
+/// Longest the producer of a leased frame is timed separately.
+const SOURCE_WAIT_MS: i32 = 250;
+
+/// Blocks until `fd` is readable or `timeout_ms` passed; errors return at once.
+fn wait_readable(fd: i32, timeout_ms: i32) {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one live, writable pollfd; the descriptor is only polled.
+    unsafe { libc::poll(&mut poll, 1, timeout_ms) };
+}
+
 impl Tail {
     fn bind(&self, pipeline: &Pipeline, old: &FrameImage, current: &FrameImage) {
         let images = [old, current].map(|image| {
@@ -223,6 +237,7 @@ impl Tail {
         );
         TailPacket {
             record_ms: timing.record_ms,
+            source_ms: timing.source_ms,
             completion_ms: timing.completion_ms,
             cpu_ms: timing.cpu_ms,
             ..self.finish_packet(pipeline, (w, h))
@@ -271,6 +286,15 @@ impl Tail {
         let (cpu, start) = (process_now(), now_ms());
         self.record(pipeline, old.as_deref(), current, params, stages);
         let recorded = now_ms();
+        // Attribution only: the submission below waits for the same fence, so
+        // a timeout or an unusable descriptor here changes nothing.
+        let source_ms = match current.ready_fd.filter(|_| !current.ready_consumed) {
+            Some(fence) => {
+                wait_readable(fence, SOURCE_WAIT_MS);
+                now_ms() - recorded
+            }
+            None => 0.0,
+        };
         let waits: Vec<vk::Semaphore> = std::iter::once(&*current)
             .chain(old.as_deref())
             .filter(|frame| frame.ready != vk::Semaphore::null() && !frame.ready_consumed)
@@ -285,6 +309,7 @@ impl Tail {
         }
         TailPacket {
             record_ms: recorded - start,
+            source_ms,
             completion_ms: done - recorded,
             cpu_ms: cpu,
             ..TailPacket::default()

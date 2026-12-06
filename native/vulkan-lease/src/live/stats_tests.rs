@@ -43,6 +43,7 @@ fn the_summary_line_is_complete_and_starts_a_fresh_interval() {
         bytes: 300,
         ..LiveStats::default()
     };
+    stats.source.add(5.0);
     stats.encode.add(10.0);
     stats.encode.add(21.0);
     stats.ack.add(3.5);
@@ -50,6 +51,7 @@ fn the_summary_line_is_complete_and_starts_a_fresh_interval() {
         stats.report(7.0),
         "GPU tail stats: sent=2 unchanged=1 bytes=300 bucketsMs=4|8|16|32|64|128|more \
          wait=0/0.00/0.00/0|0|0|0|0|0|0 acquire=0/0.00/0.00/0|0|0|0|0|0|0 \
+         source=1/5.00/5.00/0|1|0|0|0|0|0 \
          encode=2/15.50/21.00/0|0|1|1|0|0|0 write=0/0.00/0.00/0|0|0|0|0|0|0 \
          ack=1/3.50/3.50/1|0|0|0|0|0|0"
     );

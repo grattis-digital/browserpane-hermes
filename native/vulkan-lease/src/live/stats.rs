@@ -60,6 +60,9 @@ pub(crate) struct LiveStats {
     pub(crate) wait: Span,
     /// Lease acquisition and image import.
     pub(crate) acquire: Span,
+    /// Part of `encode`: recording was done until the display's copy into the
+    /// leased frame completed.
+    pub(crate) source: Span,
     /// Recording, submission and the wait for GPU completion.
     pub(crate) encode: Span,
     /// The packet's socket write.
@@ -92,6 +95,7 @@ impl LiveStats {
         for (name, span) in [
             ("wait", &self.wait),
             ("acquire", &self.acquire),
+            ("source", &self.source),
             ("encode", &self.encode),
             ("write", &self.write),
             ("ack", &self.ack),

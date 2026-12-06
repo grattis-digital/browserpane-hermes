@@ -250,6 +250,7 @@ impl Pipeline {
             memory,
             view,
             ready,
+            ready_fd: Some(fence_fd.as_raw_fd()),
             external: true,
             ready_consumed: false,
         }

@@ -124,6 +124,7 @@ impl Live<'_> {
             .encode(self.pipeline, previous, &mut self.current.image, (w, h), 16);
         let encoded = now_ms();
         self.stats.acquire.add(acquired - self.captured_at);
+        self.stats.source.add(packet.source_ms);
         self.stats.encode.add(encoded - acquired);
         if self.tail.unchanged(&packet) {
             // Nothing for the receiver to apply, so nothing to acknowledge: a

@@ -104,6 +104,9 @@ pub struct TailPacket {
     pub qoi: u32,
     pub scroll: i32,
     pub record_ms: f64,
+    /// Part of `completion_ms` spent before the leased frame's producer was
+    /// done; zero for a frame without a fence or with one already consumed.
+    pub source_ms: f64,
     pub completion_ms: f64,
     pub cpu_ms: f64,
 }

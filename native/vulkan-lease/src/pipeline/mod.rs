@@ -112,6 +112,9 @@ pub struct FrameImage {
     pub memory: vk::DeviceMemory,
     pub view: vk::ImageView,
     pub ready: vk::Semaphore,
+    /// The lease's producer fence, borrowed: valid only while the lease that
+    /// came with this image is held. Used to time the producer, never closed.
+    pub ready_fd: Option<i32>,
     pub external: bool,
     pub ready_consumed: bool,
 }

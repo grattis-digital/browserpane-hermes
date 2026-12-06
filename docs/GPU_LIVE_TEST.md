@@ -42,11 +42,14 @@ still ends the sleep early.
 
 About once a minute while frames flow, and at the end of a session, the worker
 logs one `GPU tail stats:` line: packets sent, unchanged frames, bytes, and for
-the spans wait (change noticed to capture), acquire, encode, write and ack the
-count, mean, maximum and a bucketed distribution in milliseconds. These are
-wall-clock spans of the tile thread, including scheduling and the wait for the
-GPU. They are not shader time, viewer latency or a frame rate. Both behaviours
-are unit-tested and pass the software fixtures; neither has run on V3D.
+the spans wait (change noticed to capture), acquire, source, encode, write and
+ack the count, mean, maximum and a bucketed distribution in milliseconds.
+`source` is the part of `encode` that passed before the display's copy into the
+leased frame had completed, so `encode` minus `source` approximates the
+worker's own GPU work. These are wall-clock spans of the tile thread, including
+scheduling and the wait for the GPU. They are not shader time, viewer latency
+or a frame rate. Both behaviours are unit-tested and pass the software
+fixtures.
 
 ## Frame production and the advertised refresh
 
