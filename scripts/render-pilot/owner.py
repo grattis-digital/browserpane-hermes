@@ -18,6 +18,7 @@ class RenderOwner:
     def __init__(self, config):
         assert config["allowLan"] is True and config["mode"] in ("cpu", "gpu-tail")
         self.features = self.features_from(config)
+        self.lab = self.lab_from(config)
         self.custom_chromium = CustomChromium.parse(config)
         self.config, self.token = config, str(uuid.uuid4())
         self.stock_trace = StockTrace(self)
@@ -43,7 +44,7 @@ class RenderOwner:
         self.firewall_before = self.firewall.command("-S", "DOCKER-USER").stdout
         self.input_before = self.firewall.command("-S", "INPUT").stdout
         self.record = {"token": self.token, "mode": config["mode"], "images": self.images, "containers": self.containers,
-                       "features": self.features,
+                       "features": self.features, "lab": self.lab,
                        "customChromium": self.custom_chromium,
                        "expected": self.expected, "originalServices": self.original,
                        "firewallBefore": self.firewall_before, "inputBefore": self.input_before,
@@ -56,6 +57,22 @@ class RenderOwner:
         assert not (features["stockGpuTrace"] and (features["nativeDamageTrace"] or config.get("customChromium"))), "Stock trace cannot mix with custom/native trace"
         assert not features["stockGpuTrace"] or features["stockGpuWorkloads"], "Stock trace requires bounded stock workloads"
         return features
+
+    # Rendering experiments for a matched A/B: none of these touches the sandbox, the
+    # X11 backend, the GL backend or what the GPU readiness check requires.
+    LAB_FLAGS = (r"--gpu-rasterization-msaa-sample-count=(0|2|4|8)", r"--num-raster-threads=[1-4]",
+                 r"--default-tile-(width|height)=(256|384|512|1024)", r"--enable-zero-copy",
+                 r"--enable-native-gpu-memory-buffers")
+
+    @classmethod
+    def lab_from(cls, config):
+        flags, shares, nice = config.get("chromiumFlags", []), config.get("cpuShares", 128), config.get("niceLimit", False)
+        assert type(flags) is list and len(flags) <= 8 and all(type(flag) is str for flag in flags), "Chromium flags must be a short list"
+        assert all(any(re.fullmatch(pattern, flag) for pattern in cls.LAB_FLAGS) for flag in flags), "Unqualified Chromium flag"
+        assert len({flag.split("=")[0] for flag in flags}) == len(flags), "Repeated Chromium flag"
+        assert type(shares) is int and shares in (128, 512, 1024), "CPU shares must be 128, 512 or 1024"
+        assert type(nice) is bool, "niceLimit must be a boolean"
+        return {"chromiumFlags": flags, "cpuShares": shares, "niceLimit": nice}
 
     @staticmethod
     def docker(*args, timeout=20):
@@ -100,7 +117,7 @@ class RenderOwner:
         image = self.images[role]
         identifier = self.docker("create", "--name", self.prefix + "-" + role, "--label", self.LABEL + "=" + self.token,
             "--restart=no", "--user=10000:10000", "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
-            "--cpu-shares=128", "--log-opt=max-size=5m", "--log-opt=max-file=2", *args, image)
+            "--cpu-shares=" + str(self.lab["cpuShares"]), "--log-opt=max-size=5m", "--log-opt=max-file=2", *args, image)
         self.containers[role] = identifier
         info = self.inspect("container", identifier)
         host = info["HostConfig"]
@@ -111,7 +128,10 @@ class RenderOwner:
         assert not host["Privileged"] and not host["CapAdd"] and host["CapDrop"] == ["ALL"]
         assert host["RestartPolicy"]["Name"] == "no" and host["NetworkMode"] != "host"
         assert not host["PidMode"] and host["Memory"] > 0 and host["PidsLimit"] > 0
-        assert host["CpuQuota"] == 0 and host["NanoCpus"] == 0
+        assert host["CpuQuota"] == 0 and host["NanoCpus"] == 0 and host["CpuShares"] == self.lab["cpuShares"]
+        # RLIMIT_NICE 28 lets a process ask for nice -8 without any capability.
+        nice = [{"Name": "nice", "Hard": 28, "Soft": 28}] if role == "browser" and self.lab["niceLimit"] else []
+        assert (host["Ulimits"] or []) == nice
         if role == "display":
             assert not host["PortBindings"] and host["NetworkMode"] == "none"
         else:
@@ -192,6 +212,7 @@ class RenderOwner:
         else:
             extra = ["--shm-size=256m"]
         self.create("browser", ["--network", self.network, "--memory=1536m", "--memory-swap=1536m", "--pids-limit=512",
+            *(["--ulimit", "nice=28:28"] if self.lab["niceLimit"] else []),
             "--security-opt", "seccomp=" + str(self.code / "chromium-seccomp.json"),
             "--tmpfs=/tmp:size=768m,mode=1777,nosuid,nodev", "--tmpfs=/data:size=256m,uid=10000,gid=10000,mode=0700",
             "--tmpfs=/shared:size=128m,uid=10000,gid=10000,mode=0700", *extra,
@@ -213,13 +234,13 @@ class RenderOwner:
             "-e", "BPANE_EXPERIMENTAL_DAMAGE_ANALYSIS=" + str(int(self.features["damageAnalysis"])),
             "-e", "BPANE_DEVICE_SCALE=1", "-e", "BPANE_URL=about:blank", "-e", "RUST_LOG=warn",
             *CustomChromium.environment(self.custom_chromium),
-            "-e", "BPANE_CHROMIUM_SANDBOX_MODE=strict", "-e", "BPANE_CHROMIUM_EXTRA_FLAGS=--disable-setuid-sandbox"])
+            "-e", "BPANE_CHROMIUM_SANDBOX_MODE=strict", "-e", "BPANE_CHROMIUM_EXTRA_FLAGS=" + " ".join(["--disable-setuid-sandbox", *self.lab["chromiumFlags"]])])
         self.ready("browser")
         self.owned("browser")
         custom = CustomChromium.verify(self)
         self.docker("exec", "-d", self.containers["browser"], "node", "/pilot/proxy.ts")
         return {"token": self.token, "mode": config["mode"], "images": self.images,
-                "features": self.features,
+                "features": self.features, "lab": self.lab,
                 "customChromium": custom,
                 "url": "https://" + config["hostIp"] + ":" + str(config["tcpPort"]) + "/browser/"}
 

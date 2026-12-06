@@ -87,6 +87,20 @@ classifier optimization. New diagnostic runs require a 0025-capable image and
 include damage admission reasons and current/previous/reused/inactive hash counts;
 see [the follow-up evidence](../../docs/DAMAGE_DIRECTED_ANALYSIS.md).
 
+Three further optional settings select a rendering experiment for a matched A/B;
+each is recorded in the owner record and the report. `chromiumFlags` is a list
+of at most eight flags from a fixed set: `--gpu-rasterization-msaa-sample-count`
+(0, 2, 4, 8), `--num-raster-threads` (1–4), `--default-tile-width`/`-height`
+(256, 384, 512, 1024), `--enable-zero-copy` and
+`--enable-native-gpu-memory-buffers`. Anything else is rejected before Docker is
+touched, including sandbox, GL-backend and rasterization switches, which the
+launcher or the GPU readiness check would refuse anyway. `cpuShares` (128
+default, 512 or 1024) replaces the low weight of both disposable containers;
+a higher weight takes CPU from the host's other services for the run.
+`niceLimit: true` gives the browser container `RLIMIT_NICE` 28, so Chromium's
+own request for a higher GPU-process priority can succeed without a capability.
+Change one setting per pair of runs and keep images and workload identical.
+
 `nativeDamageTrace` is a separate default-false boolean. It replaces the normal
 latency phases with six finite CDP inputs on the token-checked synthetic page,
 recording Chromium compositor/EGL events. Copy `diagnostic-cdp.ts`,

@@ -23,6 +23,21 @@ class OwnerTests(unittest.TestCase):
                 RenderOwner.features_from(config)
         self.assertTrue(RenderOwner.features_from({"stockGpuTrace": True, "stockGpuWorkloads": True})["stockGpuTrace"])
 
+    def test_rendering_experiments_accept_only_qualified_flags_and_resources(self):
+        self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False})
+        chosen = {"chromiumFlags": ["--gpu-rasterization-msaa-sample-count=0", "--num-raster-threads=3",
+                                    "--default-tile-width=512", "--default-tile-height=512", "--enable-zero-copy"],
+                  "cpuShares": 1024, "niceLimit": True}
+        self.assertEqual(RenderOwner.lab_from(chosen), chosen)
+        for flags in (["--no-sandbox"], ["--disable-gpu-sandbox"], ["--use-angle=vulkan"], ["--disable-gpu-rasterization"],
+                      ["--num-raster-threads=3 --no-sandbox"], ["--num-raster-threads=9"], ["--enable-zero-copy=1"],
+                      ["--num-raster-threads=2", "--num-raster-threads=3"], "--enable-zero-copy", [1], ["--enable-zero-copy"] * 9):
+            with self.assertRaises(AssertionError, msg=flags):
+                RenderOwner.lab_from({"chromiumFlags": flags})
+        for key, value in (("cpuShares", 2048), ("cpuShares", "512"), ("cpuShares", True), ("niceLimit", 1), ("niceLimit", "true")):
+            with self.assertRaises(AssertionError, msg=key):
+                RenderOwner.lab_from({key: value})
+
     def fixture(self):
         owner = RenderOwner.__new__(RenderOwner)
         owner.token, owner.containers = "fixture", {"browser": "a" * 64}
