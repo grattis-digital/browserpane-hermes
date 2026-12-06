@@ -180,8 +180,8 @@ packet bytes for the same frames; they differ only in GPU work.
 
 | Variant | Stages |
 |---|---|
-| `base` (default) | `tail-index`, `tail-select`, `tail-analyze`, `tail-qoi`, `tail-scan`, `tail-clear`, `tail-pack` |
-| `lean` | `tail-motion`, `tail-compare`, `tail-classify`, `tail-segments`, `tail-layout`, `tail-emit` |
+| `lean` (default) | `tail-motion`, `tail-compare`, `tail-classify`, `tail-segments`, `tail-layout`, `tail-emit` |
+| `base` | the original seven: `tail-index`, `tail-select`, `tail-analyze`, `tail-qoi`, `tail-scan`, `tail-clear`, `tail-pack` |
 | `split` | `tail-motion`, `tail-compare`, `tail-classify`, then `base`'s last four |
 
 - `tail-motion` is `tail-index` and `tail-select` in one workgroup: a lane
@@ -202,20 +202,40 @@ packet bytes for the same frames; they differ only in GPU work.
 report names them in `variant`); the pilot passes its `--tail-variant` through.
 The live worker reads `BPANE_GPU_TAIL_VARIANT` from the display container's
 environment. An unknown name is an error in both places, not a fallback. The
-default is `base` everywhere.
+default is `lean` everywhere: the worker, the pilots and `compose.gpu.yaml`.
 
-What is verified: on software Vulkan with validation, the Docker build exports
-the full 63-step fixture with each variant and requires the default's exact
-wire bytes, the video tile tests run every variant and compare their packets,
-and the stage diagnostic compares its fifteen pairs. That is correctness on
-llvmpipe only. **No variant has been timed or run on V3D**; which one is
-faster there, and whether the hardware output is identical too, is what
-`--tail-stages` on a Pi is for. The cache lookup's way order depends on the
-order in which invocations insert, as it always did; software execution makes
-it repeatable, hardware need not, so two hardware runs of even one variant
-could choose a different, equally valid cache reference for duplicated tiles.
+What the software build verifies, for every variant: on software Vulkan with
+validation, the Docker build exports the full 63-step fixture with each
+variant and requires the default's exact wire bytes, the video tile tests run
+every variant and compare their packets, and the stage diagnostic compares its
+frame pairs. That is correctness on llvmpipe, never speed.
 
-The new shaders were shaped against the instruction and thread counts that
+What was run on hardware, on one Raspberry Pi 4 (V3D 4.2, Mesa 25.0.7), for
+`lean`, `base` and `split`: `--tail-stages` reported identical packets from
+all three for its fifteen pairs; the 63-step `--tail` evidence run passed with
+`lean`; three live render-pilot runs with `lean` passed their pixel oracles.
+Median completion time of the whole stage list in that diagnostic, in
+milliseconds:
+
+| Pair | 1280×720 `base` / `lean` / `split` | 1920×1080 `base` / `lean` / `split` |
+|---|---|---|
+| unchanged | 16.87 / 5.31 / 5.39 | 34.55 / 10.51 / 10.60 |
+| small change | 17.00 / 5.46 / 5.56 | 34.73 / 10.60 / 10.65 |
+| scroll | 21.28 / 9.39 / 10.77 | 41.80 / 16.77 / 18.83 |
+| noise in one tile | 17.29 / 5.51 / 5.90 | 35.08 / 10.68 / 11.09 |
+| refresh | 38.98 / 26.66 / 34.34 | 83.56 / 56.41 / 73.70 |
+
+These are latencies of an isolated worker on synthetic frame pairs on that one
+device: they are not frame rates, include no browser sharing the GPU, and say
+nothing about other devices or driver versions. A frame in which every tile
+changes still costs tens of milliseconds, most of it in `tail-classify` and
+`tail-segments`. The cache lookup's way order depends on the order in which
+invocations insert, as it always did; software execution makes it repeatable,
+hardware need not, so two hardware runs of even one variant could choose a
+different, equally valid cache reference for duplicated tiles. That did not
+occur in the runs above.
+
+The shaders were shaped against the instruction and thread counts that
 Mesa's V3D compiler reports for them (`VK_KHR_pipeline_executable_properties`
 on a no-op DRM device, no hardware). The optional, ARM64-only target
 reproduces them with the image's own Mesa package and exports the report, the

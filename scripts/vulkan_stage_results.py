@@ -6,8 +6,8 @@ BACK = ("tail-qoi", "tail-scan", "tail-clear", "tail-pack")
 FRONT = ("tail-motion", "tail-compare", "tail-classify")
 # Every stage list the worker can run, the default first.
 VARIANTS = (
-    ("base", ("tail-index", "tail-select", "tail-analyze") + BACK),
     ("lean", FRONT + ("tail-segments", "tail-layout", "tail-emit")),
+    ("base", ("tail-index", "tail-select", "tail-analyze") + BACK),
     ("split", FRONT + BACK),
 )
 CASES = (("unchanged", 0, True), ("small", 1, True), ("scroll", 4, True), ("noise", 6, True), ("refresh", 0, False))

@@ -11,10 +11,11 @@ STEPS = (
     ("solid-last-pixel", 8, 0, 0), ("solid-repair", 2, 0, 0), ("reconnect", 0, 0, 3),
 )
 DIMENSIONS = ((1280, 720), (1365, 767), (1920, 1080))
-VARIANTS = ("base", "lean", "split")
+# The default stage list first.
+VARIANTS = ("lean", "base", "split")
 
 
-def summary(result, *, software=False, validation=False, variant="base"):
+def summary(result, *, software=False, validation=False, variant="lean"):
     assert result["schema"] == 1 and result["mode"] == "vulkan-gpu-tail"
     # The stage list that ran; every one must pass the same evidence.
     assert variant in VARIANTS and result["variant"] == variant

@@ -4,9 +4,10 @@
 use super::{Groups, Variant};
 
 #[test]
-fn the_default_is_the_original_stage_list() {
-    assert_eq!(Variant::default(), Variant::Base);
-    assert_eq!(Variant::ALL[0], Variant::Base);
+fn the_default_is_lean_and_the_original_stage_list_stays_selectable() {
+    assert_eq!(Variant::default(), Variant::Lean);
+    assert_eq!(Variant::ALL[0], Variant::Lean);
+    assert_eq!(Variant::parse("base"), Some(Variant::Base));
     let names: Vec<&str> = Variant::Base.stage_names().collect();
     assert_eq!(
         names,

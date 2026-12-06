@@ -82,12 +82,12 @@ const SPLIT: [Stage; 7] = [
 /// A stage list of the tail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Variant {
-    /// The original seven stages.
-    #[default]
-    Base,
     /// A lean difference pass before the classification, the motion search
     /// and selection in one workgroup, and the stream written word by word.
+    #[default]
     Lean,
+    /// The original seven stages.
+    Base,
     /// Lean's motion, difference and classification stages with the original
     /// encoding and stream stages, to rank the two halves separately.
     Split,
@@ -95,7 +95,7 @@ pub enum Variant {
 
 impl Variant {
     /// Every variant, the default first.
-    pub const ALL: [Self; 3] = [Self::Base, Self::Lean, Self::Split];
+    pub const ALL: [Self; 3] = [Self::Lean, Self::Base, Self::Split];
 
     /// The name used on the command line, in the environment and in reports.
     pub fn name(self) -> &'static str {

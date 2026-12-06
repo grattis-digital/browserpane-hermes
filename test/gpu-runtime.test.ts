@@ -111,10 +111,10 @@ test('the advertised refresh is a display-only lab setting whose default changes
   assert.doesNotMatch(readFileSync('compose.yaml', 'utf8'), /BPANE_GPU_REFRESH_HZ/);
   assert.match(readFileSync('native/gpu-dummy/src/policy.rs', 'utf8'), /pub const NATIVE_REFRESH_HZ: u32 = 60;/);
 });
-test('the capture worker stage list is a display-only lab setting that defaults to the original stages', () => {
+test('the capture worker stage list is a display-only setting that defaults to the lean stages', () => {
   const [browser, display] = readFileSync('compose.gpu.yaml', 'utf8').split('\n  gpu-display:\n');
   assert(browser !== undefined && display !== undefined, 'Expected a gpu-display service in the GPU layer');
-  assert.match(display, /BPANE_GPU_TAIL_VARIANT: \$\{BPANE_GPU_TAIL_VARIANT:-base\}/);
+  assert.match(display, /BPANE_GPU_TAIL_VARIANT: \$\{BPANE_GPU_TAIL_VARIANT:-lean\}/);
   assert.doesNotMatch(browser, /BPANE_GPU_TAIL_VARIANT/);
   assert.doesNotMatch(readFileSync('compose.yaml', 'utf8'), /BPANE_GPU_TAIL_VARIANT/);
   assert.match(display, /BPANE_GPU_KEEP_WARM_MS: \$\{BPANE_GPU_KEEP_WARM_MS:-0\}/);

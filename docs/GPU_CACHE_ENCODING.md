@@ -34,11 +34,11 @@ One differing RGB bit anywhere, including the last pixel of a partial edge tile,
 rejects Fill. Unchanged flat tiles emit nothing. This classification precedes
 hashing, cache candidate verification and QOI, all on the GPU.
 
-The seven shader dispatches stay in one command buffer. Two experimental
-alternative stage lists with the same output bytes, selectable for lab runs
-and not the default, are described under
+The shader dispatches stay in one command buffer: six in the default `lean`
+stage list (five for a refresh), seven in the original `base` list, which
+remains selectable and emits the same bytes. See
 [tail variants](../native/vulkan-lease/README.md#tail-variants); the rest of
-this paragraph holds for them as well. Producer sync-file waits
+this paragraph holds for every list. Producer sync-file waits
 and foreign image acquire/release are part of that same submission. There is no
 intermediate fence wait, CPU damage list, CPU hash computation, raw tile readback,
 CPU encoder, or CPU packet repacking. Dispatch dimensions are fixed from geometry;

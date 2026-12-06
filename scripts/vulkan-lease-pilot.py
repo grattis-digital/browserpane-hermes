@@ -28,12 +28,12 @@ class VulkanPilot(module.DisplayPilot):
         return item
 
     def run_vulkan(self, validation, inspect_inputs=False, audit=False, counters=False, tail=False, stages=False,
-                   variant="base"):
+                   variant="lean"):
         assert not (audit and inspect_inputs)
         assert not (tail and (audit or inspect_inputs))
         assert not (stages and (tail or audit or inspect_inputs))
         assert not counters or audit
-        assert variant in VARIANTS and (tail or variant == "base")
+        assert variant in VARIANTS and (tail or variant == VARIANTS[0])
         # Reject an incompatible image before creating any owned container.
         self.require_layout(self.inspect("image", self.image))
         self.create()
@@ -51,7 +51,7 @@ class VulkanPilot(module.DisplayPilot):
             *(["--inspect-inputs"] if inspect_inputs else []),
             *(["--audit-counters" if counters else "--audit"] if audit else []),
             *(["--tail-export" if validation else "--tail"] if tail else []),
-            *(["--tail-variant=" + variant] if variant != "base" else []),
+            *(["--tail-variant=" + variant] if tail else []),
             *(["--tail-stages"] if stages else []),
             timeout=deadline+5, check=False)
         self.report["consumerLog"] = result.stderr[-60000:]
@@ -95,12 +95,12 @@ def main():
     parser.add_argument("--audit", action="store_true", help="Stage/serial/batch audit; no browser or timed output copies")
     parser.add_argument("--audit-counters", action="store_true", help="Separate audit with own-client DRM engine/job counters")
     parser.add_argument("--tail", action="store_true", help="GPU cache/QOI/wire state machine; no live browser")
-    parser.add_argument("--tail-variant", choices=VARIANTS, default="base",
+    parser.add_argument("--tail-variant", choices=VARIANTS, default=VARIANTS[0],
                         help="Stage list of the --tail evidence run; --tail-stages times all of them")
     parser.add_argument("--tail-stages", action="store_true",
                         help="Per-stage completion times of every tail variant; attribution only")
     args = parser.parse_args()
-    if args.tail_variant != "base" and not args.tail:
+    if args.tail_variant != VARIANTS[0] and not args.tail:
         parser.error("--tail-variant selects the stages of --tail")
     pilot = VulkanPilot(args.image, args.render, args.render_gid, args.output_dir, lease=True)
     def interrupted(signum, frame):

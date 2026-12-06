@@ -40,7 +40,7 @@ class StageResultsTest(unittest.TestCase):
         self.assertEqual((case["identical"], case["outputBytes"]), (True, 10))
 
     def test_variant_table(self):
-        self.assertEqual([name for name, _ in VARIANTS], ["base", "lean", "split"])
+        self.assertEqual([name for name, _ in VARIANTS][:3], ["lean", "base", "split"])
         for name, stages in VARIANTS:
             self.assertEqual(len(set(stages)), len(stages), name)
             self.assertEqual(len(PREFIX[name]), len(stages), name)
@@ -67,10 +67,10 @@ class StageResultsTest(unittest.TestCase):
                            ("qoi", -1), ("fills", 1.0), ("scroll", 65), ("variants", [])):
             with self.subTest(key=key, value=value), self.assertRaises(AssertionError):
                 result = fixture(); result["cases"][0][key] = value; summary(result)
-        for key, value in (("name", "lean"), ("outputBytes", 9), ("outputBytes", "10"), ("outputDigest", "00FF" * 4),
-                           ("outputDigest", "00ff"), ("outputDigest", 255), ("prefixMs", [1.0] * 6),
-                           ("prefixMs", [1.0] * 6 + [float("nan")]), ("prefixMs", [1.0] * 6 + [-1.0]),
-                           ("prefixMs", [1.0] * 6 + ["1"])):
+        for key, value in (("name", "base"), ("outputBytes", 9), ("outputBytes", "10"), ("outputDigest", "00FF" * 4),
+                           ("outputDigest", "00ff"), ("outputDigest", 255), ("prefixMs", [1.0] * 5),
+                           ("prefixMs", [1.0] * 5 + [float("nan")]), ("prefixMs", [1.0] * 5 + [-1.0]),
+                           ("prefixMs", [1.0] * 5 + ["1"])):
             with self.subTest(key=key, value=value), self.assertRaises(AssertionError):
                 result = fixture(); result["cases"][0]["variants"][0][key] = value; summary(result)
         result = fixture(); result["cases"][0]["variants"][1], result["cases"][0]["variants"][2] = (

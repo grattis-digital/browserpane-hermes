@@ -72,7 +72,7 @@ class RenderOwner:
         flags, shares, nice = config.get("chromiumFlags", []), config.get("cpuShares", 128), config.get("niceLimit", False)
         refresh = config.get("refreshHz", 60)
         pacing, hold = config.get("presentPacing", "off"), config.get("presentHoldMs", 100)
-        variant = config.get("tailVariant", "base")
+        variant = config.get("tailVariant", "lean")
         warm = config.get("keepWarmMs", 0)
         assert type(flags) is list and len(flags) <= 8 and all(type(flag) is str for flag in flags), "Chromium flags must be a short list"
         assert all(any(re.fullmatch(pattern, flag) for pattern in cls.LAB_FLAGS) for flag in flags), "Unqualified Chromium flag"
@@ -88,8 +88,8 @@ class RenderOwner:
         assert type(hold) is int and 20 <= hold <= 500, "presentHoldMs must be a whole number from 20 to 500"
         assert hold == 100 or pacing == "paced", "presentHoldMs needs presentPacing paced"
         # The worker's stage list; every variant must emit the same bytes.
-        assert variant in ("base", "lean", "split"), "tailVariant must be base, lean or split"
-        assert variant == "base" or config.get("mode") == "gpu-tail", "tailVariant needs the gpu-tail display"
+        assert variant in ("lean", "base", "split"), "tailVariant must be lean, base or split"
+        assert variant == "lean" or config.get("mode") == "gpu-tail", "tailVariant needs the gpu-tail display"
         # How long the worker keeps the GPU from suspending after a capture.
         assert type(warm) is int and 0 <= warm <= 60000, "keepWarmMs must be a whole number from 0 to 60000"
         assert warm == 0 or config.get("mode") == "gpu-tail", "keepWarmMs needs the gpu-tail display"

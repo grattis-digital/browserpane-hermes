@@ -33,12 +33,18 @@ is unchanged.
 - Vulkan pilot: `--tail-stages` attributes the worker's completion time to its
   GPU stages for fixed frame pairs, for every tail variant in one run, and
   reports whether the variants emitted identical packets.
-- Vulkan worker: two alternative stage lists, `lean` and `split`, selectable
-  with `--tail-variant` or `BPANE_GPU_TAIL_VARIANT`; `base` stays the default.
-  They put a lean difference pass before the classification, merge the motion
-  stages, and (`lean`) write the stream a word at a time. The Docker build
-  requires each to export the default's exact wire bytes on software Vulkan.
-  Not yet run or timed on V3D; see `native/vulkan-lease/README.md`.
+- Vulkan worker: the stage list is selectable with `--tail-variant` or
+  `BPANE_GPU_TAIL_VARIANT`, and `lean` is now the default in the worker, the
+  pilots and `compose.gpu.yaml`; the original `base` and the lab mix `split`
+  stay selectable. `lean` puts a lean difference pass before the
+  classification, merges the motion stages and writes the stream a word at a
+  time. The Docker build requires every list to export the default's exact
+  wire bytes on software Vulkan. On one Raspberry Pi 4 the three lists emitted
+  identical packets in the stage diagnostic, `lean` passed the 63-step
+  evidence run and three live pilot runs, and an unchanged 1280×720 frame
+  completed in 5.3 ms instead of 16.9 ms in that diagnostic (a full refresh:
+  26.7 ms instead of 39.0 ms). Isolated-worker latencies on that device, not
+  frame rates; see `native/vulkan-lease/README.md`.
 - Optional `vulkan-v3dv-statistics` build target: the instruction and thread
   counts Mesa's V3D compiler reports for the tail programs, on Mesa's no-op
   DRM shim. Compile statistics without hardware, not timings.

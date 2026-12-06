@@ -5,7 +5,7 @@ from vulkan_tail_results import summary, STEPS, DIMENSIONS, VARIANTS
 
 
 def fixture():
-    result = {"schema": 1, "mode": "vulkan-gpu-tail", "software": False, "validation": False, "variant": "base",
+    result = {"schema": 1, "mode": "vulkan-gpu-tail", "software": False, "validation": False, "variant": "lean",
         "intermediateReadbacks": 0, "senderRawPixelCopies": 0, "validationErrors": 0, "pixelErrors": 0,
         "accepted": 57, "dropped": 3, "cacheMisses": 3, "steps": []}
     for width, height in DIMENSIONS:
@@ -43,7 +43,7 @@ class TailResultsTest(unittest.TestCase):
             result = fixture(); result["variant"] = name
             self.assertEqual(len(summary(result, variant=name)), 63)
         # The report must name the stage list that was asked for.
-        for reported, expected in (("lean", "base"), ("base", "lean"), ("fast", "fast"), (None, "base")):
+        for reported, expected in (("lean", "base"), ("base", "lean"), ("fast", "fast"), (None, "lean")):
             with self.subTest(reported=reported), self.assertRaises(AssertionError):
                 result = fixture(); result["variant"] = reported; summary(result, variant=expected)
         result = fixture(); del result["variant"]
