@@ -87,7 +87,7 @@ classifier optimization. New diagnostic runs require a 0025-capable image and
 include damage admission reasons and current/previous/reused/inactive hash counts;
 see [the follow-up evidence](../../docs/DAMAGE_DIRECTED_ANALYSIS.md).
 
-Four further optional settings select a rendering experiment for a matched A/B;
+Six further optional settings select a rendering experiment for a matched A/B;
 each is recorded in the owner record and the report. `chromiumFlags` is a list
 of at most eight flags from a fixed set: `--gpu-rasterization-msaa-sample-count`
 (0, 2, 4, 8), `--num-raster-threads` (1–4), `--default-tile-width`/`-height`
@@ -103,6 +103,11 @@ own request for a higher GPU-process priority can succeed without a capability.
 `BPANE_GPU_REFRESH_HZ` on the display, which then advertises that refresh to
 Chromium; it needs a display image that knows the setting, see
 [frame production](../../docs/GPU_LIVE_TEST.md#frame-production-and-the-advertised-refresh).
+`presentPacing` (`off` default, `vsync` or `paced`, `gpu-tail` only) selects an
+arm of the [present pacing](../../docs/GPU_LIVE_TEST.md#present-pacing-by-the-capture-worker) experiment: `vsync` only starts
+Chromium without `--disable-gpu-vsync`, `paced` also sets
+`BPANE_GPU_PRESENT_PACING=1` on the display, with `presentHoldMs` (100 default,
+20 to 500) as its hold time. Both images must contain the setting.
 Change one setting per pair of runs and keep images and workload identical.
 
 `nativeDamageTrace` is a separate default-false boolean. It replaces the normal

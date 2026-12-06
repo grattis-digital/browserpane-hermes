@@ -25,6 +25,58 @@ test('V3D changes only graphics flags and requires the qualified X11 backend', (
     assert.throws(() => args(mode, backend, options), error => status(error) === 64);
   }
 });
+test('present pacing is an explicit opt-in that only removes the vsync-disabling flag', () => {
+  const paced = (pacing: string, mode: string, backend: string, flags: readonly string[]) => execFileSync('bash', ['-c',
+    'source "$1"; mode=$2; shift 2; bpane_chromium_args "$mode" "$@" || exit $?; printf "%s\\0" "${BPANE_CHROMIUM_ARGS[@]}"',
+    'gpu-test', wrapper, mode, ...flags], { encoding: 'utf8', env: { ...process.env,
+    BPANE_GPU_PRESENT_PACING: pacing, BPANE_X11_BACKEND: backend } }).split('\0').filter(Boolean);
+  const flags = ['--disable-gpu', '--ozone-platform=x11', '--disable-gpu-vsync', '--disable-gpu-vsync=1', 'about:blank'];
+  const graphics = ['--use-gl=angle', '--use-angle=gles-egl', '--enable-gpu-rasterization'];
+  // 0 is exactly the unset behaviour, including a caller's own copy of the flag.
+  assert.deepEqual(paced('0', 'v3d', 'gpu-dummy', flags), args('v3d', 'gpu-dummy', flags));
+  assert.deepEqual(paced('0', 'v3d', 'gpu-dummy', flags), [...flags.slice(1), ...graphics, '--disable-gpu-vsync']);
+  assert.deepEqual(paced('0', 'cpu', 'dummy', flags), flags);
+  assert.deepEqual(paced('1', 'v3d', 'gpu-dummy', flags), ['--ozone-platform=x11', 'about:blank', ...graphics]);
+  for (const [pacing, mode, backend] of [['1', 'cpu', 'dummy'], ['1', 'cpu', 'gpu-dummy'], ['1', 'v3d', 'dummy'],
+    ['', 'v3d', 'gpu-dummy'], ['true', 'v3d', 'gpu-dummy'], ['2', 'v3d', 'gpu-dummy'], ['2', 'cpu', 'dummy']] satisfies [string, string, string][]) {
+    assert.throws(() => paced(pacing, mode, backend, []), error => status(error) === 64, `${pacing} ${mode} ${backend}`);
+  }
+  const gate = readFileSync('server/check-gpu.ts', 'utf8');
+  assert.match(gate, /BPANE_GPU_PRESENT_PACING \?\? '0'/);
+  assert.match(gate, /require\(\['0', '1'\]\.includes\(pacing\), 'GPU_PRESENT_PACING_INVALID'\)/);
+  assert.match(gate, /requireVsync: pacing === '1'/);
+  // One host variable reaches both halves and defaults to off; only the display has a hold time.
+  const [browser, display] = readFileSync('compose.gpu.yaml', 'utf8').split('\n  gpu-display:\n');
+  assert(browser !== undefined && display !== undefined, 'Expected a gpu-display service in the GPU layer');
+  for (const service of [browser, display]) assert.match(service, /BPANE_GPU_PRESENT_PACING: \$\{BPANE_GPU_PRESENT_PACING:-0\}/);
+  assert.match(display, /BPANE_GPU_PRESENT_HOLD_MS: \$\{BPANE_GPU_PRESENT_HOLD_MS:-100\}/);
+  assert.doesNotMatch(browser, /BPANE_GPU_PRESENT_HOLD_MS/);
+  assert.doesNotMatch(readFileSync('compose.yaml', 'utf8'), /BPANE_GPU_PRESENT/);
+});
+test('with present pacing the gate rejects a browser that still reports the vsync-disabling flag', async () => {
+  const fake = (commandLine: unknown) => class extends EventEmitter {
+    constructor() { super(); queueMicrotask(() => this.emit('open')); }
+    send() {
+      queueMicrotask(() => this.emit('message', JSON.stringify({ id: 1, result: { commandLine, gpu: {
+        auxAttributes: { glRenderer: 'V3D', sandboxed: true, processCrashCount: 0 },
+        featureStatus: { gpu_compositing: 'enabled', rasterization: 'enabled_force' },
+      } } })));
+    }
+    close() { this.emit('close'); }
+    terminate() { this.emit('close'); }
+  };
+  const response = async () => ({ ok: true, json: async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/browser/test' }) });
+  const check = (commandLine: unknown, requireVsync: boolean) => new GpuStatus(response, fake(commandLine)).check({ requireVsync });
+  for (const line of ['/usr/lib/chromium/chromium --use-angle=gles-egl --disable-gpu-vsync about:blank',
+    '--disable-gpu-vsync', 'chromium --disable-gpu-vsync=1 --ozone-platform=x11']) {
+    await assert.rejects(check(line, true), { code: 'GPU_VSYNC_DISABLED' });
+    await check(line, false);
+  }
+  // No positive evidence: a different flag, no reported command line, or a non-string.
+  for (const line of ['chromium --use-angle=gles-egl about:blank', 'chromium --disable-gpu-vsync-extra', '', undefined, 7]) {
+    await check(line, true);
+  }
+});
 test('GPU display stays private and explicit; discovery uses stable driver identity', () => {
   const config = readFileSync('compose.gpu.yaml', 'utf8');
   assert.match(config, /network_mode: none/);

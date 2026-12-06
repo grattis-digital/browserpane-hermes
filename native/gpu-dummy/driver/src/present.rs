@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Present: real copy-present through Xorg on a synthetic 60 Hz clock with
 //! bounded timer delivery. No fictitious pageflip, scanout completion or fence.
+//! With the opt-in pacer, the lease consumer decides when an event may go.
 
 use crate::screen::Screen;
 use crate::state::{self, ScreenPrivate};
-use crate::xorg::{BAD_ALLOC, SUCCESS};
+use crate::xorg::{self, BAD_ALLOC, SUCCESS};
 use crate::{TEST_SOFTWARE, sys};
+use bpane_gpu_dummy::pacing::{Pacer, PacingStats};
 use core::ffi::{c_int, c_void};
 use core::ptr::null_mut;
+use std::ffi::CString;
 
 /// Events delivered per timer callback. Reentrant notification may queue more
 /// work; it must yield to Xorg instead of spinning indefinitely.
@@ -65,7 +68,7 @@ unsafe extern "C" fn timer_fired(
     // Deliver only events due at this one sample.
     let sample = now_us();
     for _ in 0..MAX_EVENTS_PER_TICK {
-        let due = private.state.borrow_mut().clock.pop_due(sample);
+        let due = private.state.borrow_mut().pop_due(sample);
         let Some((id, ust, msc)) = due else {
             break;
         };
@@ -73,7 +76,101 @@ unsafe extern "C" fn timer_fired(
         // `queue_vblank` or `abort_vblank` from inside this call.
         unsafe { sys::present_event_notify(id, ust, msc) };
     }
-    private.state.borrow_mut().clock.delay_ms(now_us())
+    let (report, delay) = {
+        let mut state = private.state.borrow_mut();
+        let report = state.pacer.as_mut().and_then(|pacer| pacer.report(sample));
+        (report, state.delay_ms(now_us()))
+    };
+    if let Some(stats) = report {
+        log_stats(private, "interval", stats);
+    }
+    delay
+}
+
+/// One line of pacing counters, cumulative since the consumer attached.
+fn log_stats(private: &ScreenPrivate, reason: &str, stats: PacingStats) {
+    let crtc = private.state.borrow().crtc;
+    // SAFETY: the state's CRTC is null or the live CRTC of this screen.
+    let screen = unsafe {
+        crtc.as_ref()
+            .and_then(|crtc| Screen::from_raw(crtc.pScreen))
+    };
+    let Some(screen) = screen else {
+        return;
+    };
+    let PacingStats {
+        acquired,
+        delivered,
+        pulled_in,
+        held,
+        held_us,
+        replaced,
+        parked,
+    } = stats;
+    let held_ms = held_us / 1000;
+    let text = format!(
+        "BPANE_PRESENT_PACING_STATS reason={reason} acquired={acquired} delivered={delivered} \
+         pulled_in={pulled_in} held={held} held_ms={held_ms} replaced={replaced} parked={parked}"
+    );
+    if let Ok(line) = CString::new(text) {
+        xorg::log_always(screen.index(), sys::X_INFO, &line);
+    }
+}
+
+/// Fires the Present timer as soon as a waiting event may go.
+fn rearm(private: &ScreenPrivate) {
+    let (timer, delay) = {
+        let mut state = private.state.borrow_mut();
+        (state.timer, state.delay_ms(now_us()))
+    };
+    // A queued event implies the timer `queue_vblank` created for it.
+    if delay == 0 || timer.is_null() {
+        return;
+    }
+    let data = private.as_callback_data();
+    // SAFETY: the live timer owned by this state, which `TimerSet` reuses; the
+    // callback data outlives it (see `timer_fired`).
+    unsafe { sys::TimerSet(timer, 0, delay, Some(timer_fired), data) };
+}
+
+/// The lease consumer acquired the frame on the root of `screen`.
+pub(crate) fn lease_acquired(screen: Screen) {
+    let Some(private) = screen.private() else {
+        return;
+    };
+    {
+        let mut state = private.state.borrow_mut();
+        let Some(pacer) = state.pacer.as_mut() else {
+            return;
+        };
+        pacer.acquired();
+    }
+    rearm(private);
+}
+
+/// The lease consumer of `screen` is gone: nothing waits for it any more.
+pub(crate) fn lease_detached(screen: Screen) {
+    let Some(private) = screen.private() else {
+        return;
+    };
+    let stats = {
+        let mut state = private.state.borrow_mut();
+        state.pacer.as_mut().and_then(Pacer::detached)
+    };
+    if let Some(stats) = stats {
+        log_stats(private, "detached", stats);
+        rearm(private);
+    }
+}
+
+/// The root of `screen` changed.
+pub(crate) fn root_damaged(screen: Screen) {
+    let Some(private) = screen.private() else {
+        return;
+    };
+    if let Some(pacer) = private.state.borrow_mut().pacer.as_mut() {
+        pacer.damaged(now_us());
+    }
 }
 
 unsafe extern "C" fn queue_vblank(crtc: sys::RRCrtcPtr, id: u64, target: u64) -> sys::Bool {
@@ -87,7 +184,7 @@ unsafe extern "C" fn queue_vblank(crtc: sys::RRCrtcPtr, id: u64, target: u64) ->
         if !state.clock.queue(id, target) {
             return BAD_ALLOC;
         }
-        (state.timer, state.clock.delay_ms(now_us()))
+        (state.timer, state.delay_ms(now_us()))
     };
     // SAFETY: `timer` is null or the live timer owned by this state; the
     // callback data outlives the timer (see `timer_fired`).
@@ -117,7 +214,7 @@ unsafe extern "C" fn abort_vblank(crtc: sys::RRCrtcPtr, id: u64, _target: u64) {
     let idle_timer = {
         let mut state = private.state.borrow_mut();
         state.clock.abort(id);
-        let idle = state.clock.delay_ms(now_us()) == 0;
+        let idle = state.delay_ms(now_us()) == 0;
         Some(state.timer).filter(|timer| idle && !timer.is_null())
     };
     if let Some(timer) = idle_timer {

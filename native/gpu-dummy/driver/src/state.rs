@@ -4,6 +4,7 @@
 use crate::lease::CaptureCell;
 use crate::{dri3, present, sys};
 use bpane_gpu_dummy::clock::PresentClock;
+use bpane_gpu_dummy::pacing::Pacer;
 use core::cell::{RefCell, UnsafeCell};
 use core::ffi::c_void;
 use core::ptr::{NonNull, null, null_mut};
@@ -42,6 +43,8 @@ pub(crate) struct ScreenState {
     pub(crate) capture: *const CaptureCell,
     pub(crate) test_pixels: Option<PixelBuffer>,
     pub(crate) clock: PresentClock,
+    /// Paces Present deliveries by the lease consumer; usually `None`.
+    pub(crate) pacer: Option<Pacer>,
     /// Refresh advertised instead of each requested mode's own; usually `None`.
     pub(crate) refresh: Option<u32>,
     /// Present timer; freed by `CloseScreen` before this state is released.
@@ -50,6 +53,24 @@ pub(crate) struct ScreenState {
     pub(crate) output: sys::RROutputPtr,
     pub(crate) close: sys::CloseScreenProcPtr,
     pub(crate) resources: sys::CreateScreenResourcesProcPtr,
+}
+
+impl ScreenState {
+    /// The next Present event to deliver at `now_us` as `(id, ust, msc)`.
+    pub(crate) fn pop_due(&mut self, now_us: u64) -> Option<(u64, u64, u64)> {
+        match &mut self.pacer {
+            Some(pacer) => pacer.pop_due(&mut self.clock, now_us),
+            None => self.clock.pop_due(now_us),
+        }
+    }
+
+    /// Milliseconds until the Present timer should fire; 0 when none is queued.
+    pub(crate) fn delay_ms(&mut self, now_us: u64) -> u32 {
+        match &mut self.pacer {
+            Some(pacer) => pacer.delay_ms(&mut self.clock, now_us),
+            None => self.clock.delay_ms(now_us),
+        }
+    }
 }
 
 /// Everything Xorg reaches through the driver-private pointer.
@@ -77,12 +98,17 @@ impl ScreenPrivate {
 }
 
 /// Allocates the private and returns the pointer for `driverPrivate`.
-pub(crate) fn install(clock: PresentClock, refresh: Option<u32>) -> *mut c_void {
+pub(crate) fn install(
+    clock: PresentClock,
+    pacer: Option<Pacer>,
+    refresh: Option<u32>,
+) -> *mut c_void {
     let state = ScreenState {
         render: None,
         capture: null(),
         test_pixels: None,
         clock,
+        pacer,
         refresh,
         timer: null_mut(),
         crtc: null_mut(),

@@ -30,6 +30,9 @@ repeat the [hardware qualification](#isolated-raspberry-pi-qualification) first.
   frame periods derived from an epoch rather than accumulated rounding. At most
   256 queued events, duplicate rejection, cancellation and no idle frame timer.
   It is a virtual clock, not physical scanout timing or a throughput guarantee.
+- `src/pacing.rs`: the opt-in present pacing as pure logic over the clock:
+  settings, the hold, park and pull-in rules and their counters. Every wait
+  has a deadline.
 - `src/lease.rs`, `src/lease_wire.rs`, `src/policy.rs`: three-slot lease pool and
   per-slot damage, the `BPANE-GPU-LEASE` request/reply layout (16 and 128 bytes,
   with compile-time size/offset assertions and exact byte fixtures), and the
@@ -74,6 +77,16 @@ repeat the [hardware qualification](#isolated-raspberry-pi-qualification) first.
   [frame production](../../docs/GPU_LIVE_TEST.md#frame-production-and-the-advertised-refresh).
 - `driver/src/present.rs`: real copy-present via Xorg, bounded timer delivery and
   GPU submission. No fictitious pageflip, scanout-completion or explicit-fence claim.
+  With the opt-in `BPANE_GPU_PRESENT_PACING=1` the timer asks `src/pacing.rs`
+  which queued event may go: one waits until the lease consumer acquired the
+  frame on the root or that frame's hold time (`BPANE_GPU_PRESENT_HOLD_MS`, 20
+  to 500, default 100) has passed; a consumer that let four frames in a row be
+  replaced, never attached or disconnected holds nothing. The pacer observes
+  acquisitions and root damage only and never touches slots or tokens. It also
+  starts the next tick early when a full period has passed since the last
+  delivery, so MSC can be one ahead of time. Unset or `0` is the unpaced clock;
+  other values fail `PreInit` with `BPANE_PRESENT_PACING_INVALID`. See
+  [present pacing](../../docs/GPU_LIVE_TEST.md#present-pacing-by-the-capture-worker).
 - `driver/src/dri3.rs`: fresh render-node file context per client, with device
   identity checked against the server FD. Standard glamor import/export/format/
   modifier APIs handle buffers; there is no custom CPU-shadow copy implementation.

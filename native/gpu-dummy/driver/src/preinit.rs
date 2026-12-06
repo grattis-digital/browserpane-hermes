@@ -8,6 +8,7 @@ use crate::xorg::{self, FALSE, TRUE, x_bool};
 use crate::{RENDER_NODE, TEST_SOFTWARE, config, present, sys};
 use bpane_gpu_dummy::clock::PresentClock;
 use bpane_gpu_dummy::geometry::geometry;
+use bpane_gpu_dummy::pacing::{PARK_AFTER_HOLDS, Pacer};
 use bpane_gpu_dummy::policy::renderer_is_v3d;
 use core::ffi::{CStr, c_int};
 use core::ptr::null_mut;
@@ -128,6 +129,34 @@ unsafe fn configure_visual(scrn: sys::ScrnInfoPtr) -> bool {
     }
 }
 
+/// The opt-in lab settings, logged; `None` if one is set to an undocumented
+/// value, which fails `PreInit` instead of running with a guess.
+fn lab_settings(index: c_int) -> Option<(Option<Pacer>, Option<u32>)> {
+    let Ok(refresh) = config::refresh() else {
+        let marker =
+            c"BPANE_GPU_REFRESH_INVALID: BPANE_GPU_REFRESH_HZ must be a whole rate from 10 to 60";
+        xorg::log_always(index, sys::X_ERROR, marker);
+        return None;
+    };
+    let Ok(pacing) = config::pacing() else {
+        let marker =
+            c"BPANE_PRESENT_PACING_INVALID: pacing must be 0 or 1, its hold time 20 to 500 ms";
+        xorg::log_always(index, sys::X_ERROR, marker);
+        return None;
+    };
+    if let Some(hz) = refresh {
+        let text = format!("BPANE_GPU_REFRESH advertised_hz={hz} present_clock_hz={REFRESH_HZ}");
+        xorg::log_text(index, sys::X_INFO, text);
+    }
+    if let Some(pacing) = pacing {
+        let hold = pacing.hold_ms();
+        let text =
+            format!("BPANE_PRESENT_PACING_READY hold_ms={hold} park_after={PARK_AFTER_HOLDS}");
+        xorg::log_text(index, sys::X_INFO, text);
+    }
+    Some((pacing.map(Pacer::new), refresh))
+}
+
 pub(crate) unsafe extern "C" fn pre_init(scrn: sys::ScrnInfoPtr, flags: c_int) -> sys::Bool {
     // SAFETY: Xorg passes the live ScrnInfoRec that Probe allocated.
     let (entities, index) = unsafe { ((*scrn).numEntities, (*scrn).scrnIndex) };
@@ -141,17 +170,10 @@ pub(crate) unsafe extern "C" fn pre_init(scrn: sys::ScrnInfoPtr, flags: c_int) -
     let Some(clock) = PresentClock::new(present::now_us(), u32::from(REFRESH_HZ)) else {
         return FALSE;
     };
-    let Ok(refresh) = config::refresh() else {
-        let marker =
-            c"BPANE_GPU_REFRESH_INVALID: BPANE_GPU_REFRESH_HZ must be a whole rate from 10 to 60";
-        xorg::log_always(index, sys::X_ERROR, marker);
+    let Some((pacer, refresh)) = lab_settings(index) else {
         return FALSE;
     };
-    if let Some(hz) = refresh {
-        let text = format!("BPANE_GPU_REFRESH advertised_hz={hz} present_clock_hz={REFRESH_HZ}");
-        xorg::log_text(index, sys::X_INFO, text);
-    }
-    let private = state::install(clock, refresh);
+    let private = state::install(clock, pacer, refresh);
     // SAFETY: `scrn` is live; `private` was just installed and is released only
     // by `free_screen`, which Xorg also calls when PreInit fails.
     let private = unsafe {

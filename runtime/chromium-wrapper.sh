@@ -1,13 +1,18 @@
 #!/bin/bash
 # Narrow, opt-in graphics adaptation. All non-graphics flags pass through.
 bpane_chromium_args() {
-  local mode=$1 arg decode=${BPANE_GPU_DECODE:-off}
+  local mode=$1 arg decode=${BPANE_GPU_DECODE:-off} pacing=${BPANE_GPU_PRESENT_PACING-0}
   local disabled_features=AcceleratedVideoDecodeLinuxZeroCopyGL
   shift
   BPANE_CHROMIUM_ARGS=()
   case "$decode" in
     off) ;;
     v4l2) [ "$mode" = v3d ] && [ "${BPANE_X11_BACKEND:-dummy}" = gpu-dummy ] || return 64 ;;
+    *) return 64 ;;
+  esac
+  case "$pacing" in
+    0) ;;
+    1) [ "$mode" = v3d ] && [ "${BPANE_X11_BACKEND:-dummy}" = gpu-dummy ] || return 64 ;;
     *) return 64 ;;
   esac
   case "$mode" in
@@ -18,6 +23,7 @@ bpane_chromium_args() {
         case "$arg" in
           --disable-gpu|--disable-gpu=*|--disable-gpu-compositing|--disable-gpu-compositing=*|--use-gl=*|--use-angle=*) ;;
           --no-sandbox|--no-sandbox=*|--disable-gpu-sandbox|--disable-gpu-sandbox=*) return 64 ;;
+          --disable-gpu-vsync|--disable-gpu-vsync=*) [ "$pacing" = 1 ] || BPANE_CHROMIUM_ARGS+=("$arg") ;;
           --disable-features=*)
             if [ "$decode" = v4l2 ]; then
               [ -z "${arg#*=}" ] || disabled_features+=",${arg#*=}"
@@ -28,8 +34,9 @@ bpane_chromium_args() {
           *) BPANE_CHROMIUM_ARGS+=("$arg") ;;
         esac
       done
-      BPANE_CHROMIUM_ARGS+=(--use-gl=angle --use-angle=gles-egl
-        --enable-gpu-rasterization --disable-gpu-vsync)
+      BPANE_CHROMIUM_ARGS+=(--use-gl=angle --use-angle=gles-egl --enable-gpu-rasterization)
+      # Lab setting: the display can only pace presents made with a swap interval.
+      [ "$pacing" = 1 ] || BPANE_CHROMIUM_ARGS+=(--disable-gpu-vsync)
       ;;
     *) return 64 ;;
   esac
@@ -47,7 +54,7 @@ bpane_chromium_args() {
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   set -euo pipefail
   bpane_chromium_args "${BPANE_GPU_MODE:-cpu}" "$@" || {
-    echo 'Invalid GPU mode, X11 backend or sandbox flags' >&2; exit 64;
+    echo 'Invalid GPU mode, X11 backend, present pacing or sandbox flags' >&2; exit 64;
   }
   if [ "${BPANE_GPU_MODE:-cpu}" = v3d ]; then
     test -r /opt/browserpane/libbpane_gpu_sched.so

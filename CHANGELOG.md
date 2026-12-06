@@ -21,6 +21,15 @@ is unchanged.
   rate from on this stack; the render pilot accepts it as `refreshHz`. The
   reported mode is checked in a real Xorg on the software fixture; Chromium's
   reaction and the effect on the worker are not yet measured on V3D.
+- Display and launcher: `BPANE_GPU_PRESENT_PACING=1` (off by default) starts
+  Chromium without `--disable-gpu-vsync` and lets the capture worker pace
+  present completion: a frame waits until the worker acquired the previous one
+  or `BPANE_GPU_PRESENT_HOLD_MS` passed, and a worker that stops, parks or
+  disconnects holds nothing. The display logs pacing counters; the render pilot
+  accepts `presentPacing` and `presentHoldMs`. The rules are unit-tested and
+  simulated, and a real Xorg passes its Present checks with pacing enabled on
+  the software fixture, which has no lease consumer. The coupling to the lease
+  extension and any effect have not run on V3D.
 - Vulkan pilot: `--tail-stages` attributes the worker's completion time to its
   seven GPU stages for fixed frame pairs.
 - Render pilot: allow-listed Chromium raster settings, CPU weight and

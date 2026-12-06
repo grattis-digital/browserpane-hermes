@@ -25,6 +25,11 @@ discovery, paired builds, enablement, validation, video options and rollback.
 - `BPANE_GPU_REFRESH_HZ` (display service, default `60`) is a lab setting: a
   whole rate from 10 to 59 that the display advertises to Chromium instead of
   60. See [frame production](GPU_LIVE_TEST.md#frame-production-and-the-advertised-refresh).
+- `BPANE_GPU_PRESENT_PACING` (both services, default `0`) is a lab setting:
+  `1` starts Chromium without `--disable-gpu-vsync` and lets the capture worker
+  pace present completion on the display, each frame waiting at most
+  `BPANE_GPU_PRESENT_HOLD_MS` (display service, 20 to 500, default `100`). See
+  [present pacing](GPU_LIVE_TEST.md#present-pacing-by-the-capture-worker).
 - Only `dummy` and `gpu-dummy` are accepted X11 backends; both use the exact
   sole-output `DUMMY0` resize contract. GPU mode requires `gpu-dummy`.
 

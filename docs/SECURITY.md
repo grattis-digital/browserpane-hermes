@@ -376,6 +376,10 @@ complete GPU reads before release. Already exported FDs cannot be revoked by
 device cgroups or X11 disconnect. Retained client imports may keep GPU memory
 alive after server cleanup; three slots bound the server pool, not hostile-client
 memory retention. Do not expose this socket to unrelated clients or workloads.
+With the opt-in `BPANE_GPU_PRESENT_PACING=1` the capture owner's acquisitions also
+time other clients' present completion: it can delay each of their frames by at
+most the configured hold time (20 to 500 ms) and cannot stop them; a consumer that
+never attaches, stops acquiring or disconnects delays nothing.
 The finite probe uses synthetic pixels and keeps full-frame CPU oracles outside
 measurement; it never attaches to a live browser. The default CPU Compose does not select the driver. The explicit GPU Compose
 selects its live target, enabling leases and the Vulkan worker together.

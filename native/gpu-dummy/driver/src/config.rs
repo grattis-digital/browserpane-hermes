@@ -2,6 +2,7 @@
 //! The only environment reads of the module. No variable can select the
 //! software fixture or relax the V3D requirement.
 
+use bpane_gpu_dummy::pacing::{InvalidPacing, PacingConfig};
 use bpane_gpu_dummy::policy::{InvalidRefresh, LeaseLayout, lease_is_enabled, refresh_override};
 use std::os::unix::ffi::OsStrExt;
 
@@ -23,4 +24,17 @@ pub(crate) fn lease_layout() -> Option<LeaseLayout> {
 pub(crate) fn refresh() -> Result<Option<u32>, InvalidRefresh> {
     let value = std::env::var_os("BPANE_GPU_REFRESH_HZ");
     refresh_override(value.as_deref().map(OsStrExt::as_bytes))
+}
+
+/// `BPANE_GPU_PRESENT_PACING`: unset or `0` delivers Present events on their
+/// ticks; `1` paces them by the lease consumer, holding one for at most
+/// `BPANE_GPU_PRESENT_HOLD_MS` (20 to 500, 100 when unset). Anything else
+/// fails `PreInit`.
+pub(crate) fn pacing() -> Result<Option<PacingConfig>, InvalidPacing> {
+    let pacing = std::env::var_os("BPANE_GPU_PRESENT_PACING");
+    let hold = std::env::var_os("BPANE_GPU_PRESENT_HOLD_MS");
+    PacingConfig::parse(
+        pacing.as_deref().map(OsStrExt::as_bytes),
+        hold.as_deref().map(OsStrExt::as_bytes),
+    )
 }

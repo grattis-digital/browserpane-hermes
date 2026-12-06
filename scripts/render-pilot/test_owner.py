@@ -24,10 +24,11 @@ class OwnerTests(unittest.TestCase):
         self.assertTrue(RenderOwner.features_from({"stockGpuTrace": True, "stockGpuWorkloads": True})["stockGpuTrace"])
 
     def test_rendering_experiments_accept_only_qualified_flags_and_resources(self):
-        self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60})
+        self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60,
+                                                    "presentPacing": "off", "presentHoldMs": 100})
         chosen = {"chromiumFlags": ["--gpu-rasterization-msaa-sample-count=0", "--num-raster-threads=3",
                                     "--default-tile-width=512", "--default-tile-height=512", "--enable-zero-copy"],
-                  "cpuShares": 1024, "niceLimit": True, "refreshHz": 60}
+                  "cpuShares": 1024, "niceLimit": True, "refreshHz": 60, "presentPacing": "off", "presentHoldMs": 100}
         self.assertEqual(RenderOwner.lab_from(chosen), chosen)
         for flags in (["--no-sandbox"], ["--disable-gpu-sandbox"], ["--use-angle=vulkan"], ["--disable-gpu-rasterization"],
                       ["--num-raster-threads=3 --no-sandbox"], ["--num-raster-threads=9"], ["--enable-zero-copy=1"],
@@ -65,6 +66,22 @@ class OwnerTests(unittest.TestCase):
         current["HostConfig"]["OomKillDisable"] = True
         with self.assertRaisesRegex(AssertionError, "OomKillDisable"):
             owner.owned("browser")
+
+    def test_present_pacing_is_one_of_three_arms_and_needs_the_custom_display(self):
+        for pacing in ("off", "vsync", "paced"):
+            self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail", "presentPacing": pacing})["presentPacing"], pacing)
+        self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail", "presentPacing": "paced", "presentHoldMs": 250})["presentHoldMs"], 250)
+        self.assertEqual(RenderOwner.lab_from({"mode": "cpu", "presentPacing": "off"})["presentPacing"], "off")
+        for config in ({"mode": "cpu", "presentPacing": "paced"}, {"presentPacing": "vsync"},
+                       {"mode": "gpu-tail", "presentPacing": True}, {"mode": "gpu-tail", "presentPacing": "on"},
+                       {"mode": "gpu-tail", "presentPacing": "paced", "presentHoldMs": 19},
+                       {"mode": "gpu-tail", "presentPacing": "paced", "presentHoldMs": 501},
+                       {"mode": "gpu-tail", "presentPacing": "paced", "presentHoldMs": "250"},
+                       {"mode": "gpu-tail", "presentPacing": "paced", "presentHoldMs": True},
+                       {"mode": "gpu-tail", "presentPacing": "vsync", "presentHoldMs": 250},
+                       {"mode": "gpu-tail", "presentHoldMs": 250}):
+            with self.subTest(config=config), self.assertRaises(AssertionError):
+                RenderOwner.lab_from(config)
 
     def test_foreign_identity_image_label_mount_or_resource_is_rejected(self):
         for mutation in [lambda c: c.update(Id="c" * 64), lambda c: c.update(Image="different"),

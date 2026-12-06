@@ -42,6 +42,8 @@ reports private; a synthetic hardware pass does not qualify browser isolation.
 Its default-off [GPU frame-lease extension](docs/GPU_FRAME_LEASE.md) passes screen
 DMA-BUFs and synchronization FDs to one cooperating local X11 consumer. The private
 X11 socket remains the trust boundary; leases are not read-only-buffer enforcement.
+With the opt-in present pacing that consumer can also delay, but not stop, other
+clients' frames by a bounded time each.
 The separate [Pi-to-viewer render pilot](scripts/render-pilot/README.md) requires
 explicit temporary LAN-port/firewall approval. It uses source-restricted ephemeral
 HTTPS/UDP endpoints and a fresh synthetic test browser, never the live profile.

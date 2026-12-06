@@ -68,6 +68,7 @@ class RenderOwner:
     def lab_from(cls, config):
         flags, shares, nice = config.get("chromiumFlags", []), config.get("cpuShares", 128), config.get("niceLimit", False)
         refresh = config.get("refreshHz", 60)
+        pacing, hold = config.get("presentPacing", "off"), config.get("presentHoldMs", 100)
         assert type(flags) is list and len(flags) <= 8 and all(type(flag) is str for flag in flags), "Chromium flags must be a short list"
         assert all(any(re.fullmatch(pattern, flag) for pattern in cls.LAB_FLAGS) for flag in flags), "Unqualified Chromium flag"
         assert len({flag.split("=")[0] for flag in flags}) == len(flags), "Repeated Chromium flag"
@@ -76,7 +77,13 @@ class RenderOwner:
         # The custom display advertises this rate to Chromium; the CPU display has no such setting.
         assert type(refresh) is int and 10 <= refresh <= 60, "refreshHz must be a whole rate from 10 to 60"
         assert refresh == 60 or config.get("mode") == "gpu-tail", "refreshHz needs the gpu-tail display"
-        return {"chromiumFlags": flags, "cpuShares": shares, "niceLimit": nice, "refreshHz": refresh}
+        # "vsync" only keeps Chromium's swap interval; "paced" also lets the display hold frames for the worker.
+        assert pacing in ("off", "vsync", "paced"), "presentPacing must be off, vsync or paced"
+        assert pacing == "off" or config.get("mode") == "gpu-tail", "presentPacing needs the gpu-tail display"
+        assert type(hold) is int and 20 <= hold <= 500, "presentHoldMs must be a whole number from 20 to 500"
+        assert hold == 100 or pacing == "paced", "presentHoldMs needs presentPacing paced"
+        return {"chromiumFlags": flags, "cpuShares": shares, "niceLimit": nice, "refreshHz": refresh,
+                "presentPacing": pacing, "presentHoldMs": hold}
 
     @staticmethod
     def docker(*args, timeout=20):
@@ -211,7 +218,9 @@ class RenderOwner:
             display_memory = "768m" if config["mode"] == "gpu-tail" else "256m"
             self.create("display", ["--network=none", "--ipc=shareable", "--shm-size=256m", "--memory=" + display_memory, "--memory-swap=" + display_memory, "--pids-limit=128",
                 "--tmpfs=/tmp:size=128m,mode=1777,nosuid,nodev", *self.gpu(), "--mount", "type=volume,src=" + self.volume + ",dst=/tmp/.X11-unix",
-                "-e", "BPANE_GPU_REFRESH_HZ=" + str(self.lab["refreshHz"])])
+                "-e", "BPANE_GPU_REFRESH_HZ=" + str(self.lab["refreshHz"]),
+                "-e", "BPANE_GPU_PRESENT_PACING=" + str(int(self.lab["presentPacing"] == "paced")),
+                "-e", "BPANE_GPU_PRESENT_HOLD_MS=" + str(self.lab["presentHoldMs"])])
             self.ready("display")
             extra = [*self.gpu(), "--ipc=container:" + self.containers["display"], "--mount", "type=volume,src=" + self.volume + ",dst=/tmp/.X11-unix"]
         else:
@@ -231,6 +240,7 @@ class RenderOwner:
             "-e", "BPANE_GPU_MODE=" + ("cpu" if config["mode"] == "cpu" else "v3d"),
             "-e", "BPANE_X11_BACKEND=" + {"cpu": "dummy", "gpu-tail": "gpu-dummy"}[config["mode"]],
             "-e", "BPANE_GPU_TAIL=" + str(int(config["mode"] == "gpu-tail")),
+            "-e", "BPANE_GPU_PRESENT_PACING=" + str(int(self.lab["presentPacing"] != "off")),
             "-e", "BPANE_RENDER_PILOT=" + self.token, "-e", "BPANE_PIPELINE_TEST=1",
             "-e", "BPANE_STOCK_GPU_TRACE=" + str(int(self.features["stockGpuTrace"])),
             "-e", "BPANE_STOCK_GPU_WORKLOADS=" + str(int(self.features["stockGpuWorkloads"])),

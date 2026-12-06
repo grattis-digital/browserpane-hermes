@@ -90,6 +90,90 @@ fixture checks in a real Xorg that the reported mode carries the rate before
 and after client mode switches. That Chromium follows the reported rate, and
 any effect on the worker, have not been measured on V3D.
 
+## Present pacing by the capture worker
+
+`BPANE_GPU_PRESENT_PACING=1` is a second opt-in lab setting, off by default. It
+replaces the fixed ceiling above by feedback: the worker's own captures decide
+when Chromium's next frame completes. Compose passes the one variable to both
+services, and each half does one thing:
+
+- **Browser.** The launcher leaves out `--disable-gpu-vsync` and drops a
+  caller's copy of it; no other flag changes. Chromium then keeps its swap
+  interval of one. Read from the pinned Mesa source: its presents then target
+  the next tick of the display's clock instead of completing at once, it keeps
+  two back buffers, and it waits for one to become idle before rendering into
+  it. The readiness check refuses a browser whose reported command line still
+  carries the flag (`GPU_VSYNC_DISABLED`) and any value other than `0` or `1`
+  (`GPU_PRESENT_PACING_INVALID`).
+- **Display.** The driver delivers a queued present only once the lease
+  consumer has acquired the frame currently on the root, or once that frame
+  has been there for `BPANE_GPU_PRESENT_HOLD_MS` (20 to 500, default 100).
+  After four frames in a row replaced that way the consumer counts as parked
+  and nothing waits until it acquires again. Without a consumer, or after it
+  disconnects, nothing waits at all. A present that follows the previous one by
+  at least a full period is delivered at once instead of at the next tick, so
+  keeping the swap interval does not delay a single change by up to a tick;
+  the reported counter then runs at most one tick ahead of time. Other values
+  stop the display at start-up with `BPANE_PRESENT_PACING_INVALID`.
+
+Chromium should then stop at its third frame until the worker takes one, and
+render about what the worker takes. That is the reading of the sources; none of
+it has run on V3D. Known costs and limits, to be weighed against any gain:
+
+- Frames are delivered in order. Up to two rendered frames wait behind the one
+  on the root, so during a continuous animation a captured frame can be about
+  three capture periods old instead of one.
+- While both buffers are queued, Chromium's GPU thread waits inside Mesa, and
+  everything else on that thread waits with it: raster of other content, WebGL,
+  video frames, screenshots. Each wait ends with the worker's next capture or
+  the hold time.
+- Every page-visible rate follows the worker.
+- A worker slower than the hold time gets one extra, uncaptured frame per hold
+  time; one slower than four hold times is parked, and Chromium runs at 60 Hz
+  until its next capture. Choose the hold time above the worker's cycle.
+- Two presents made within the same tick replace each other in Xorg, so an
+  occasional frame is still rendered and never shown. Timed events without a
+  frame are held like presents. Chromium turns its swap interval off by itself
+  when more than one of its windows swaps.
+- The capture owner can delay other clients' frames by at most the hold time
+  each. It cannot stop them.
+
+While frames are delivered to an attached consumer the display logs, at most
+every ten seconds and when the consumer disconnects, one cumulative line:
+
+```text
+BPANE_PRESENT_PACING_STATS reason=interval acquired=… delivered=… pulled_in=… held=… held_ms=… replaced=… parked=…
+```
+
+`delivered` close to `acquired` means the worker is setting the pace;
+`replaced` counts frames that were on the root and never captured; `parked`
+above zero means the hold time is too short for this worker. `held_ms` over
+`held` is the mean time a frame waited for a capture.
+
+```sh
+BPANE_GPU_PRESENT_PACING=1 docker compose -f compose.yaml -f compose.gpu.yaml up -d browserpane
+docker compose -f compose.yaml -f compose.gpu.yaml logs gpu-display | grep BPANE_PRESENT_PACING
+```
+
+Both images must contain the setting; an older display ignores it silently, so
+look for `BPANE_PRESENT_PACING_READY` in `/tmp/Xorg.log` of the display. To
+separate the effect of the swap interval from the pacing, the
+[render pilot](../scripts/render-pilot/README.md) can also run the browser half
+alone.
+
+Evidence so far, all without a GPU: the pacing rules are unit-tested as pure
+logic, including a model of a two-buffer producer against consumers of
+different speeds, one that stalls and one that returns; a real Xorg on the
+software fixture passes its timed Present checks with pacing enabled, but that
+fixture has no frame lease and therefore no consumer; the launcher and the
+readiness check are unit-tested. Not run anywhere: the driver's coupling to
+the lease extension, Chromium and Mesa with a swap interval of one on this
+display, and any effect on the worker or the viewer. An earlier native test on
+the retired display waited for an idle server's next tick with a swap interval
+of one, see [native damage metadata](NATIVE_DAMAGE_METADATA.md); delivering the
+first present after a pause at once is meant for that case and is equally
+unmeasured there.
+
 ## Setup and limitations
 
 Build the current paired application from the pinned source plus all patches,

@@ -4,8 +4,8 @@
 
 use super::copy::{self, ExportFds};
 use super::{CaptureCell, from_callback_data, reset};
-use crate::sys;
 use crate::xorg::{BAD_ACCESS, BAD_ALLOC, BAD_LENGTH, BAD_REQUEST, BAD_VALUE, SUCCESS, TRUE};
+use crate::{present, sys};
 use bpane_gpu_dummy::lease_wire::{
     LeaseReply, LeaseRequest, NAME, QUERY_SLOTS, REPLY_SIZE, REQUEST_SIZE, REQUEST_UNITS, opcode,
     status,
@@ -36,6 +36,8 @@ unsafe extern "C" fn client_state(
     let leaving = state == sys::ClientStateGone || state == sys::ClientStateRetained;
     if leaving && client == capture.borrow().owner {
         reset(capture);
+        let screen = capture.borrow().screen;
+        present::lease_detached(screen);
     }
 }
 
@@ -80,6 +82,10 @@ unsafe fn acquire(client: sys::ClientPtr, capture: &CaptureCell, reply: &mut Lea
     }
     capture.owner = client;
     capture.pool.commit(token);
+    let screen = capture.screen;
+    drop(capture);
+    // The snapshot is taken: a Present event waiting for it may replace the root.
+    present::lease_acquired(screen);
     SUCCESS
 }
 

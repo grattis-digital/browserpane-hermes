@@ -61,10 +61,13 @@ class DisplayCheck:
         assert len(modes) == 1, listing
         return modes[0]
 
-    def verify(self, refresh=None):
+    def verify(self, refresh=None, hold=None):
         self.ready()
         log = self.docker("exec", self.container, "cat", "/tmp/Xorg.log")
         assert "BPANE_TEST_SOFTWARE_ONLY" in log and "BPANE_V3D_EGL_READY" not in log
+        # The fixture has no lease consumer, so pacing only changes when a tick may start.
+        assert ("BPANE_PRESENT_PACING_READY hold_ms=%s park_after=4" % hold in log) == (hold is not None)
+        assert ("BPANE_PRESENT_PACING" in log) == (hold is not None)
         advertised = refresh is not None
         assert ("BPANE_GPU_REFRESH advertised_hz=%s present_clock_hz=60" % refresh in log) == advertised
         assert self.current_mode() == ("1280x720", "%d.00" % (refresh or 60))
@@ -105,25 +108,26 @@ def main():
     parser.add_argument("--software-image", required=True)
     parser.add_argument("--gpu-image", required=True)
     args = parser.parse_args()
-    runs = ((args.software_image, (), "software"), (args.gpu_image, (), "reject"),
-            (args.software_image, ("BPANE_GPU_REFRESH_HZ=30",), "refresh"),
-            (args.software_image, ("BPANE_GPU_REFRESH_HZ=61",), "invalid-refresh"))
-    for image, environment, mode in runs:
+    software, pacing = args.software_image, "BPANE_GPU_PRESENT_PACING="
+    runs = ((software, (), lambda check: print(check.verify())),
+            (args.gpu_image, (), DisplayCheck.reject),
+            (software, ("BPANE_GPU_REFRESH_HZ=30",), lambda check: check.verify(refresh=30)),
+            (software, ("BPANE_GPU_REFRESH_HZ=61",), lambda check: check.reject("BPANE_GPU_REFRESH_INVALID")),
+            (software, (pacing + "1", "BPANE_GPU_PRESENT_HOLD_MS=250"), lambda check: check.verify(hold=250)),
+            # Switched off, the hold time is not read at all.
+            (software, (pacing + "0", "BPANE_GPU_PRESENT_HOLD_MS=junk"), DisplayCheck.verify),
+            (software, (pacing + "yes",), lambda check: check.reject("BPANE_PRESENT_PACING_INVALID")),
+            (software, (pacing + "1", "BPANE_GPU_PRESENT_HOLD_MS=5"), lambda check: check.reject("BPANE_PRESENT_PACING_INVALID")))
+    for image, environment, action in runs:
         check = DisplayCheck(image, environment)
         try:
             check.start()
-            if mode == "software":
-                print(check.verify())
-            elif mode == "refresh":
-                check.verify(refresh=30)
-            elif mode == "invalid-refresh":
-                check.reject("BPANE_GPU_REFRESH_INVALID")
-            else:
-                check.reject()
+            action(check)
         finally:
             check.close()
     print(json.dumps({"passed": True, "realXorgSoftwareFixture": True, "hardwareMissingFailsClosed": True,
                       "advertisedRefreshOverride": True, "invalidRefreshFailsClosed": True,
+                      "presentPacingWithoutConsumer": True, "invalidPresentPacingFailsClosed": True,
                       "scope": "No DRM, Pi, browser profile or hardware performance qualification"}))
 
 

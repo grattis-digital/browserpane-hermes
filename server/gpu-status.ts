@@ -11,7 +11,8 @@ type GpuTimers = {
   readonly setTimeout: (callback: () => void, ms: number) => TimerHandle; readonly clearTimeout: (timer: TimerHandle) => void;
 };
 /** Untrusted CDP reply, read through optional fields; a non-object reply throws into the handler's catch. */
-type CdpReply = { readonly id?: unknown; readonly error?: unknown; readonly result?: { readonly gpu?: GpuInfo } | null };
+type CdpReply = { readonly id?: unknown; readonly error?: unknown;
+  readonly result?: { readonly gpu?: GpuInfo; readonly commandLine?: unknown } | null };
 
 /** Pure hardware gate plus a bounded, read-only browser-level CDP query. */
 export class GpuStatus {
@@ -37,8 +38,9 @@ export class GpuStatus {
     this.#fetch = fetch; this.#Socket = Socket; this.#timers = timers;
   }
 
-  async check({ requireVideoDecode = false } = {}): Promise<GpuVideoReadiness | undefined> {
-    let response, url;
+  /** `requireVsync` rejects a browser whose reported command line removes the swap interval. */
+  async check({ requireVideoDecode = false, requireVsync = false } = {}): Promise<GpuVideoReadiness | undefined> {
+    let response, url, commandLine: unknown;
     try {
       response = await this.#fetch('http://127.0.0.1:9222/json/version', { signal: AbortSignal.timeout(2500) });
     } catch (error) {
@@ -73,11 +75,15 @@ export class GpuStatus {
           const message: CdpReply = JSON.parse(String(raw)); // JSON.parse applied the same coercion
           if (message.id !== 1) return;
           if (message.error) { finish(new GpuStatusError('GPU_CDP_QUERY_REJECTED')); return; }
+          commandLine = message.result?.commandLine;
           finish(null, message.result?.gpu);
         } catch { finish(new GpuStatusError('GPU_CDP_RESPONSE_INVALID')); }
       });
     });
     GpuStatus.validate(gpu);
+    // Only a reported flag is evidence; a browser that reports no command line passes.
+    GpuStatusError.require(!requireVsync || typeof commandLine !== 'string' ||
+      !/(^|\s)--disable-gpu-vsync(=\S*)?(\s|$)/.test(commandLine), 'GPU_VSYNC_DISABLED');
     if (requireVideoDecode) return GpuVideoStatus.validate(gpu);
     return undefined;
   }

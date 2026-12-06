@@ -8,6 +8,8 @@ services:
       BPANE_GPU_MODE: v3d
       BPANE_X11_BACKEND: gpu-dummy
       BPANE_GPU_TAIL: "1"
+      # Lab setting, with the display's: 1 keeps Chromium's swap interval. 0 changes nothing.
+      BPANE_GPU_PRESENT_PACING: ${BPANE_GPU_PRESENT_PACING:-0}
     ipc: service:gpu-display
     shm_size: !reset null
     devices:
@@ -35,6 +37,10 @@ services:
     environment:
       # Lab setting: the refresh advertised to Chromium, 10-60. 60 changes nothing.
       BPANE_GPU_REFRESH_HZ: ${BPANE_GPU_REFRESH_HZ:-60}
+      # Lab setting: 1 lets the capture worker pace present completion, each frame
+      # waiting at most the hold time (20-500 ms). 0 changes nothing.
+      BPANE_GPU_PRESENT_PACING: ${BPANE_GPU_PRESENT_PACING:-0}
+      BPANE_GPU_PRESENT_HOLD_MS: ${BPANE_GPU_PRESENT_HOLD_MS:-100}
     restart: unless-stopped
     network_mode: none
     ipc: shareable

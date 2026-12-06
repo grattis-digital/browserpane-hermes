@@ -10,7 +10,7 @@ mod v3d_uapi;
 
 use crate::screen::{Screen, pixmap_size};
 use crate::xorg::{self, TRUE};
-use crate::{TEST_SOFTWARE, config, sys};
+use crate::{TEST_SOFTWARE, config, present, sys};
 use bpane_gpu_dummy::lease::{Pool, SLOTS};
 use core::cell::RefCell;
 use core::ffi::c_void;
@@ -65,6 +65,9 @@ unsafe extern "C" fn damaged(
         capture
             .pool
             .damage(x1.into(), y1.into(), x2.into(), y2.into());
+    }
+    if !boxes.is_empty() {
+        present::root_damaged(capture.screen);
     }
 }
 
