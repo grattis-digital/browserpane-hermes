@@ -39,7 +39,7 @@ void main() {
             if (value>top || (value==top && abs(dy)<abs(best))) { best=dy; top=value; }
         }
         // This is only a prediction; every reused destination pixel is verified.
-        if (top<192u || top<still+24u) best=0;
+        if (!scroll_explains(best,top,still)) best=0;
         control.xy=uvec2(uint(best),((p.flags&2u)!=0u?16u:0u)+(best!=0?16u:0u)+((p.flags&16u)!=0u?14u:0u));
     }
 }

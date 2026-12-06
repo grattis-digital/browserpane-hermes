@@ -157,10 +157,11 @@ diagnostic run; do not combine its timings with clean qualification.
 to investigate readiness/layout failures; its output is separately labelled and
 must not be accepted as clean timing.
 
-`--tail-stages` is a separate attribution diagnostic. For six fixed frame
+`--tail-stages` is a separate attribution diagnostic. For eight fixed frame
 pairs at each geometry (unchanged, a small change, a scroll, noise in one
-tile, a full refresh, and a frame in which every tile differs from the
-acknowledged one) it submits only the first one to N stages of **every tail variant**
+tile, a full refresh, a frame in which every tile differs from the
+acknowledged one, and a one-tile scroll under a static band in each
+direction) it submits only the first one to N stages of **every tail variant**
 (below) and reports the median completion time of each prefix over eight
 rounds after two warm-ups, so one run ranks the variants on the same frames.
 The difference between two prefixes is what a stage adds, including its job
@@ -180,6 +181,25 @@ colours, so that every tile is compared, found different and non-uniform,
 fingerprinted and encoded. Its QOI payload is about 570 KiB at 1280×720,
 several times the `refresh` pair's, whose flat bands encode mostly as runs.
 `refresh` has no acknowledged frame and skips the comparison.
+
+The last two pairs, `tile-scroll` and `tile-scroll-back`, move unrepeated
+content by exactly 64 rows under 120 rows that stay, as a browser's own
+interface stays above a scrolled page. The parser requires the packet to be a
+scroll by 64 and by -64 that leaves most tiles untouched. The motion vote
+compares 256 sampled pixels at each of the 129 vertical offsets and used to
+require 192 matches whatever the offset. A sample whose source row at an
+offset lies outside the frame cannot match, so a one-tile scroll started with
+64 of 720 rows lost, and the static band took it below the limit: by a count
+over the vote's sample positions, a scroll by 64 was refused from 112 static
+rows at 1280×720 and one by -64 from 104, while one by 32 passed up to 152.
+The frame was then sent as cache references and encoded tiles, with every
+tile fingerprinted. The limit is now three quarters of the rows an offset can
+explain, `192 × (height - |offset|) / height`; the margin of 24 over the
+in-place matches is unchanged. Before the change `tile-scroll` produced no
+scroll at 1280×720 and 1365×767 on software Vulkan (20 tiles untouched, 157
+cache references and 63 encoded at 1280×720); after it, a scroll with 160
+untouched, 20 references and 60 encoded. The `--tail` fixture has the same
+two transitions as its last steps, checked by its decoder.
 
 ### Tail variants
 
@@ -224,15 +244,15 @@ environment. An unknown name is an error in both places, not a fallback. The
 default is `lean` everywhere: the worker, the pilots and `compose.gpu.yaml`.
 
 What the software build verifies, for every variant: on software Vulkan with
-validation, the Docker build exports the full 63-step fixture with each
+validation, the Docker build exports the full 72-step fixture with each
 variant and requires the default's exact wire bytes, the video tile tests run
 every variant and compare their packets, and the stage diagnostic compares its
 frame pairs. That is correctness on llvmpipe, never speed.
 
 What was run on hardware, on one Raspberry Pi 4 (V3D 4.2, Mesa 25.0.7), for
 `lean`, `base` and `split`: `--tail-stages` reported identical packets from
-all three for its fifteen pairs; the 63-step `--tail` evidence run passed with
-`lean`; three live render-pilot runs with `lean` passed their pixel oracles.
+all three for the fifteen pairs it had then; the `--tail` evidence run, 63
+steps then, passed with `lean`; three live render-pilot runs with `lean` passed their pixel oracles.
 Median completion time of the whole stage list in that diagnostic, in
 milliseconds:
 
@@ -254,8 +274,12 @@ hardware need not, so two hardware runs of even one variant could choose a
 different, equally valid cache reference for duplicated tiles. That did not
 occur in the runs above.
 
-`dense` and the `changed` pair came after those runs: **`dense` is verified on
-software Vulkan only and has not been run or timed on V3D.** Its fingerprints
+`dense`, the `changed` and tile-scroll pairs, the fixture's three tile-scroll
+steps and the scaled limit of the motion vote came after those runs: they are
+verified on software Vulkan only. With the scaled limit and without the new
+steps, every variant still exported the earlier fixture's exact bytes, so no
+existing step changed; the new steps append to it. **`dense` has not been run
+or timed on V3D.** Its fingerprints
 never leave the GPU, so the wire comparison shows that `dense` is consistent
 with itself and emits the default's bytes for the fixture, not that each
 fingerprint equals `tail-classify`'s; that equality rests on the arithmetic

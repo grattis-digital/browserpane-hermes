@@ -11,14 +11,16 @@ def fixture(software=False):
     cases = []
     for width, height in DIMENSIONS:
         tiles = ((width + 63) // 64) * ((height + 63) // 64)
-        for name, scenario, compared in CASES:
+        for name, acknowledged, scenario, compared in CASES:
             unchanged, changed = name == "unchanged", name == "changed"
+            scroll = {"tile-scroll": 64, "tile-scroll-back": -64}.get(name, 0)
             variants = [dict(name=variant, outputBytes=10 if unchanged else 4000, outputDigest="00ff" * 4,
                              prefixMs=list(PREFIX[variant])) for variant, _ in VARIANTS]
-            cases.append(dict(width=width, height=height, name=name, scenario=scenario, compared=compared,
+            cases.append(dict(width=width, height=height, name=name, acknowledged=acknowledged, scenario=scenario,
+                              compared=compared,
                               skipped=tiles if unchanged else 0 if changed else tiles - 3,
                               fills=0 if unchanged or changed else 1, refs=0,
-                              qoi=0 if unchanged else tiles if changed else 2, scroll=0, variants=variants))
+                              qoi=0 if unchanged else tiles if changed else 2, scroll=scroll, variants=variants))
     return {"schema": 2, "mode": "vulkan-gpu-tail-stages", "software": software, "validation": False,
             "warmup": 2, "rounds": 8, "identicalOutput": True,
             "variants": [dict(name=name, stages=list(stages)) for name, stages in VARIANTS],
@@ -29,9 +31,10 @@ class StageResultsTest(unittest.TestCase):
     def test_complete(self):
         output = summary(fixture())
         self.assertIs(output["identicalOutput"], True)
-        self.assertEqual(len(output["cases"]), 18)
-        self.assertEqual([case["name"] for case in output["cases"][:6]],
-                         ["unchanged", "small", "scroll", "noise", "refresh", "changed"])
+        self.assertEqual(len(output["cases"]), 24)
+        self.assertEqual([case["name"] for case in output["cases"][:8]],
+                         ["unchanged", "small", "scroll", "noise", "refresh", "changed", "tile-scroll",
+                          "tile-scroll-back"])
         case = output["cases"][0]
         self.assertEqual(case["totalMs"], {"lean": 6.0, "base": 12.0, "split": 9.0, "dense": 5.25})
         self.assertEqual(case["addedMs"]["dense"]["tail-digest"], 0.25)
@@ -86,6 +89,12 @@ class StageResultsTest(unittest.TestCase):
         for key, value in (("qoi", 1), ("skipped", 1), ("fills", 1), ("scroll", 13)):
             with self.subTest(key=key), self.assertRaises(AssertionError):
                 result = fixture(); result["cases"][5][key] = value; summary(result)
+
+    def test_tile_scroll_cases_are_taken_as_scrolls(self):
+        for index, key, value in ((6, "scroll", 0), (6, "scroll", -64), (7, "scroll", 64), (6, "acknowledged", 0),
+                                  (7, "skipped", 2)):
+            with self.subTest(index=index, key=key, value=value), self.assertRaises(AssertionError):
+                result = fixture(); result["cases"][index][key] = value; summary(result)
 
     def test_differing_output(self):
         # Hardware keeps the timings of a run whose variants disagree, marked.

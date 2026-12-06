@@ -77,8 +77,11 @@ Horizontal/large/ambiguous movements fall back to exact tile updates. This is
 not unrestricted object tracking or a persistent multi-frame GPU atlas.
 
 Displacement and encoding grids are independent: **there is no 16-pixel scroll
-tick or tile-alignment requirement**. Confidence requires at least 192/256 sample
-matches and 24 more matches than zero displacement; this only selects a proposal.
+tick or tile-alignment requirement**. Confidence requires matches at three
+quarters of the samples a displacement can explain (192/256 scaled by the rows
+whose source lies inside the frame) and 24 more matches than zero displacement;
+this only selects a proposal. Without the scaling a one-tile scroll under a
+static band, such as a browser's own interface, fell below 192 at 720 rows.
 Exact pixel comparison then conservatively reduces residual damage to affected
 64×64 encoding tiles. Therefore a newly exposed 13-pixel strip can still require
 whole boundary tiles on the wire. True rectangle-only residual encoding needs
@@ -136,13 +139,15 @@ The finite workload has a 180-second deadline and uses a fresh owned, network-fr
 display, never production profiles. Hardware selection fails closed on non-V3DV.
 See [security boundaries](SECURITY.md#experimental-gpu-dummy-driver).
 
-The 63 transitions cover three sizes (1280×720, 1365×767, 1920×1080), cold frames,
-unchanged frames, tile copying, 13-pixel scroll with fixed/dynamic content, noise,
+The 72 transitions cover three sizes (1280×720, 1365×767, 1920×1080), cold frames,
+unchanged frames, tile copying, 13-pixel scroll with fixed/dynamic content,
+a one-tile scroll in each direction under a static band (three transitions per
+size, added after the hardware runs below, which completed the 63 of then), noise,
 gradients, forced fingerprint collisions, dropped packets, bad/duplicate ACKs,
 cache eviction/recovery, disabled motion, uniform fills, a one-bit last-pixel
 exception to uniformity, uniform repair, reconnect and resize. Malformed/truncated
 QOI and incomplete/wrong-sequence packets must reject without committing state.
-Exactly 57 frames are accepted, three intentionally dropped and three rejected
+Exactly 66 frames are accepted, three intentionally dropped and three rejected
 for missing cache entries. Software/native sanitizer and old pipeline regression
 checks are separate from clean hardware timings.
 

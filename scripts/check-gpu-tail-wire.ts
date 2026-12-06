@@ -45,6 +45,12 @@ class Fixture {
     if (scenario === 2) value = 0xfedcba;
     if (scenario === 8) value = 0xfedcba ^ Number(x === w - 1 && y === h - 1);
     if (scenario === 3 && x === w - 1 && y === h - 1) value ^= 1;
+    if (scenario === 12 || scenario === 13) {
+      // 32x8 blocks of unrelated colours; 13 moves everything below 120 static rows up by one tile.
+      let v = (x >> 5) + ((y + (scenario === 13 && y >= 120 ? 64 : 0)) >> 3) * 4099;
+      v = Math.imul(v ^ (v >>> 16), 0x7feb352d); v = Math.imul(v ^ (v >>> 15), 0x846ca68b);
+      value = (v ^ (v >>> 16)) & 0xffffff;
+    }
     if (scenario === 4 && y >= 48) {
       value = y + 13 < h ? Fixture.base(x, y + 13) : 0x365478;
       if (x >= 100 && x < 132 && y >= 100 && y < 132) value = 0xaccdef;
@@ -69,7 +75,8 @@ class WireOracle {
     for (let at = 0; at < file.length;) {
       assert(at + 16 <= file.length);
       const n = file.readUInt32LE(at), scenario = file.readUInt32LE(at + 4), serial = file.readUInt32LE(at + 8);
-      assert(this.#frames < 57 && scenario <= 8 && serial > this.#serial && serial <= 63);
+      assert(this.#frames < 66 && (scenario <= 8 || scenario === 12 || scenario === 13));
+      assert(serial > this.#serial && serial <= 72);
       assert.equal(file.readUInt32LE(at + 12), 0);
       at += 16; assert(n >= 10 && at + n <= file.length);
       this.#frame(file.subarray(at, at + n), serial); at += n;
@@ -80,7 +87,7 @@ class WireOracle {
       }
       this.#frames++;
     }
-    assert.equal(this.#frames, 57); assert(this.#qoi > 1000);
+    assert.equal(this.#frames, 66); assert(this.#qoi > 1000);
     return { frames: this.#frames, qoiTiles: this.#qoi, pixelErrors: 0, actualViewerDecoders: true };
   }
 

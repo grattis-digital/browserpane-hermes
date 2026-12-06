@@ -35,7 +35,7 @@ enum Action {
 /// `(scenario, flags, name, action)`.
 // Dropped packets retain the ACK image; cache misses reset the sender only.
 // The receiver retains its last complete canvas until the next full refresh.
-const STEPS: [(u32, u32, &str, Action); 21] = [
+const STEPS: [(u32, u32, &str, Action); 24] = [
     (0, 0, "cold", Action::Deliver),
     (0, 0, "unchanged", Action::Deliver),
     (5, 0, "tile-copy", Action::Deliver),
@@ -57,6 +57,9 @@ const STEPS: [(u32, u32, &str, Action); 21] = [
     (8, 0, "solid-last-pixel", Action::Deliver),
     (2, 0, "solid-repair", Action::Deliver),
     (0, 0, "reconnect", Action::Reconnect),
+    (12, 0, "banded", Action::Deliver),
+    (13, 0, "tile-scroll", Action::Deliver),
+    (12, 0, "tile-scroll-back", Action::Deliver),
 ];
 
 /// The leased display, on hardware runs.
@@ -153,6 +156,12 @@ fn step_checks(step: usize, action: Action, packet: &TailPacket, tiles: u32) {
     // physical scroll offset. Uncovered/fixed/dynamic pixels are repaired.
     if step == 4 {
         require!(packet.scroll != 0 && packet.skipped > packet.qoi);
+    }
+    // Unrepeated content moved by exactly one tile under a static band has
+    // one displacement, and the vote must not lose it to the exposed rows.
+    if step == 22 || step == 23 {
+        let dy = if step == 22 { 64 } else { -64 };
+        require!(packet.scroll == dy && packet.skipped > packet.qoi + packet.refs);
     }
     if step == 14 || action == Action::Reconnect {
         require!(packet.skipped == 0 && packet.refs == 0 && packet.scroll == 0);

@@ -11,8 +11,10 @@ VARIANTS = (
     ("split", FRONT + BACK),
     ("dense", ("tail-motion", "tail-compare", "tail-digest", "tail-encode", "tail-layout", "tail-emit")),
 )
-CASES = (("unchanged", 0, True), ("small", 1, True), ("scroll", 4, True), ("noise", 6, True), ("refresh", 0, False),
-         ("changed", 11, True))
+# (name, fixture of the acknowledged frame, fixture encoded, compared)
+CASES = (("unchanged", 0, 0, True), ("small", 0, 1, True), ("scroll", 0, 4, True), ("noise", 0, 6, True),
+         ("refresh", 0, 0, False), ("changed", 0, 11, True),
+         ("tile-scroll", 12, 13, True), ("tile-scroll-back", 13, 12, True))
 DIMENSIONS = ((1280, 720), (1365, 767), (1920, 1080))
 DIGEST = re.compile(r"[0-9a-f]{16}")
 
@@ -40,7 +42,7 @@ def summary(result, *, software=False, validation=False):
     for index, case in enumerate(result["cases"]):
         width, height = DIMENSIONS[index // len(CASES)]
         assert (case["width"], case["height"]) == (width, height)
-        assert (case["name"], case["scenario"], case["compared"]) == CASES[index % len(CASES)]
+        assert (case["name"], case["acknowledged"], case["scenario"], case["compared"]) == CASES[index % len(CASES)]
         for key in ("skipped", "fills", "refs", "qoi"):
             assert type(case[key]) is int and case[key] >= 0
         tiles = ((width + 63) // 64) * ((height + 63) // 64)
@@ -54,6 +56,10 @@ def summary(result, *, software=False, validation=False):
         if case["name"] == "changed":
             # Every tile differs from the acknowledged frame and is encoded.
             assert case["qoi"] == tiles and case["scroll"] == 0
+        if case["name"].startswith("tile-scroll"):
+            # One tile under a static band: taken as a scroll, most tiles reused in place.
+            assert case["scroll"] == (64 if case["name"] == "tile-scroll" else -64)
+            assert case["skipped"] > case["qoi"] + case["refs"]
         cases.append({"width": width, "height": height, "name": case["name"], "identical": len(emitted) == 1,
                       "outputBytes": case["variants"][0]["outputBytes"],
                       "totalMs": {name: timing["totalMs"] for name, timing in timings.items()},

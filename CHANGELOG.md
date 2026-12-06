@@ -45,6 +45,15 @@ is unchanged.
   completed in 5.3 ms instead of 16.9 ms in that diagnostic (a full refresh:
   26.7 ms instead of 39.0 ms). Isolated-worker latencies on that device, not
   frame rates; see `native/vulkan-lease/README.md`.
+- Vulkan worker: a scroll by a whole tile is taken as a scroll under a static
+  band. The motion vote required 192 of 256 sampled pixels to match at an
+  offset although the rows that offset exposes cannot; with a browser's own
+  interface above the page, a 64-row scroll at 720 rows fell short and every
+  tile was fingerprinted and sent as a cache reference or encoded. The limit
+  is now three quarters of the rows the offset can explain. The existing
+  fixture steps export the same bytes; three steps and two stage-diagnostic
+  pairs for a 64-row scroll in each direction are new, so the exported
+  fixture is longer. Software Vulkan only; not yet run on V3D.
 - Vulkan worker: a fourth stage list, `dense`, for frames in which most tiles
   change: `lean` with shorter uniformity and fingerprint passes
   (`tail-digest`) and one encoding path per non-run pixel (`tail-encode`). The

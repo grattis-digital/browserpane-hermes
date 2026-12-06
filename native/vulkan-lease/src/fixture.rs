@@ -22,6 +22,12 @@ fn original_color(x: u32, y: u32) -> u32 {
     color
 }
 
+/// Row pitch of the block fixtures' hash: more than any frame has blocks.
+const BLOCK_PITCH: u32 = 4099;
+/// Rows at the top of the tile-scroll fixtures that do not move, as a
+/// browser's own interface above a scrolled page does not.
+const STATIC_BAND: u32 = 120;
+
 fn in_patch(x: u32, y: u32) -> bool {
     (128..192).contains(&x) && (128..192).contains(&y)
 }
@@ -58,6 +64,12 @@ pub fn fixture_color(x: u32, y: u32, width: u32, height: u32, scenario: u32) -> 
         7 if in_patch(x, y) => ((x - 128) << 16) | ((y - 128) << 8) | (x + y - 256),
         8 => 0xfedcba ^ u32::from(last),
         11 => noise(x >> 3, 0, width),
+        12 => noise(x >> 5, y >> 3, BLOCK_PITCH),
+        13 => noise(
+            x >> 5,
+            (y + if y < STATIC_BAND { 0 } else { 64 }) >> 3,
+            BLOCK_PITCH,
+        ),
         1 | 3..=7 => color,
         _ => require_never!("Unknown fixture"),
     }
@@ -110,6 +122,16 @@ pub fn fixture_x11(painter: &RootPainter<'_>, width: u32, height: u32, scenario:
             // and none is uniform.
             for x in (0..width).step_by(8) {
                 painter.paint(noise(x >> 3, 0, width), x, 0, (width - x).min(8), height);
+            }
+        }
+        12 | 13 => {
+            // Blocks of unrelated colours; 13 is 12 with everything below
+            // the static band moved up by exactly one tile.
+            for y in (0..height).step_by(8) {
+                for x in (0..width).step_by(32) {
+                    let color = fixture_color(x, y, width, height, scenario);
+                    painter.paint(color, x, y, (width - x).min(32), (height - y).min(8));
+                }
             }
         }
         _ => require_never!("Unknown X11 fixture"),

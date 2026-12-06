@@ -20,17 +20,21 @@ use crate::{require, require_some};
 const WARMUP: usize = 2;
 const ROUNDS: usize = 8;
 
-/// `(name, scenario, compared)`: the fixture painted over the acknowledged
-/// base frame and whether it is encoded as a difference or as a refresh.
-const CASES: [(&str, u32, bool); 6] = [
-    ("unchanged", 0, true),
-    ("small", 1, true),
-    ("scroll", 4, true),
-    ("noise", 6, true),
-    ("refresh", 0, false),
+/// `(name, acknowledged, scenario, compared)`: the fixture of the acknowledged
+/// frame, the fixture encoded and whether it is encoded as a difference from
+/// the acknowledged frame or as a refresh.
+const CASES: [(&str, u32, u32, bool); 8] = [
+    ("unchanged", 0, 0, true),
+    ("small", 0, 1, true),
+    ("scroll", 0, 4, true),
+    ("noise", 0, 6, true),
+    ("refresh", 0, 0, false),
     // Every tile differs from the acknowledged frame and none is uniform:
     // the frame a page that repaints its whole viewport produces.
-    ("changed", 11, true),
+    ("changed", 0, 11, true),
+    // Everything below a static band moved by exactly one tile, up and back.
+    ("tile-scroll", 12, 13, true),
+    ("tile-scroll-back", 13, 12, true),
 ];
 
 /// The median of an even number of samples.
@@ -61,10 +65,9 @@ struct Bench<'a> {
 }
 
 impl Bench<'_> {
-    /// Resizes to `w` x `h` and acknowledges the base frame on every tail.
-    fn base(&mut self, (w, h): (u32, u32)) -> Held {
-        self.source.resize(w, h);
-        let mut base = self.source.acquire(w, h, 0);
+    /// Acknowledges a frame of `scenario` on every tail.
+    fn base(&mut self, (w, h): (u32, u32), scenario: u32) -> Held {
+        let mut base = self.source.acquire(w, h, scenario);
         for tail in &mut self.tails {
             tail.reset();
             let packet = tail.encode(self.pipeline, Previous::None, &mut base.image, (w, h), 0);
@@ -77,9 +80,10 @@ impl Bench<'_> {
     /// packets. The tails have encoded the same number of packets when this
     /// runs, so equal content means equal bytes, serials included.
     fn emitted(&mut self, size: (u32, u32)) -> Vec<Vec<Emitted>> {
-        let mut base = self.base(size);
+        self.source.resize(size.0, size.1);
         let mut cases = Vec::with_capacity(CASES.len());
-        for (_, scenario, compared) in CASES {
+        for (_, acknowledged, scenario, compared) in CASES {
+            let mut base = self.base(size, acknowledged);
             let mut current = self.source.acquire(size.0, size.1, scenario);
             let mut case = Vec::with_capacity(self.tails.len());
             for tail in &mut self.tails {
@@ -94,9 +98,9 @@ impl Bench<'_> {
                 case.push(Emitted { packet, digest });
             }
             self.source.release(&mut current);
+            self.source.release(&mut base);
             cases.push(case);
         }
-        self.source.release(&mut base);
         cases
     }
 
@@ -131,8 +135,9 @@ impl Bench<'_> {
 
     /// Times every case at one geometry and prints its records.
     fn timed(&mut self, size: (u32, u32), emitted: &[Vec<Emitted>], first: &mut bool) {
-        let mut base = self.base(size);
-        for ((name, scenario, compared), emitted) in CASES.into_iter().zip(emitted) {
+        self.source.resize(size.0, size.1);
+        for ((name, acknowledged, scenario, compared), emitted) in CASES.into_iter().zip(emitted) {
+            let mut base = self.base(size, acknowledged);
             let mut current = self.source.acquire(size.0, size.1, scenario);
             let mut variants = Vec::with_capacity(self.tails.len());
             for (tail, emitted) in emitted.iter().enumerate() {
@@ -147,9 +152,10 @@ impl Bench<'_> {
                 ));
             }
             self.source.release(&mut current);
+            self.source.release(&mut base);
             let packet = emitted[0].packet;
             print!(
-                "{}{{\"width\":{},\"height\":{},\"name\":\"{name}\",\"scenario\":{scenario},\
+                "{}{{\"width\":{},\"height\":{},\"name\":\"{name}\",\"acknowledged\":{acknowledged},\"scenario\":{scenario},\
                  \"compared\":{compared},\"skipped\":{},\"fills\":{},\"refs\":{},\"qoi\":{},\"scroll\":{},\
                  \"variants\":[{}]}}",
                 if *first { "" } else { "," },
@@ -165,7 +171,6 @@ impl Bench<'_> {
             require!(std::io::stdout().flush().is_ok());
             *first = false;
         }
-        self.source.release(&mut base);
     }
 }
 
