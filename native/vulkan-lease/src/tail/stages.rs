@@ -22,12 +22,15 @@ const ROUNDS: usize = 8;
 
 /// `(name, scenario, compared)`: the fixture painted over the acknowledged
 /// base frame and whether it is encoded as a difference or as a refresh.
-const CASES: [(&str, u32, bool); 5] = [
+const CASES: [(&str, u32, bool); 6] = [
     ("unchanged", 0, true),
     ("small", 1, true),
     ("scroll", 4, true),
     ("noise", 6, true),
     ("refresh", 0, false),
+    // Every tile differs from the acknowledged frame and none is uniform:
+    // the frame a page that repaints its whole viewport produces.
+    ("changed", 11, true),
 ];
 
 /// The median of an even number of samples.

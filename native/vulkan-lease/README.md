@@ -157,9 +157,10 @@ diagnostic run; do not combine its timings with clean qualification.
 to investigate readiness/layout failures; its output is separately labelled and
 must not be accepted as clean timing.
 
-`--tail-stages` is a separate attribution diagnostic. For five fixed frame
-pairs at each geometry (unchanged, a small change, a scroll, noise and a full
-refresh) it submits only the first one to N stages of **every tail variant**
+`--tail-stages` is a separate attribution diagnostic. For six fixed frame
+pairs at each geometry (unchanged, a small change, a scroll, noise in one
+tile, a full refresh, and a frame in which every tile differs from the
+acknowledged one) it submits only the first one to N stages of **every tail variant**
 (below) and reports the median completion time of each prefix over eight
 rounds after two warm-ups, so one run ranks the variants on the same frames.
 The difference between two prefixes is what a stage adds, including its job
@@ -173,6 +174,13 @@ worker. They are not frame rates and do not include a browser competing for
 the GPU. The mode leaves no packet pending and is covered by
 `scripts/test-vulkan-stage-results.py`. The pilot allows it fifteen minutes.
 
+The sixth pair, `changed`, is what a page repainting its whole viewport
+produces: a valid acknowledged frame, then eight-pixel columns of unrelated
+colours, so that every tile is compared, found different and non-uniform,
+fingerprinted and encoded. Its QOI payload is about 570 KiB at 1280×720,
+several times the `refresh` pair's, whose flat bands encode mostly as runs.
+`refresh` has no acknowledged frame and skips the comparison.
+
 ### Tail variants
 
 The tail's stage list is selectable. Every variant must produce the same
@@ -183,6 +191,7 @@ packet bytes for the same frames; they differ only in GPU work.
 | `lean` (default) | `tail-motion`, `tail-compare`, `tail-classify`, `tail-segments`, `tail-layout`, `tail-emit` |
 | `base` | the original seven: `tail-index`, `tail-select`, `tail-analyze`, `tail-qoi`, `tail-scan`, `tail-clear`, `tail-pack` |
 | `split` | `tail-motion`, `tail-compare`, `tail-classify`, then `base`'s last four |
+| `dense` | `lean` with `tail-digest` for `tail-classify` and `tail-encode` for `tail-segments` |
 
 - `tail-motion` is `tail-index` and `tail-select` in one workgroup: a lane
   loads its sample once and walks the 129 offsets.
@@ -197,6 +206,16 @@ packet bytes for the same frames; they differ only in GPU work.
   `tail-layout` is `tail-scan` and `tail-clear` in one job; `tail-emit` places
   the staged words instead of assembling every output word from single bytes.
 - `split` exists to rank the two halves separately on hardware.
+- `dense` targets the frame in which most tiles change. `tail-digest` is
+  `tail-classify` with shorter passes over a changed tile: the uniformity pass
+  takes four pixels a step without a per-pixel branch; the fingerprint pass
+  takes two, converts a texel to its bytes without `packUnorm4x8`, replaces
+  the bounds branch by a zero term, and multiplies the sum of the terms once
+  instead of every term. `tail-encode` is `tail-segments` with one path for a
+  pixel that is not part of a run: the operation and its length are selected
+  by value and appended at one place. Both stages read and write exactly what
+  the ones they replace do, so the per-stage times of `lean` and `dense` in
+  one `--tail-stages` run rank each replacement on its own.
 
 `--tail-variant=<name>` selects the stages of `--tail`/`--tail-export` (the
 report names them in `variant`); the pilot passes its `--tail-variant` through.
@@ -235,6 +254,14 @@ hardware need not, so two hardware runs of even one variant could choose a
 different, equally valid cache reference for duplicated tiles. That did not
 occur in the runs above.
 
+`dense` and the `changed` pair came after those runs: **`dense` is verified on
+software Vulkan only and has not been run or timed on V3D.** Its fingerprints
+never leave the GPU, so the wire comparison shows that `dense` is consistent
+with itself and emits the default's bytes for the fixture, not that each
+fingerprint equals `tail-classify`'s; that equality rests on the arithmetic
+(a sum of products by one constant is the product of the sum, and both texel
+conversions return the stored byte).
+
 The shaders were shaped against the instruction and thread counts that
 Mesa's V3D compiler reports for them (`VK_KHR_pipeline_executable_properties`
 on a no-op DRM device, no hardware). The optional, ARM64-only target
@@ -247,15 +274,20 @@ docker build -f Dockerfile.gpu-dummy --target vulkan-v3dv-statistics --output "t
 
 It preloads Mesa's `libv3d_noop_drm_shim.so` and a few lines answering the
 kernel parameters that shim lacks (`tools/v3dv-statistics`), creates the
-pipelines and dispatches nothing. It fails if one of `lean`'s per-tile or
-motion programs no longer compiles to four threads. No default target or CI
+pipelines and dispatches nothing. It fails if one of `lean`'s or `dense`'s
+per-tile or motion programs no longer compiles to four threads. No default target or CI
 job builds it.
 
 The statistics are properties of the compiled programs, not timings:
 `tail-analyze` compiles to a two-thread program whose
 comparison loop is not unrolled, `tail-compare` to a four-thread one whose
 whole body executes roughly a tenth of the instructions of that loop, by
-count in the generated code. A store of four words at once is what forces two
+count in the generated code. By the same count, for one invocation's sixteen
+pixels, `tail-digest`'s uniformity pass is about 260 instructions against
+`tail-classify`'s 680 and its fingerprint pass about 840 against 1560, and
+`tail-encode` spends about 160 on a pixel that needs an operation against
+`tail-segments`'s 280. A four-pixel fingerprint step would be shorter still
+but compiles to two threads. A store of four words at once is what forces two
 threads, hence `set_work`/`set_metadata` in `tail-common.glsl`.
 
 The harness uses a new labelled, network-disabled, read-only UID10000 container,

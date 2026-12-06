@@ -41,8 +41,8 @@ services:
       # waiting at most the hold time (20-500 ms). 0 changes nothing.
       BPANE_GPU_PRESENT_PACING: ${BPANE_GPU_PRESENT_PACING:-0}
       BPANE_GPU_PRESENT_HOLD_MS: ${BPANE_GPU_PRESENT_HOLD_MS:-100}
-      # The capture worker's stage list (lean, base or split); the bytes it
-      # emits are the same for all of them.
+      # The capture worker's stage list (lean, base, split or dense); the bytes
+      # it emits are the same for all of them.
       BPANE_GPU_TAIL_VARIANT: ${BPANE_GPU_TAIL_VARIANT:-lean}
       # Lab setting: milliseconds the capture worker keeps the GPU from
       # suspending after a captured frame (0-60000). 0 changes nothing.

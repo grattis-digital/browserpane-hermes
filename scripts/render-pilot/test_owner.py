@@ -125,7 +125,7 @@ class OwnerTests(unittest.TestCase):
         self.assertTrue(owner.record["cleanupErrors"])
 
     def test_tail_variant_is_a_known_stage_list_of_the_gpu_display(self):
-        for variant in ("base", "lean", "split"):
+        for variant in ("base", "lean", "split", "dense"):
             self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail", "tailVariant": variant})["tailVariant"], variant)
         self.assertEqual(RenderOwner.lab_from({"mode": "cpu", "tailVariant": "lean"})["tailVariant"], "lean")
         self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail"})["tailVariant"], "lean")

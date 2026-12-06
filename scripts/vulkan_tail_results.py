@@ -12,7 +12,7 @@ STEPS = (
 )
 DIMENSIONS = ((1280, 720), (1365, 767), (1920, 1080))
 # The default stage list first.
-VARIANTS = ("lean", "base", "split")
+VARIANTS = ("lean", "base", "split", "dense")
 
 
 def summary(result, *, software=False, validation=False, variant="lean"):

@@ -79,6 +79,15 @@ const SPLIT: [Stage; 7] = [
     stage("tail-pack", Groups::Tiles),
 ];
 
+const DENSE: [Stage; 6] = [
+    stage("tail-motion", Groups::Fixed(1)),
+    difference("tail-compare", Groups::Grid),
+    stage("tail-digest", Groups::Grid),
+    stage("tail-encode", Groups::Grid),
+    stage("tail-layout", Groups::Fixed(1)),
+    stage("tail-emit", Groups::Grid),
+];
+
 /// A stage list of the tail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Variant {
@@ -91,11 +100,14 @@ pub enum Variant {
     /// Lean's motion, difference and classification stages with the original
     /// encoding and stream stages, to rank the two halves separately.
     Split,
+    /// Lean with the classification and encoding stages reshaped for frames
+    /// in which most tiles change.
+    Dense,
 }
 
 impl Variant {
     /// Every variant, the default first.
-    pub const ALL: [Self; 3] = [Self::Lean, Self::Base, Self::Split];
+    pub const ALL: [Self; 4] = [Self::Lean, Self::Base, Self::Split, Self::Dense];
 
     /// The name used on the command line, in the environment and in reports.
     pub fn name(self) -> &'static str {
@@ -103,6 +115,7 @@ impl Variant {
             Self::Base => "base",
             Self::Lean => "lean",
             Self::Split => "split",
+            Self::Dense => "dense",
         }
     }
 
@@ -116,6 +129,7 @@ impl Variant {
             Self::Base => &BASE,
             Self::Lean => &LEAN,
             Self::Split => &SPLIT,
+            Self::Dense => &DENSE,
         }
     }
 

@@ -59,7 +59,7 @@ fn every_stage_list_is_nonempty_and_names_tail_programs() {
 
 #[test]
 fn only_the_difference_pass_is_skipped_for_a_refresh() {
-    for variant in [Variant::Lean, Variant::Split] {
+    for variant in [Variant::Lean, Variant::Split, Variant::Dense] {
         let skipped: Vec<&str> = variant
             .stages()
             .iter()
@@ -70,7 +70,8 @@ fn only_the_difference_pass_is_skipped_for_a_refresh() {
         // The stage that follows it defines every verdict on a refresh.
         let names: Vec<&str> = variant.stage_names().collect();
         let compare = names.iter().position(|name| *name == "tail-compare");
-        assert_eq!(compare.map(|index| names[index + 1]), Some("tail-classify"));
+        let next = compare.map(|index| names[index + 1]);
+        assert!(next == Some("tail-classify") || next == Some("tail-digest"));
     }
 }
 
@@ -84,6 +85,27 @@ fn split_is_the_lean_front_with_the_original_back() {
     );
     assert_eq!(split[..3], lean[..3]);
     assert_eq!(split[3..], base[3..]);
+}
+
+#[test]
+fn dense_replaces_two_stages_of_lean_and_keeps_their_dispatch() {
+    let (lean, dense) = (Variant::Lean.stages(), Variant::Dense.stages());
+    assert_eq!(lean.len(), dense.len());
+    let mut replaced = Vec::new();
+    for (old, new) in lean.iter().zip(dense) {
+        assert_eq!(old.groups, new.groups);
+        assert_eq!(old.difference_only, new.difference_only);
+        if old.name != new.name {
+            replaced.push((old.name, new.name));
+        }
+    }
+    assert_eq!(
+        replaced,
+        [
+            ("tail-classify", "tail-digest"),
+            ("tail-segments", "tail-encode")
+        ]
+    );
 }
 
 #[test]

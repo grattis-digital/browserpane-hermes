@@ -31,8 +31,9 @@ discovery, paired builds, enablement, validation, video options and rollback.
   `BPANE_GPU_PRESENT_HOLD_MS` (display service, 20 to 500, default `100`). See
   [present pacing](GPU_LIVE_TEST.md#present-pacing-by-the-capture-worker).
 - `BPANE_GPU_TAIL_VARIANT` (display service, default `lean`) selects the
-  capture worker's stage list; `base` is the original one and `split` a lab
-  mix. Every list emits the same bytes; an unknown name stops the worker. See
+  capture worker's stage list; `base` is the original one, `split` a lab mix
+  and `dense` a candidate for frames in which most tiles change, not yet timed
+  on hardware. Every list emits the same bytes; an unknown name stops the worker. See
   the [worker's notes](../native/vulkan-lease/README.md#tail-variants).
 - `BPANE_GPU_KEEP_WARM_MS` (display service, default `0`) is a lab setting:
   for that many milliseconds after a captured frame, at most 60000, the

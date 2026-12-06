@@ -4,7 +4,7 @@ import unittest
 from vulkan_stage_results import summary, CASES, DIMENSIONS, VARIANTS
 
 PREFIX = {"base": [1.0, 1.5, 6.0, 9.0, 9.5, 9.25, 12.0], "lean": [0.5, 2.5, 3.0, 4.0, 4.5, 6.0],
-          "split": [0.5, 2.5, 3.0, 6.0, 6.5, 6.25, 9.0]}
+          "split": [0.5, 2.5, 3.0, 6.0, 6.5, 6.25, 9.0], "dense": [0.5, 2.5, 2.75, 3.25, 3.75, 5.25]}
 
 
 def fixture(software=False):
@@ -12,12 +12,13 @@ def fixture(software=False):
     for width, height in DIMENSIONS:
         tiles = ((width + 63) // 64) * ((height + 63) // 64)
         for name, scenario, compared in CASES:
-            unchanged = name == "unchanged"
+            unchanged, changed = name == "unchanged", name == "changed"
             variants = [dict(name=variant, outputBytes=10 if unchanged else 4000, outputDigest="00ff" * 4,
                              prefixMs=list(PREFIX[variant])) for variant, _ in VARIANTS]
             cases.append(dict(width=width, height=height, name=name, scenario=scenario, compared=compared,
-                              skipped=tiles if unchanged else tiles - 3, fills=0 if unchanged else 1,
-                              refs=0, qoi=0 if unchanged else 2, scroll=0, variants=variants))
+                              skipped=tiles if unchanged else 0 if changed else tiles - 3,
+                              fills=0 if unchanged or changed else 1, refs=0,
+                              qoi=0 if unchanged else tiles if changed else 2, scroll=0, variants=variants))
     return {"schema": 2, "mode": "vulkan-gpu-tail-stages", "software": software, "validation": False,
             "warmup": 2, "rounds": 8, "identicalOutput": True,
             "variants": [dict(name=name, stages=list(stages)) for name, stages in VARIANTS],
@@ -28,9 +29,12 @@ class StageResultsTest(unittest.TestCase):
     def test_complete(self):
         output = summary(fixture())
         self.assertIs(output["identicalOutput"], True)
-        self.assertEqual(len(output["cases"]), 15)
+        self.assertEqual(len(output["cases"]), 18)
+        self.assertEqual([case["name"] for case in output["cases"][:6]],
+                         ["unchanged", "small", "scroll", "noise", "refresh", "changed"])
         case = output["cases"][0]
-        self.assertEqual(case["totalMs"], {"base": 12.0, "lean": 6.0, "split": 9.0})
+        self.assertEqual(case["totalMs"], {"lean": 6.0, "base": 12.0, "split": 9.0, "dense": 5.25})
+        self.assertEqual(case["addedMs"]["dense"]["tail-digest"], 0.25)
         self.assertEqual(case["addedMs"]["base"]["tail-analyze"], 4.5)
         self.assertEqual(case["addedMs"]["base"]["tail-clear"], -0.25)
         self.assertEqual(case["addedMs"]["lean"]["tail-compare"], 2.0)
@@ -48,7 +52,7 @@ class StageResultsTest(unittest.TestCase):
     def test_wrong_mode_or_incomplete(self):
         for key, value in (("software", True), ("validation", True), ("validationErrors", 1), ("rounds", 4),
                            ("mode", "vulkan-gpu-tail"), ("schema", 1), ("identicalOutput", False),
-                           ("identicalOutput", 1), ("variants", fixture()["variants"][:2]),
+                           ("identicalOutput", 1), ("variants", fixture()["variants"][:3]),
                            ("variants", list(reversed(fixture()["variants"])))):
             with self.subTest(key=key), self.assertRaises(AssertionError):
                 result = fixture(); result[key] = value; summary(result)
@@ -77,6 +81,11 @@ class StageResultsTest(unittest.TestCase):
             result["cases"][0]["variants"][2], result["cases"][0]["variants"][1])
         with self.assertRaises(AssertionError):
             summary(result)
+
+    def test_changed_case_encodes_every_tile(self):
+        for key, value in (("qoi", 1), ("skipped", 1), ("fills", 1), ("scroll", 13)):
+            with self.subTest(key=key), self.assertRaises(AssertionError):
+                result = fixture(); result["cases"][5][key] = value; summary(result)
 
     def test_differing_output(self):
         # Hardware keeps the timings of a run whose variants disagree, marked.

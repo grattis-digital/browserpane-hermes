@@ -9,8 +9,10 @@ VARIANTS = (
     ("lean", FRONT + ("tail-segments", "tail-layout", "tail-emit")),
     ("base", ("tail-index", "tail-select", "tail-analyze") + BACK),
     ("split", FRONT + BACK),
+    ("dense", ("tail-motion", "tail-compare", "tail-digest", "tail-encode", "tail-layout", "tail-emit")),
 )
-CASES = (("unchanged", 0, True), ("small", 1, True), ("scroll", 4, True), ("noise", 6, True), ("refresh", 0, False))
+CASES = (("unchanged", 0, True), ("small", 1, True), ("scroll", 4, True), ("noise", 6, True), ("refresh", 0, False),
+         ("changed", 11, True))
 DIMENSIONS = ((1280, 720), (1365, 767), (1920, 1080))
 DIGEST = re.compile(r"[0-9a-f]{16}")
 
@@ -49,6 +51,9 @@ def summary(result, *, software=False, validation=False):
         emitted = {(entry["outputBytes"], entry["outputDigest"]) for entry in case["variants"]}
         if case["name"] == "unchanged":
             assert case["skipped"] == tiles and case["variants"][0]["outputBytes"] == 10
+        if case["name"] == "changed":
+            # Every tile differs from the acknowledged frame and is encoded.
+            assert case["qoi"] == tiles and case["scroll"] == 0
         cases.append({"width": width, "height": height, "name": case["name"], "identical": len(emitted) == 1,
                       "outputBytes": case["variants"][0]["outputBytes"],
                       "totalMs": {name: timing["totalMs"] for name, timing in timings.items()},

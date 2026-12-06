@@ -108,7 +108,7 @@ arm of the [present pacing](../../docs/GPU_LIVE_TEST.md#present-pacing-by-the-ca
 Chromium without `--disable-gpu-vsync`, `paced` also sets
 `BPANE_GPU_PRESENT_PACING=1` on the display, with `presentHoldMs` (100 default,
 20 to 500) as its hold time. Both images must contain the setting.
-`tailVariant` (`lean` default, `base` or `split`, `gpu-tail` only) sets
+`tailVariant` (`lean` default, `base`, `split` or `dense`, `gpu-tail` only) sets
 `BPANE_GPU_TAIL_VARIANT` on the display, selecting the worker's
 [stage list](../../native/vulkan-lease/README.md); the wire bytes do not change.
 `keepWarmMs` (0 default, at most 60000, `gpu-tail` only) sets

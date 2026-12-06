@@ -34,6 +34,11 @@ void main() {
         if(q.x>=130u && q.x<772u && q.y>=66u && q.y<428u) b=0xabcdefu;
         if(p.scenario==10u && q.x==129u && q.y==66u) b=0xfedcbau;
     }
+    if(p.scenario==11u) {
+        // Eight-pixel columns of unrelated colours over the whole frame.
+        uint v=q.x>>3; v^=v>>16; v*=0x7feb352du; v^=v>>15;
+        v*=0x846ca68bu; b=(v^(v>>16))&0xffffffu;
+    }
     imageStore(previousFrame,ivec2(q),vec4((a>>16)&255u,(a>>8)&255u,a&255u,255u)/255.0);
     imageStore(currentFrame,ivec2(q),vec4((b>>16)&255u,(b>>8)&255u,b&255u,255u)/255.0);
 }

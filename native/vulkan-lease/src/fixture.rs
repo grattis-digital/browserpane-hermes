@@ -57,6 +57,7 @@ pub fn fixture_color(x: u32, y: u32, width: u32, height: u32, scenario: u32) -> 
         6 if in_patch(x, y) => noise(x, y, width),
         7 if in_patch(x, y) => ((x - 128) << 16) | ((y - 128) << 8) | (x + y - 256),
         8 => 0xfedcba ^ u32::from(last),
+        11 => noise(x >> 3, 0, width),
         1 | 3..=7 => color,
         _ => require_never!("Unknown fixture"),
     }
@@ -103,6 +104,13 @@ pub fn fixture_x11(painter: &RootPainter<'_>, width: u32, height: u32, scenario:
         8 => {
             painter.paint(0xfedcba, 0, 0, width, height);
             painter.paint(0xfedcba ^ 1, width - 1, height - 1, 1, 1);
+        }
+        11 => {
+            // Eight-pixel columns of unrelated colours: every tile changes
+            // and none is uniform.
+            for x in (0..width).step_by(8) {
+                painter.paint(noise(x >> 3, 0, width), x, 0, (width - x).min(8), height);
+            }
         }
         _ => require_never!("Unknown X11 fixture"),
     }

@@ -88,7 +88,7 @@ class RenderOwner:
         assert type(hold) is int and 20 <= hold <= 500, "presentHoldMs must be a whole number from 20 to 500"
         assert hold == 100 or pacing == "paced", "presentHoldMs needs presentPacing paced"
         # The worker's stage list; every variant must emit the same bytes.
-        assert variant in ("lean", "base", "split"), "tailVariant must be lean, base or split"
+        assert variant in ("lean", "base", "split", "dense"), "tailVariant must be lean, base, split or dense"
         assert variant == "lean" or config.get("mode") == "gpu-tail", "tailVariant needs the gpu-tail display"
         # How long the worker keeps the GPU from suspending after a capture.
         assert type(warm) is int and 0 <= warm <= 60000, "keepWarmMs must be a whole number from 0 to 60000"

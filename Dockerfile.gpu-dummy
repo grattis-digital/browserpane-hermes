@@ -206,9 +206,9 @@ RUN mkdir /build/v3dv && shim="/usr/lib/$(gcc -print-multiarch)/libv3d_noop_drm_
        VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/broadcom_icd.json \
        timeout 120 /build/v3dv-statistics-tool /usr/share/bpane-vulkan/tail-*.spv > /build/v3dv/statistics.txt \
     && cat /build/v3dv/statistics.txt && grep -q '^# device: V3D 4\.2' /build/v3dv/statistics.txt \
-    # The lean stages were written to keep four QPU threads (see set_work in
-    # tail-common.glsl); a change that loses them should be a decision.
-    && for name in compare classify motion segments emit; do \
+    # The lean and dense stages were written to keep four QPU threads (see
+    # set_work in tail-common.glsl); a change that loses them should be a decision.
+    && for name in compare classify digest motion segments encode emit; do \
          grep -q "^tail-$name\.spv .*Thread Count=4" /build/v3dv/statistics.txt || { echo "tail-$name: threads"; exit 1; }; \
        done
 

@@ -45,6 +45,12 @@ is unchanged.
   completed in 5.3 ms instead of 16.9 ms in that diagnostic (a full refresh:
   26.7 ms instead of 39.0 ms). Isolated-worker latencies on that device, not
   frame rates; see `native/vulkan-lease/README.md`.
+- Vulkan worker: a fourth stage list, `dense`, for frames in which most tiles
+  change: `lean` with shorter uniformity and fingerprint passes
+  (`tail-digest`) and one encoding path per non-run pixel (`tail-encode`). The
+  stage diagnostic gained a sixth pair, `changed`, in which every tile differs
+  from a valid acknowledged frame. Byte-identical to the default on software
+  Vulkan; not yet run or timed on V3D, and not the default.
 - Optional `vulkan-v3dv-statistics` build target: the instruction and thread
   counts Mesa's V3D compiler reports for the tail programs, on Mesa's no-op
   DRM shim. Compile statistics without hardware, not timings.
