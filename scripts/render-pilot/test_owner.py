@@ -39,11 +39,13 @@ class OwnerTests(unittest.TestCase):
     def test_rendering_experiments_accept_only_qualified_flags_and_resources(self):
         self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60,
                                                     "presentPacing": "off", "presentHoldMs": 100, "tailVariant": "lean",
-                                                    "keepWarmMs": 0, "ackWindow": 1, "tileHistory": False})
+                                                    "keepWarmMs": 0, "ackWindow": 1, "tileHistory": False,
+                                                    "tileCodec": "zstd", "tileGroup": False})
         chosen = {"chromiumFlags": ["--gpu-rasterization-msaa-sample-count=0", "--num-raster-threads=3",
                                     "--default-tile-width=512", "--default-tile-height=512", "--enable-zero-copy"],
                   "cpuShares": 1024, "niceLimit": True, "refreshHz": 60, "presentPacing": "off", "presentHoldMs": 100,
-                  "tailVariant": "lean", "keepWarmMs": 0, "ackWindow": 1, "tileHistory": False}
+                  "tailVariant": "lean", "keepWarmMs": 0, "ackWindow": 1, "tileHistory": False,
+                  "tileCodec": "zstd", "tileGroup": False}
         self.assertEqual(RenderOwner.lab_from(chosen), chosen)
         caches = ["--gpu-program-cache-size-kb=32768", "--gpu-disk-cache-size-kb=65536"]
         self.assertEqual(RenderOwner.lab_from({"chromiumFlags": caches})["chromiumFlags"], caches)
@@ -177,6 +179,15 @@ class OwnerTests(unittest.TestCase):
                        {"mode": "gpu-tail", "ackWindow": 3}, {"mode": "gpu-tail", "ackWindow": "2"},
                        {"mode": "gpu-tail", "ackWindow": 2.0}, {"mode": "gpu-tail", "ackWindow": True},
                        {"mode": "gpu-tail", "ackWindow": None}):
+            with self.subTest(config=config), self.assertRaises(AssertionError):
+                RenderOwner.lab_from(config)
+
+    def test_tile_codec_and_groups_are_named_choices(self):
+        self.assertEqual(RenderOwner.lab_from({"mode": "cpu", "tileCodec": "qoi", "tileGroup": True})["tileCodec"], "qoi")
+        self.assertIs(RenderOwner.lab_from({"mode": "gpu-tail", "tileGroup": True})["tileGroup"], True)
+        self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail"})["tileCodec"], "zstd")
+        for config in ({"mode": "gpu-tail", "tileCodec": "qoi"}, {"mode": "cpu", "tileCodec": "png"}, {"mode": "cpu", "tileCodec": None},
+                       {"mode": "cpu", "tileGroup": "zstd"}, {"mode": "cpu", "tileGroup": 1}):
             with self.subTest(config=config), self.assertRaises(AssertionError):
                 RenderOwner.lab_from(config)
 

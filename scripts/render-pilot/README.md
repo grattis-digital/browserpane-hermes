@@ -129,6 +129,11 @@ previous one is unacknowledged, see
 [the acknowledgement window](../../docs/GPU_LIVE_TEST.md#acknowledgement-window).
 Both images must be built from a tree that has the setting; the browser image
 carries the viewer that acknowledges each batch separately.
+`tileCodec` (`"zstd"` default, the bundle's setting, or `"qoi"`, `cpu` mode
+only) sets `BPANE_TILE_CODEC` on the browser, and `tileGroup` (`false`
+default, or `true`, either mode) sets `BPANE_TILE_GROUP` to `zstd` or `off`,
+see [tile encoding](../../docs/CONFIGURATION.md#tile-encoding). Groups need a
+browser image built from a tree with the setting, whose viewer offers them.
 `tileHistory` (`false` default, or `true`, `gpu-tail` only) sets
 `BPANE_GPU_TILE_HISTORY` on the display: the worker then keeps the tiles that
 leave the screen and sends them as cache references when they return, see
