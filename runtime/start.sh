@@ -8,7 +8,22 @@ export BPANE_CDP_PROXY_ENABLE=0 BPANE_CHROMIUM_DEBUG_ADDRESS=127.0.0.1
 mkdir -p "$XDG_RUNTIME_DIR" /data/profile /shared/downloads /tmp/bpane
 # A restart without a fresh /tmp must not inherit the previous run's shutdown marker:
 # the browser wrapper would wait on it forever and the container would never start.
-rm -f /tmp/bpane/shutdown /tmp/bpane/chromium.pid
+rm -f /tmp/bpane/shutdown /tmp/bpane/chromium.pid /tmp/bpane/gpu-fallback
+# A container configured for the GPU pipeline does not open a device whose job queues
+# stopped completing work: it starts the CPU pipeline instead and says so, or starts
+# nothing when that fallback is switched off. Decided once, before anything runs.
+gpu_start=0
+if [ "${BPANE_X11_BACKEND:-dummy}" = gpu-dummy ]; then
+  source /app/runtime/gpu-stall-gate.sh
+  gpu_start=1
+  gate=0
+  bpane_gpu_stall_gate || gate=$?
+  case "$gate" in
+    0) ;;
+    3) bpane_gpu_start_backoff; exit 1 ;;
+    *) exit "$gate" ;;
+  esac
+fi
 children=()
 host_group=""
 shutdown() {
@@ -26,8 +41,11 @@ shutdown() {
   if [ -n "$host_group" ]; then kill -TERM -- "-$host_group" 2>/dev/null || true; fi
   for pid in "${children[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
   wait || true
+  # A GPU-configured start that never became ready, and was not asked to stop, backs off.
+  if [ "$gpu_start" = 1 ]; then bpane_gpu_start_backoff; fi
 }
-trap shutdown TERM INT EXIT
+trap 'gpu_start=0; shutdown' TERM INT
+trap shutdown EXIT
 if [ -r /sys/fs/cgroup/memory.events ]; then
   memory_baseline=$(bash /app/runtime/watch-memory.sh --baseline)
   bash /app/runtime/watch-memory.sh /sys/fs/cgroup/memory.events 5 "$memory_baseline" &
@@ -57,6 +75,7 @@ if [ "${BPANE_X11_BACKEND:-dummy}" = gpu-dummy ]; then
   bash /app/runtime/watch-gpu.sh &
   children+=("$!")
 fi
+if [ "$gpu_start" = 1 ]; then gpu_start=0; bpane_gpu_start_succeeded; fi
 node /app/server/gateway-process.js &
 children+=("$!")
 node /app/server/mcp-process.js &

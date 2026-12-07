@@ -104,6 +104,8 @@ class OwnedPilot:
             *self.mount("profile", "/data"), *self.mount("shared", "/shared"), "--env-file", str(self.code / "host-runtime.env"),
             "-e", "VIEWER_ORIGIN=https://pilot.invalid", "-e", "GATEWAY_URL=https://pilot.invalid:4433",
             "-e", "BPANE_GPU_MODE=v3d", "-e", "BPANE_X11_BACKEND=gpu-dummy", "-e", "BPANE_GPU_TAIL=1", "-e", "BPANE_DEVICE_SCALE=1",
+            # A qualification fails on a stalled GPU device; check-gpu.js would reject the software fallback anyway.
+            "-e", "BPANE_GPU_STALL_FALLBACK=0",
             "-e", "BPANE_URL=http://127.0.0.1:9130/" + self.token + "/report", "-e", "BPANE_CHROMIUM_SANDBOX_MODE=strict",
             "-e", "BPANE_CHROMIUM_EXTRA_FLAGS=--disable-setuid-sandbox", "-e", "BPANE_MCP_MODE=compact",
             "-e", "BPANE_MCP_TIMINGS=1", "-e", "RUST_LOG=warn",

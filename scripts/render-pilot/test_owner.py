@@ -119,6 +119,19 @@ class OwnerTests(unittest.TestCase):
                 RenderOwner({"allowLan": False, "mode": "cpu"})
             docker.assert_not_called()
 
+    def test_gpu_tail_run_refuses_a_browser_that_serves_the_software_fallback(self):
+        owner = RenderOwner.__new__(RenderOwner)
+        owner.config, owner.execute = {"mode": "gpu-tail"}, Mock()
+        owner.refuse_fallback()
+        owner.execute.assert_called_once_with("test", "!", "-e", "/tmp/bpane/gpu-fallback")
+        owner.execute.side_effect = RuntimeError("Docker exec failed: ")
+        with self.assertRaisesRegex(AssertionError, "software fallback"):
+            owner.refuse_fallback()
+        # The CPU arm has no fallback to mistake for anything.
+        owner.config, owner.execute = {"mode": "cpu"}, Mock()
+        owner.refuse_fallback()
+        owner.execute.assert_not_called()
+
     def test_failed_container_cleanup_keeps_firewall_restrictions(self):
         owner, current = self.fixture()
         current["Image"] = "foreign"

@@ -51,7 +51,7 @@ COPY runtime/chromium-wrapper.sh /usr/local/bin/chromium
 # Every module check-gpu.js imports, so the overlay never depends on the base image's copy.
 COPY --from=decoder-server /app/build/server/gpu-status.js /app/build/server/gpu-status-error.js \
      /app/build/server/gpu-video-status.js /app/build/server/gpu-capture-health.js \
-     /app/build/server/check-gpu.js /app/server/
+     /app/build/server/gpu-fallback.js /app/build/server/check-gpu.js /app/server/
 COPY docs/GPU_VIDEO_DECODE.md /app/GPU_VIDEO_DECODE.md
 COPY runtime/gpu-decode-packages.sha256 /app/gpu-decode-packages.sha256
 COPY --from=decoder-source /source/source.tar.gz /app/source.tar.gz

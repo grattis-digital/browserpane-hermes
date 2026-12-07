@@ -63,7 +63,8 @@ COPY --from=source-builder /source/upstream/deploy/bpane-ext /home/bpane/bpane-e
 COPY --from=source-builder /source/upstream/deploy/chromium-policies/managed /etc/chromium/policies/managed
 COPY runtime/chromium-policy.json /etc/chromium/policies/managed/browserpane-hermes.json
 COPY runtime/wireplumber-headless.lua /etc/wireplumber/bluetooth.lua.d/51-headless.lua
-COPY runtime/start.sh runtime/healthcheck.sh runtime/watch-x11.sh runtime/watch-gpu.sh runtime/watch-memory.sh /app/runtime/
+COPY runtime/start.sh runtime/healthcheck.sh runtime/watch-x11.sh runtime/watch-gpu.sh runtime/watch-memory.sh \
+     runtime/gpu-stall-gate.sh /app/runtime/
 COPY runtime/chromium-wrapper.sh /usr/local/bin/chromium
 # TypeScript is compiled in web-builder; the runtime executes plain JavaScript.
 COPY --from=web-builder /app/build/server server

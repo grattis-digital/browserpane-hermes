@@ -284,6 +284,8 @@ class RenderOwner:
             "-e", "BPANE_X11_BACKEND=" + {"cpu": "dummy", "gpu-tail": "gpu-dummy"}[config["mode"]],
             "-e", "BPANE_GPU_TAIL=" + str(int(config["mode"] == "gpu-tail")),
             "-e", "BPANE_GPU_PRESENT_PACING=" + str(int(self.lab["presentPacing"] != "off")),
+            # A measurement must fail on a stalled GPU device, never continue in software rendering.
+            "-e", "BPANE_GPU_STALL_FALLBACK=0",
             "-e", "BPANE_RENDER_PILOT=" + self.token, "-e", "BPANE_PIPELINE_TEST=1",
             "-e", "BPANE_STOCK_GPU_TRACE=" + str(int(self.features["stockGpuTrace"])),
             "-e", "BPANE_STOCK_GPU_WORKLOADS=" + str(int(self.features["stockGpuWorkloads"])),
@@ -296,6 +298,7 @@ class RenderOwner:
             "-e", "BPANE_CHROMIUM_SANDBOX_MODE=strict", "-e", "BPANE_CHROMIUM_EXTRA_FLAGS=" + " ".join(["--disable-setuid-sandbox", *self.lab["chromiumFlags"]])])
         self.ready("browser")
         self.owned("browser")
+        self.refuse_fallback()
         custom = CustomChromium.verify(self)
         self.docker("exec", "-d", self.containers["browser"], "node", "/pilot/proxy.ts")
         return {"token": self.token, "mode": config["mode"], "images": self.images,
@@ -303,6 +306,15 @@ class RenderOwner:
                 "customChromium": custom,
                 "url": "https://" + config["hostIp"] + ":" + str(config["tcpPort"]) + "/browser/",
                 **self.frame_record()}
+
+    def refuse_fallback(self):
+        # A healthy browser is not proof of the measured mode: an image started without the
+        # setting above could be serving the CPU pipeline. Its start script leaves this marker.
+        if self.config["mode"] == "gpu-tail":
+            try:
+                self.execute("test", "!", "-e", "/tmp/bpane/gpu-fallback")
+            except RuntimeError as error:
+                raise AssertionError("gpu-tail browser runs the software fallback; nothing was measured") from error
 
     def execute(self, *args, timeout=20):
         self.owned("browser")

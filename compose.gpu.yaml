@@ -10,6 +10,9 @@ services:
       BPANE_GPU_TAIL: "1"
       # Lab setting, with the display's: 1 keeps Chromium's swap interval. 0 changes nothing.
       BPANE_GPU_PRESENT_PACING: ${BPANE_GPU_PRESENT_PACING:-0}
+      # 1 starts the CPU pipeline when the GPU device stopped completing jobs, until the
+      # host is rebooted. 0 starts nothing against such a device (lab runs).
+      BPANE_GPU_STALL_FALLBACK: ${BPANE_GPU_STALL_FALLBACK:-1}
     ipc: service:gpu-display
     shm_size: !reset null
     devices:

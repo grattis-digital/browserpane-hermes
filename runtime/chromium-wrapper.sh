@@ -7,6 +7,8 @@ bpane_chromium_args() {
   BPANE_CHROMIUM_ARGS=()
   case "$decode" in
     off) ;;
+    # Set by the stall gate only: the decode image's launcher in a software session.
+    software) [ "$mode" = cpu ] || return 64 ;;
     v4l2) [ "$mode" = v3d ] && [ "${BPANE_X11_BACKEND:-dummy}" = gpu-dummy ] || return 64 ;;
     *) return 64 ;;
   esac
@@ -48,6 +50,10 @@ bpane_chromium_args() {
     # Merge feature switches so this cannot erase the caller's disabled list.
     BPANE_CHROMIUM_ARGS=(--no-gl-override --enable-remote-extensions
       "--disable-features=$disabled_features" "${BPANE_CHROMIUM_ARGS[@]}")
+  elif [ "$decode" = software ]; then
+    # The same launcher without the decoder: it must not add a graphics backend of
+    # its own to the software flags, and keeps the managed extensions' networking.
+    BPANE_CHROMIUM_ARGS=(--no-gl-override --enable-remote-extensions "${BPANE_CHROMIUM_ARGS[@]}")
   fi
 }
 
