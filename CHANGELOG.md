@@ -61,6 +61,16 @@ measured on a real remote network or on Raspberry Pi hardware. See
 - Development: `scripts/link-bench.sh` runs the gateway's link benchmark under
   `tc netem` profiles; the Linux test toolchain image now includes `iproute2`.
 
+## Unreleased — browser start-up and page loading
+
+Configuration, packaging and start-up of the browser itself.
+
+- Image: the system font cache is rebuilt after all packages are installed. One
+  font directory changed after its package wrote the cache, so every new
+  container scanned it again at its first font lookup (45 ms against 4 ms in a
+  local arm64 container; more on a Pi's processor and SD card). The build fails
+  if any font directory still needs a cache write.
+
 ## Unreleased — GPU mode stability and performance lab
 
 Experimental work on the opt-in custom Xorg/Vulkan mode. The default CPU mode

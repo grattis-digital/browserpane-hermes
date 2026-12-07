@@ -43,6 +43,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pipewire pipewire-pulse wireplumber pulseaudio-utils socat python3 \
     fonts-liberation fonts-dejavu-core fonts-noto-color-emoji curl tini openssl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+# One font directory changes after its package trigger wrote the system font cache; otherwise
+# every new container rescans it at its first font lookup. Fail if any directory still needs a write.
+RUN fc-cache --system-only && test "$(FC_DEBUG=16 fc-list 2>&1 | grep -c FcDirCacheWriteDir)" = 0
 RUN groupadd -g 10000 bpane && useradd -u 10000 -g bpane -m -s /bin/bash bpane
 FROM runtime-base
 ARG VCS_REF=unknown
