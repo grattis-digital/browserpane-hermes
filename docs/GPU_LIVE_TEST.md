@@ -270,6 +270,18 @@ of one, see [native damage metadata](NATIVE_DAMAGE_METADATA.md); delivering the
 first present after a pause at once is meant for that case and is equally
 unmeasured there.
 
+### Idle work under pacing
+
+Measured on one Pi 4 at 1920×1080: with pacing at the default 60 Hz a page
+step that depends on Chromium's idle tasks (36 `canvas.toBlob` encodes with a
+static screen) took 40 s or more instead of under 5 s, while it was
+unaffected without pacing and with pacing at `BPANE_GPU_REFRESH_HZ=30`. The
+paced delivery rates and input latency at 30 Hz matched those at 60 Hz in one
+run; 20 Hz cost input latency. At 1280×720 the step was about a fifth slower
+paced. The mechanism is not established. Until it is, pair pacing with a
+30 Hz refresh at frame sizes where the worker stays well below 60 batches per
+second, and treat pacing as unsuitable for a default.
+
 ## Keeping the GPU awake between inputs
 
 The Pi's V3D device uses runtime power management: the kernel suspends it a

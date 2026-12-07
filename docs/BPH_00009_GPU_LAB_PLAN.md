@@ -228,9 +228,10 @@ The worker wrote about seven of ten packets while an older one was
 unacknowledged and its wait before a capture fell from about 25 ms to 1 to
 2 ms. Without pacing the window is harmful on the two workloads Chromium can
 render fastest: it then produces about 40 frames per second and four of five
-are never taken. The window does not open at 1920×1080 and rarely at 1365×767,
-because two full batches exceed the gateway's queue of 512 messages for one
-viewer; these runs were 1280 pixels wide.
+are never taken. In this round the window did not open at 1920×1080 and
+rarely at 1365×767, because two full batches exceeded the gateway's queue of
+512 messages for one viewer, which patch `0040` has since raised; these runs
+were 1280 pixels wide.
 
 **Inputs after a pause.** The V3D device suspends about 100 ms after its last
 job. An input after a 300 ms pause cost about 17 ms more in GPU mode and
@@ -243,20 +244,88 @@ measured 42, 58, 59 and 65 ms for the four latency phases in one run, against
 No job timeout, reset or stalled queue in about 127,000 compute and 163,000
 render jobs since boot.
 
+## Fourth round: 1920×1080, page loads and returning content
+
+Same device and network, another boot, a viewer 1920 pixels wide for the
+larger frame. One run per cell unless a range is given; the page workloads
+are new, and their first samples carry the caution of any first sample.
+
+**The window at 1920×1080.** With patch `0040` the window of two opens there.
+Delivered tile batches per second in the four heavy workloads, all GPU rows
+with the `dense` stages and keep-warm:
+
+| | layers | canvas | repaint | scroll |
+| --- | --- | --- | --- | --- |
+| CPU mode | 10.7 | 7.6 | 6.3 | 16.0 |
+| GPU, unpaced, window 1 | 5.3 | 3.0 | 3.0 | 7.8 |
+| GPU, paced, window 1 | 9.9 | 5.5 | 4.6 | 9.2 |
+| GPU, paced, window 2 (two runs) | 14.8–15.0 | 5.9–8.4 | 6.2–6.6 | 12.6–14.9 |
+| GPU, paced, window 2, 30 Hz advertised | 15.6 | 8.3 | 7.3 | 14.4 |
+| GPU, paced, window 2, 20 Hz advertised | 16.1 | 8.2 | 6.2 | 14.7 |
+
+Keyboard to readable viewer pixel, p50 for the sparse, half-tile scroll, tile
+scroll and cached return phases: CPU mode 49, 108, 110 and 89 ms; GPU paced
+with the window of two 54–58, 78–79, 83–85 and 77–78 ms; the same at 30 Hz
+58, 73, 82 and 74 ms; at 20 Hz 78, 112, 103 and 90 ms.
+
+**Pacing starves a page's idle work when the worker cannot keep 60 Hz.** The
+page workloads first build 36 pictures in page JavaScript and encode each
+with `canvas.toBlob`, which Chromium runs as an idle task with a one-second
+fallback. Nothing changes on screen meanwhile. That took 4.1 to 4.8 s in CPU
+mode and unpaced GPU mode at 1920×1080, 39.7 s paced with the window of one,
+and more than the fixture's 60 s paced with the window of two, in two runs of
+two. Advertising 30 Hz instead of 60 brought it back to 4.9 s with the paced
+rates above unchanged; 20 Hz costs input latency. At 1280×720 the same step
+took 5.4 to 5.9 s paced against 4.7 s unpaced and 4.3 to 4.4 s in CPU mode.
+The display's counters show about one present per second during the stall
+and none held, so the mechanism inside Chromium is not established; what is
+measured is that the page's main thread gets no idle period.
+
+**Showing a page.** A 384-element layout with 12 pictures, shown on a key,
+removed and shown again four times, at 1280×720. The page itself finishes
+about as fast in either mode (its own marker at 283 to 341 ms in CPU mode,
+306 to 378 ms in GPU mode in four of five GPU runs). The viewer has it later
+in GPU mode: 546 to 613 ms from key to readable pixels on a repeat against
+351 to 527 ms, and 1.36 to 1.40 s against 0.54 to 0.56 s the first time in a
+fresh browser. Two samples outside those ranges in CPU mode (0.9 and 1.0 s)
+and one whole GPU run (0.7 to 3.8 s) are kept in the private reports; their
+cause is not known. Larger caches for Chromium's compiled GPU programs
+(`--gpu-program-cache-size-kb`, `--gpu-disk-cache-size-kb`) did not change
+the first show in one run.
+
+**Returning content is sent again.** Each repeat of that layout cost 1.2 to
+1.3 MB in GPU mode at 1280×720 and 2.4 to 2.6 MB at 1920×1080, the same as
+the first show. CPU mode sent 63 to 105 KB from the second show on, with 270
+cache hits. The GPU cache can only refer to tiles of the last acknowledged
+frame; the upstream path keeps a history. This is also the scroll-back case
+of the third round.
+
+**Scrolling a picture gallery** delivered 25.4 batches per second in GPU mode
+(paced, window 2) and 22.8 to 25.4 in CPU mode at 1280×720, 8.8 to 13.9
+against 7.0 at 1920×1080: no deficit there.
+
+**A real session with a web video** (not a pilot run): with the hardware video
+region active Chromium presented 12 to 21 frames per second on a fully loaded
+CPU, and the tile worker sent about 19 batches of about 28 KB per second for
+the page around the player. Chromium decodes the stream in software.
+
 ## Ordered work
 
 1. **Decide the defaults.** Pacing, the window of two and the keep-warm window
    are opt-in. They belong together: the window needs pacing on heavy pages.
    Before any becomes a default they need a soak on a real session, a second
    device, a slow or lossy link and a viewer on a slow client.
-2. **Open the window at larger sizes.** The bound is the gateway's message
-   count per viewer, not bytes. Count what is in flight instead of assuming
-   full batches, or raise the gateway's bound with a patch.
+2. **Open the window at larger sizes.** Done with patch `0040`; measured at
+   1920×1080 in the fourth round.
 3. **Pace the producer.** Done as two opt-in settings; see
    [present pacing](GPU_LIVE_TEST.md#present-pacing-by-the-capture-worker).
    Open: whether releasing a present when the worker has finished its GPU
    work, instead of when it acquired the frame, avoids render and compute jobs
-   overlapping; whether pacing should become the default.
+   overlapping; whether pacing should become the default. Paced at 60 Hz, a
+   page's idle tasks starve where the worker cannot keep that rate; an
+   advertised 30 Hz avoided it at 1920×1080 in one run. Find the mechanism,
+   then either choose the rate from the frame size or let the display lower
+   it when the worker falls behind.
 4. **Fixed cost.** Done for unchanged and sparse frames with the `lean`
    stages, now the default. `dense` takes about an eighth off a frame in
    which every tile changes; that frame still costs 28 ms at 1280×720, split
@@ -270,10 +339,19 @@ render jobs since boot.
    encoder and repairing with lossless tiles at rest is the only candidate
    that addresses the byte volume. Decide after the encoder cadence probe has
    run on the device.
-7. **Scroll back over seen content.** It is taken as a scroll in about half
-   the batches and is 10 ms slower than CPU mode. Make the cache lookup
-   independent of insertion order while there.
-8. **Per-frame bookkeeping.** Cache imports per lease slot and pre-record
+7. **A history for the GPU cache.** Content that left the last acknowledged
+   frame is encoded and sent again: 1.2 to 2.6 MB for a returning page where
+   CPU mode sends under 0.1 MB, and the scroll back that is 10 ms slower than
+   CPU mode. Keep evicted tiles referenceable for as long as the viewer holds
+   them, and make the lookup independent of insertion order while there.
+8. **First show of a page.** About 0.2 s later than CPU mode on a repeat and
+   0.8 s later the first time in a fresh browser, although the page finishes
+   as early. Separate picture upload and first-use program compilation inside
+   Chromium from the lossless megabyte the worker then sends.
+9. **Video playback.** Space out the tiles beside a region (opt-in, not
+   measured) and qualify hardware decoding of the source; see
+   [decoding](GPU_VIDEO_DECODE.md).
+10. **Per-frame bookkeeping.** Cache imports per lease slot and pre-record
    commands; lease the presented buffer instead of a copy of the root (2 to
    4 ms per frame). Small next to the items above.
 

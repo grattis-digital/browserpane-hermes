@@ -89,8 +89,10 @@ is unchanged.
   budget follows, so the acknowledgement window of two can open at every size
   up to 1920×1080 instead of only where two batches stayed under 512 messages.
   The 16 MiB byte budget per viewer is unchanged. The software evidence run
-  now drives the whole protocol at all three sizes. Not yet run on V3D at
-  1920×1080.
+  now drives the whole protocol at all three sizes. On one Pi 4 at 1920×1080,
+  paced, the window of two delivered 14.8 to 15.0 batches per second in the
+  layers workload against 9.9 with one, and 12.6 to 14.9 against 9.2 while
+  scrolling.
 - Vulkan worker: `BPANE_GPU_VIDEO_TILE_SPACING_MS` on the display service (16
   by default, which changes nothing; up to 1000) spaces the tile captures of
   the page around a steady hardware video region, so that they leave the GPU
