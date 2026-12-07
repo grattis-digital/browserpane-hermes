@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { RenderFixture } from './fixture.ts';
 import { StockFixture } from './stock-fixture.ts';
 import { HeavyFixture } from './heavy-fixture.ts';
+import { PageContent } from './page-content.ts';
+import { PageFixture } from './page-fixture.ts';
 import { PilotTab } from './single-tab.ts';
 
 // Task JSON and CDP replies are untrusted: any field of a non-nullish value can be read as unknown.
@@ -59,6 +61,11 @@ try {
     if (task.op === 'install' && process.env.BPANE_HEAVY_WORKLOADS === '1') {
       const heavy = fields(await call('Runtime.evaluate', { expression: `(${HeavyFixture.install})(${JSON.stringify({ token: task.token })})`, returnByValue: true }, sessionId));
       assert(!heavy.exceptionDetails && fields(heavy.result).value === true, 'Heavy fixture rejected install');
+      // The page workloads share the opt-in; they add no state to an inspection until their first key.
+      for (const install of [PageContent.install, PageFixture.install]) {
+        const paged = fields(await call('Runtime.evaluate', { expression: `(${install})(${JSON.stringify({ token: task.token })})`, returnByValue: true }, sessionId));
+        assert(!paged.exceptionDetails && fields(paged.result).value === true, 'Page fixture rejected install');
+      }
     }
     if (task.op === 'install') await call('Page.bringToFront', {}, sessionId);
   }

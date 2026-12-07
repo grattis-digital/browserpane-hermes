@@ -96,6 +96,9 @@ test('producer validity names why a sample cannot be compared', () => {
   assert.deepEqual(invalid({ scroll: scrolling({ distancePx: 999 }) }), ['scroll-not-sustained']);
   assert.deepEqual(invalid({ scroll: scrolling({ leadPx: 321 }) }), ['scroll-began-before-window']);
   assert.deepEqual(HeavySummary.producer(HeavySummary.run(fixture(record({ name: 'scroll' })), 'scroll')).invalid, ['scroll-record-missing']);
+  // The page workloads' gallery is scrolled by the same wheel series and judged by the same rules.
+  assert.deepEqual(HeavySummary.producer(HeavySummary.run(fixture(record({ name: 'images' })), 'images')).invalid, ['scroll-record-missing']);
+  assert.deepEqual(HeavySummary.producer(HeavySummary.run(fixture(record({ name: 'images', scroll: scrolling({ leadPx: 321 }) })), 'images')).invalid, ['scroll-began-before-window']);
   assert.deepEqual(invalid({ scroll: scrolling({ maxY: 17607 }) }), ['scroll-left-dense-content']);
 });
 

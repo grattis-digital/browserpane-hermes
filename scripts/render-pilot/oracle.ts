@@ -11,7 +11,7 @@ type FixtureGeometry = { readonly dpr: number; readonly left: number; readonly t
 // The remote fixture state as host code reads it: RenderFixture.inspect() plus the tab evidence added by cdp.ts.
 export type FixtureState = FixtureGeometry & { readonly focused: boolean; readonly sequence: number; readonly trusted: number;
   readonly scrollY: number; readonly innerWidth: number; readonly innerHeight: number; readonly scrollbarWidth: number;
-  readonly tabState: unknown; readonly stock?: StockCounters | null; readonly heavy?: unknown };
+  readonly tabState: unknown; readonly stock?: StockCounters | null; readonly heavy?: unknown; readonly page?: unknown };
 export type StockCounters = { readonly wheels: number; readonly scrolls: number; readonly animations: number; readonly animationActive: boolean };
 type NetworkCounters = { readonly ipBytes: number; readonly packets: number };
 type ProcessTable = Readonly<Record<string, { readonly role: string; readonly cpuUsec: number }>>;

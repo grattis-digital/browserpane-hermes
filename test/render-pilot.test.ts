@@ -92,6 +92,12 @@ test('observer validates bounded work and forbids overlap', () => {
     // The PixelFixture constructor always sets sandbox.args.
     const invalid = new PixelFixture(); Object.assign(invalid.sandbox.args!, args); assert.throws(() => invalid.arm());
   }
+  // Only the page-load key may wait longer than five seconds, and no longer than twenty.
+  for (const [args, accepted] of [[{ key: 'o', timeoutMs: 20000 }, true], [{ key: 'o' }, true], [{ key: 'o', timeoutMs: 20001 }, false],
+    [{ key: 'a', timeoutMs: 5000 }, true], [{ key: 'a', timeoutMs: 5001 }, false], [{ key: 'i' }, false], [{ key: 'x' }, false]] as const) {
+    const waiter = new PixelFixture(); Object.assign(waiter.sandbox.args!, args);
+    if (accepted) assert.deepEqual(JSON.parse(JSON.stringify(waiter.arm())), { armed: true }); else assert.throws(() => waiter.arm(), /Invalid pixel observation/);
+  }
 });
 
 test('scroll oracle checks marker and both sides of a half-tile transition independently', () => {

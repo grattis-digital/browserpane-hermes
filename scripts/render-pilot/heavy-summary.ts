@@ -71,7 +71,8 @@ export class HeavySummary {
     // rAF does not run in a hidden page: frames counted there would be a throttled producer, not a slow renderer.
     if (run.hiddenFrames > 0 || run.visibilityChanges > 0) invalid.push('producer-hidden');
     if (run.frames < 2 || run.windowMs < 2000) invalid.push('short-window');
-    if (run.name === 'scroll' && !scroll) invalid.push('scroll-record-missing');
+    // `images` is the page workloads' gallery, which is scrolled by the same wheel series.
+    if ((run.name === 'scroll' || run.name === 'images') && !scroll) invalid.push('scroll-record-missing');
     if (scroll && !scroll.restored) invalid.push('scroll-not-restored');
     // Wheel input that scrolled before the window opened produced batches this window does not account for.
     if (scroll && scroll.leadPx > 320) invalid.push('scroll-began-before-window');

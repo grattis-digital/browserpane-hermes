@@ -15,6 +15,7 @@ import { StockWorkloads, type RoundTrip, type StockPhase, type TracedPhase } fro
 import { StockInputSummary, type InputBreakdown } from './stock-input-summary.ts';
 import { PilotTab } from './single-tab.ts';
 import { HeavyWorkloads, type HeavyPhase } from './heavy-workloads.ts';
+import { PageWorkloads, type PageReport } from './page-workloads.ts';
 import { FrameSize } from './frame-size.ts';
 
 // The config file and every owner reply are untrusted JSON: any field of a non-nullish value can be read as unknown.
@@ -29,7 +30,7 @@ type Phase = TracedPhase & { name: string; warmup: InputSample[]; samples: Input
 type Report = { date: string; phases: Phase[]; passed: boolean; scope: string; accounting: string;
   owner?: unknown; samplePauseMs?: number; frameSize?: string; diagnosticOnly?: boolean; tabState?: unknown; remoteGpu?: Fields; remoteGpuAfter?: Fields;
   viewerVersion?: string; errors?: string[]; downloads?: string[]; geometry?: FixtureState; viewerRenderer?: unknown;
-  coldOracle?: OracleMatch; controlRoundTripBefore?: RoundTrip; controlRoundTripAfter?: RoundTrip; stockWorkloads?: StockPhase[]; heavyWorkloads?: HeavyPhase[];
+  coldOracle?: OracleMatch; controlRoundTripBefore?: RoundTrip; controlRoundTripAfter?: RoundTrip; stockWorkloads?: StockPhase[]; heavyWorkloads?: HeavyPhase[]; pageWorkloads?: PageReport;
   idle?: { resources: ResourceDelta; pipeline: PipelineObservation }; nativeDamageTrace?: Fields; nativeDamageOracle?: OracleMatch;
   gpuLifecycle?: { width: number; height: number }[]; gpuResizeOracle?: OracleMatch; gpuReconnectOracle?: OracleMatch;
   captureTimings?: ReturnType<typeof CaptureTimingSummary.parse>; readback?: ReturnType<typeof ReadbackDiagnostics.parse>;
@@ -173,6 +174,9 @@ try {
   if (ready.features.heavyWorkloads) {
     report.heavyWorkloads = []; // Filled in place: a failed workload keeps the records made so far.
     await HeavyWorkloads.run(page, rpc, { token: ready.token, tabState: report.tabState, frame }, report.heavyWorkloads);
+    // The page workloads follow the four heavy ones, so those run exactly as they did without them.
+    report.pageWorkloads = PageWorkloads.report();
+    await PageWorkloads.run(page, rpc, { token: ready.token, tabState: report.tabState, frame }, report.pageWorkloads);
   }
   if (ready.features.nativeDamageTrace) {
     report.nativeDamageTrace = fields(await rpc.call('native-damage-trace'));

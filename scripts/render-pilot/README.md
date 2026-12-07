@@ -155,7 +155,9 @@ intervals take longer within the same owner deadlines, and memory use rises
 under the same container limits. Do not pool results of the two sizes. Of the
 heavy workloads, `canvas` and `repaint` fill the remote window and `scroll`
 flows to its width, while `layers` keeps its fixed layer sizes and positions
-and so covers a smaller share of the larger frame.
+and so covers a smaller share of the larger frame. Of the page workloads,
+`images` lays out four columns of pictures instead of three, and `load` builds
+the same elements but the larger window clips fewer of them.
 
 `nativeDamageTrace` is a separate default-false boolean. It replaces the normal
 latency phases with six finite CDP inputs on the token-checked synthetic page,
@@ -225,7 +227,9 @@ record and in the report's `owner.features`) appends four finite workloads on
 the same token-checked tab, after the default phases, the optional stock
 workloads and the idle interval. The default phases and their numbers are
 unchanged. Each workload is started by one real viewer key press and runs once
-for about three seconds, followed by its settled full-surface oracle.
+for about three seconds, followed by its settled full-surface oracle. The same
+setting then runs the two [page workloads](#page-workloads) after these four,
+which therefore run exactly as they do without them.
 
 | Name (key) | What the remote page does | What it loads |
 | --- | --- | --- |
@@ -298,17 +302,128 @@ cannot bound. `heavyWorkloads` is rejected together with `captureTimings`
 (one log line per captured frame could outgrow the bounded log reply),
 `stockGpuTrace` and `nativeDamageTrace` (heavy phases are not traced).
 
-Copy the new `heavy-fixture.ts` and the changed `cdp.ts`, `fixture.ts` and
-`owner.py` into the owned `code/` directory; the other new modules run on the
-viewer side only. Sustained full-rate frames raise CPU load and temperature:
-the owner's pressure check can stop the run, and no memory or GPU-process
-behaviour of these workloads has been measured on hardware by this change.
+Copy `heavy-fixture.ts`, `page-content.ts`, `page-fixture.ts`, `cdp.ts`,
+`fixture.ts` and `owner.py` into the owned `code/` directory; the other
+modules run on the viewer side only. The fixtures are evaluated in the remote
+tab from that directory, so neither image is rebuilt for them. A directory
+that still holds a `cdp.ts` or `fixture.ts` from before the page workloads
+stops the run when they begin, with a message that names the files to copy.
+Sustained full-rate frames raise CPU load and temperature: the owner's
+pressure check can stop the run, and no memory or GPU-process behaviour of
+these workloads has been measured on hardware by this change.
 
 `node scripts/render-pilot/heavy-fixture-check.ts` runs the four workloads in a
 fresh local headless Chrome on `about:blank` and checks the page logic only:
 trusted single start, frame counting, no requests and the return to the same
 static frame and scroll position. It uses no remote host and no capture
 pipeline, and it says nothing about either rendering mode on a Pi.
+
+### Page workloads
+
+The four workloads above animate; none resembles opening a page or showing
+photographs. A heavy run therefore continues, on the same tab, with picture
+generation, five page loads and one image gallery, in that order. They are
+recorded in the report's `pageWorkloads`, and `heavyWorkloads` keeps its four
+entries. The page fixture adds nothing to an inspection before its first key.
+
+| Step (key) | What the remote page does | What is recorded |
+| --- | --- | --- |
+| pictures (`p`) | Computes 36 photo-like 640 × 480 pictures pixel by pixel from fixed seeds (gradients, soft discs, lit blocks, grain) and encodes each once as JPEG | `content`: untimed preparation |
+| `load` (`o`, then `x`) | Shows a front-page layout over the fixture at once: about 380 elements with text in several sizes and families, linear, radial, conic and repeating gradients, shadows, rounded, dashed and double borders, rotated and skewed boxes, opacity, a blend mode, a blur, a clip path and twelve pictures. Two animation frames after fonts and pictures are ready it paints a 24 px marker. `x` removes everything | `load.repeats`: five separate samples |
+| `images` (`i`) | Builds a gallery of 400 × 300 picture cards with captions, three columns wide (four at the larger frame) and 48 rows tall, hidden until `img.decode()` has resolved for every picture; then it is shown and scrolled by the wheel series of `scroll`, and removed | `images`: one sample |
+
+Nothing is requested from a network: the pictures are blobs made in the page
+and shown as `<img>` elements through object URLs, and the text uses the fonts
+installed in the browser image.
+Every workload is finite by a page-side deadline (60 s for generation, 30 s
+for a load or the gallery), removes its elements and object URLs, and after
+the gallery and the fifth load the page drops the pictures. The encoded
+pictures total about 2 MB (`content.bytes`, bounded at 16 MiB); decoded they
+are at most 1.2 MB each, held by the browser's own image caches.
+
+`content.generateMs` is the page's time for generating and encoding, outside
+every measured interval. `content.checksum` is a hash of the encoded bytes:
+two runs with the same browser build must report the same value, in either
+mode, or they did not show the same pictures.
+
+**`load`** is measured like the default phases: `latencyMs` runs from the key
+press in the viewer to the frame in which the marker and two flat squares of
+the layout (near its top right and at its bottom left) are readable in the
+viewer, with up to 20 s allowed. Each `load.repeats[]` entry holds:
+
+- `index` and `temperature`: `cold` for the first repeat, `warm` for the later
+  four. Nothing differs between repeats but what the browser kept from earlier
+  ones. Each repeat shows the same twelve pictures through new object URLs, so
+  the browser reads and decodes them again, as for a revisited page; what a
+  warm repeat can reuse is what a process keeps across pages, such as compiled
+  shader programs, glyphs and fonts. The report cannot tell these apart.
+- `matched`, `reason`, `latencyMs`, `inputObserved`, `pixelReads`,
+  `batchDelta`: the viewer's observation, as in a default phase sample.
+- `page`: the remote page's own times in milliseconds from the key it
+  received: `builtMs` (layout attached), `decodedMs` (fonts ready and every
+  picture decoded), `markerMs` (marker painted by the main thread), and
+  `presentedMs`, the browser's own presentation time for the frame with the
+  marker's label (Element Timing; `null` if the browser reported none before
+  the dismissal). Also `nodes`, `images`, `end` and `visibilityChanges`.
+- `delivered`: tile batches, tile command bytes and cache counters the viewer
+  received from just before the key until just after the marker was readable;
+  `resources`: the containers over the same wait. Both exclude the dismissal.
+- `oracle` and `staticFrameRestored`: the settled full-surface comparison
+  after the dismissal, so every repeat starts from the same frame.
+- `invalid`: why the repeat cannot be compared (the viewer did not read the
+  marker, the page ended it by deadline, the page was hidden, the layout was
+  incomplete, the static frame changed). The record stays; the run fails
+  after the gallery has also been recorded.
+
+`load.summary` lists `cold` and the four `warm` rows in order, with
+`warmLatencyMs` over the warm repeats only. Cold and warm are never averaged.
+
+**`images`** holds what a heavy workload entry holds (`producer`, `pipeline`,
+`resources`, `delivery`, `rates`, `oracle`, `staticFrameRestored`) with the
+meaning and validity rules of `scroll`, except that the controller waits for
+the gallery to be shown instead of one second. `gallery` adds the page's times
+from the start key: `builtMs` (hidden gallery attached), `decodedMs` (every
+`decode()` resolved), `paintedMs` (second animation frame after it was shown)
+and `presentedMs`, the latest presentation time the browser reported for the
+pictures of the first two rows (`presentedImages` of `tracked`), or `null`.
+
+Read these numbers within their limits:
+
+- `load` is not a navigation or a site load. There is no network, no HTML or
+  script download and parsing, no new renderer process and no disk cache: a
+  script builds the elements in one task and the pictures come from memory.
+- "Cold" means the first time this layout and these twelve pictures were
+  drawn in this browser process, after the default phases and the four heavy
+  workloads had already drawn text, gradients, shadows, rounded corners and
+  scaled images. Whatever those compiled or cached, and whatever shader or
+  font cache the image or its profile directory already holds on disk, is not
+  cold. A run has one cold sample: compare cold with cold across runs.
+- `latencyMs` contains input travel, capture, transport and the viewer, and
+  by construction at least two remote animation frames, which last longer
+  where the remote page produces frames more slowly. `markerMs` is the
+  main thread only: raster and GPU work for that frame come after it and show
+  in `presentedMs` and `latencyMs`. Durations of the two clocks may be set
+  side by side; the clocks themselves are never subtracted.
+- The gallery's 24 pictures repeat down the page. Strips scrolled into view
+  after the first eight rows (six at the larger frame) show pictures the
+  browser has already decoded and may still hold, so this is not an endless
+  feed of new images. Whether a resolved `decode()` includes a texture upload
+  in GPU mode is the browser's choice and is not observed here.
+- One run is one sample of each. Alternate `cpu` and `gpu-tail` with identical
+  images and settings and repeat before comparing.
+
+`node scripts/render-pilot/page-fixture-check.ts` runs generation, the five
+loads and the gallery in a fresh local headless Chrome at the window size of
+both frames, installed and inspected through the debugging protocol as
+`cdp.ts` does it. It checks the page logic only: single trusted starts, the
+marker and layout pixels at the positions the controller reads, the same
+finished layout in every repeat, the same picture checksum in two browser
+processes, no requests other than the page's own blobs, and the return to the
+same static frame and scroll position. Its times are those of the local
+machine. On hardware nothing of these workloads has been measured by this
+change: not their duration within the owner's 15-minute deadline, not their
+memory or GPU-process behaviour, and not whether the browser reports
+presentation times under either display.
 
 ## Network and lifecycle boundary
 
