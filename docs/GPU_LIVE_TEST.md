@@ -137,6 +137,30 @@ then renders far more frames than are taken. Compare a pair of otherwise
 identical runs and read the `wait` and `ack` spans, `sent`, `overlapped`, the resets in
 the worker's closing line and the viewer's tile batch counters.
 
+## Tile history
+
+`BPANE_GPU_TILE_HISTORY` on the display service is an opt-in lab setting. `0`,
+the default, changes nothing. `1` lets the worker keep the tiles that leave
+the screen in a GPU atlas and send them as cache references when they return;
+the design, its cost model and its limits are in
+[the cache notes](GPU_CACHE_ENCODING.md#tile-history). Any other value stops
+the worker. Only the display image changes; the browser image, the gateway and
+the viewer are the ones of a run without it, and it can be combined with an
+acknowledgement window of two.
+
+With the setting on, the worker logs
+`GPU tail: history of tiles that left the screen (lab setting)` at start and
+appends `references=` and `retired=` to the `GPU tail stats:` line: the tiles
+written as cache references and the tiles copied into the atlas. Evidence is
+software only (unit tests and the `--tail-history` run of the Docker build);
+it has not run on V3D. For a first hardware pair, keep images and workload
+identical, change only this setting, and read the bytes and encoded tiles of a
+workload that shows the same content again, the `encode` span of workloads
+that do not (typing, a small animation, steady scrolling), the first frame of
+a scroll after a page settled, and the resets in the worker's closing line: a
+reset that a run without the setting does not have would mean a reference the
+viewer could not resolve.
+
 ## Frame production and the advertised refresh
 
 What sets Chromium's frame rate here was read from the pinned sources

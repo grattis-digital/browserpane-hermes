@@ -8,6 +8,16 @@ license.
 
 ## Patch map
 
+No patch carries the capture worker's opt-in tile history
+(`BPANE_GPU_TILE_HISTORY=1`, in `native/vulkan-lease`, not in this series): it
+needs no change to the viewer, the gateway or the wire format. It does rely on
+the pinned viewer's tile cache keeping the 8192 entries it used last and
+emptying on a snapshot (`DEFAULT_MAX_ENTRIES` in `tile-cache.ts` and
+`applyGridConfig` in `render/tile-draw-runtime.ts`). A pin or patch that
+changes either needs `VIEWER_CACHE_ENTRIES` in
+`native/vulkan-lease/src/tail/history.rs` and the reasoning beside it to
+follow.
+
 Patch `0040-gateway-queue-two-gpu-tile-batches.patch` is gateway-only and
 changes no wire format, listener or setting. `0030` bounded a viewer's reliable
 queue to 512 messages and upstream's hub fans frames out through a broadcast

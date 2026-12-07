@@ -453,7 +453,12 @@ The opt-in [GPU cache/encoding tail](GPU_CACHE_ENCODING.md) keeps the same devic
 and ownership restrictions, with a 180-second workload deadline. Its trusted
 consumer retains at most an ACK image and pending image. Cache tokens require
 exact pixel verification and receiver acknowledgement; rejection never promotes
-pending metadata. No public endpoint or production viewer ACK handling is added.
+pending metadata. With the opt-in [tile history](GPU_CACHE_ENCODING.md#tile-history)
+(`BPANE_GPU_TILE_HISTORY=1`) the worker also keeps up to 1024 tiles of earlier
+screen content in its own GPU memory until they are overwritten, a full refresh
+empties their index or the worker exits; they are never mapped, read back or
+written anywhere, and the viewer already caches the same tiles. The setting
+adds no listener, credential, file or privilege. No public endpoint or production viewer ACK handling is added.
 The final-byte transport test uses an unnamed local socket pair, not a listener.
 Optional wire evidence contains only synthetic fixtures, is created exclusively
 in the owned container's tmpfs, is capped at 32 MiB and is exported into the

@@ -49,6 +49,12 @@ discovery, paired builds, enablement, validation, video options and rollback.
   setting: the least time between two tile captures while a hardware video
   region is steady, 16 to 1000 milliseconds. See
   [tiles beside a video](GPU_LIVE_TEST.md#tiles-beside-a-video-region).
+- `BPANE_GPU_TILE_HISTORY` (display service, default `0`) is a lab setting:
+  `1` lets the capture worker keep the tiles that leave the screen in GPU
+  memory (16 MiB) and send them as cache references when they return, after
+  comparing every pixel. Viewer, gateway and wire format are unchanged; any
+  other value stops the worker. Software evidence only. See the
+  [tile history](GPU_CACHE_ENCODING.md#tile-history).
 - Only `dummy` and `gpu-dummy` are accepted X11 backends; both use the exact
   sole-output `DUMMY0` resize contract. GPU mode requires `gpu-dummy`.
 

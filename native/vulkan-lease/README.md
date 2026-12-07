@@ -226,6 +226,46 @@ Docker build runs it for every tail variant and requires equal digests. It
 accepts `--tail-variant`. On hardware it would lease real frames like `--tail`
 does; **that has not been run**, and nothing in it is timed.
 
+`--tail-history` is the evidence run for the tile history
+(`BPANE_GPU_TILE_HISTORY=1`, default `0`; anything else is an error), which is
+described with its reasoning in the
+[cache notes](../../docs/GPU_CACHE_ENCODING.md#tile-history). With it the
+worker binds a sixth buffer, an atlas of 1024 tiles of 64×64 pixels, and a
+tile of the reference frame that loses its cache entry is copied there instead
+of being forgotten; classification then compares a changed tile with atlas
+slots as well as with tiles on the screen. The pieces:
+
+- `shaders/tail-common.glsl` holds all of it: the history entries behind the
+  two metadata banks, the second lookup table and its order-independent
+  insertion, `retires` (which tiles are kept, decided by one invocation a
+  tile in the scan stage so that classification carries none of it) and
+  `retain` (the copy, in the stream stage after everything that reads the
+  history). The stage programs call these and are otherwise the ones they
+  were; with flag 32 clear they take the paths they took before.
+- `src/tail/history.rs` is the CPU's part: the next atlas slot, the oldest
+  serial that may be referenced so that no reference can miss the viewer's
+  cache, the serials that have settled, and the start of a running scroll.
+  Its module documentation carries the argument for the reference rule, and
+  `history_tests.rs` checks it against a model of the viewer's cache.
+- `src/tail/client.rs`, the test peer, keeps the viewer's 8192 most recently
+  used tiles, element by element inside a packet, instead of a ring of 1024.
+- `src/tail/recall.rs` is the run: a sender with a history beside one
+  without, the peer above, and every applied packet checked pixel by pixel,
+  through a frame that leaves and returns, scrolls back by a whole tile and
+  by 13 rows, a video region's exit, a lost packet, a full atlas, expired
+  and unsettled tokens, forced fingerprint collisions and, with two packets
+  in flight, a rejection, a reset, an out-of-order acknowledgement and
+  another frame size. The run has no clock, so its tiles settle at once; the
+  250 ms rule is covered by the ledger's unit tests and by one case in which
+  nothing settles.
+
+The report has the counts, the bytes of the leave-and-return and scroll cases
+with and without the history, and a digest of all bytes written per geometry;
+the Docker build runs it for every tail variant and requires equal digests.
+It accepts `--tail-variant`. **It has not been run on hardware**, and nothing
+in it is timed. The V3D compile statistics below were taken again with these
+programs: every tail program keeps its thread count and compile strategy.
+
 ### Tail variants
 
 The tail's stage list is selectable. Every variant must produce the same
@@ -345,7 +385,12 @@ pixels, `tail-digest`'s uniformity pass is about 260 instructions against
 `tail-encode` spends about 160 on a pixel that needs an operation against
 `tail-segments`'s 280. A four-pixel fingerprint step would be shorter still
 but compiles to two threads. A store of four words at once is what forces two
-threads, hence `set_work`/`set_metadata` in `tail-common.glsl`.
+threads, hence `set_work`/`set_metadata` in `tail-common.glsl`. The tile
+history was shaped the same way: deciding inside `tail-classify` and
+`tail-digest` which tiles are kept cost each of them two of its four threads,
+so that decision is made in the scan stage, and its copy loop has a bound
+that is no constant because the unrolled loop took `tail-emit` and
+`tail-pack` off the compiler's default strategy.
 
 The harness uses a new labelled, network-disabled, read-only UID10000 container,
 512 MiB memory, 128 PIDs, low CPU shares and only the V3D render node. It checks
