@@ -319,6 +319,32 @@ older shape the gateway replays to a joining viewer on the main stream, which
 then shows until the pointer shape next changes. If the stream cannot be
 opened within a second, that viewer keeps everything on the main stream.
 
+## Tile encoding
+
+Changed content that is not video leaves as lossless 64×64 tiles. In CPU
+mode `BPANE_TILE_CODEC` in `runtime/host-runtime.env` picks the image
+encoding of a tile: `zstd` (the bundle's value) compresses each tile's raw
+pixels, `qoi` (the default when unset) uses QOI. GPU mode always sends the
+Vulkan worker's QOI and ignores it.
+
+`BPANE_TILE_GROUP=zstd` (off by default; unset, empty or `off` keeps it off,
+anything else is ignored with a warning) makes the host send the tile
+commands of each batch in compressed groups. Every tile stays the same bytes
+and pixels; the viewer offers groups when it connects and the gateway expands
+them for any viewer that did not. Add it to `runtime/host-runtime.env` and
+recreate the browser container; it applies to CPU and GPU mode. In CPU mode
+pair it with `BPANE_TILE_CODEC=qoi`: over zstd tiles it gains almost nothing.
+
+On the screenshots of the offline study (means per content class), groups
+made full frames of new content 0.33 to 0.84 of the CPU host's QOI bytes in
+CPU mode, and in GPU mode 0.30 to 0.83 of them instead of 1.12 to 1.77, on
+all but a street map. They cost host CPU (one to two milliseconds per
+1920×1080 frame on average and up to seven on a laptop core, assumed four to
+eight times that on a Pi 4) and viewer time to expand. Whether that pays
+depends on whether the link or the devices limit a session: try it on the
+link you use. See [tile encoding](TILE_ENCODING.md) for the numbers, what was
+measured and what a hardware run should compare.
+
 ## Troubleshooting
 
 | Symptom | Checks |

@@ -440,7 +440,10 @@ uses one disposable browser and synthetic fixtures, never a live profile.
 [Scoped MCP observations](docs/MCP_SCOPED_OBSERVATIONS.md) bound accessibility
 traversal and response size while retaining Playwright's input safeguards.
 [GPU cache/encoding](docs/GPU_CACHE_ENCODING.md) documents flat-colour and cache
-commands, lossless output and correctness oracles. The
+commands, lossless output and correctness oracles.
+[Tile encoding](docs/TILE_ENCODING.md) records an offline study of tile bytes,
+the opt-in compressed tile groups (`BPANE_TILE_GROUP=zstd`) and a progressive
+design. The
 [custom Chromium source experiment](native/chromium-damage/README.md) is a
 separate, default-off research path; no custom Chromium build is needed for
 either deployment mode.

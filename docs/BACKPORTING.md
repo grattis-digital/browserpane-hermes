@@ -115,6 +115,23 @@ only. A newer wtransport must still accept a custom `TransportConfig` and
 expose quinn's congestion controller factories, or the settings go with the
 dependency bump.
 
+Patch `0048-opt-in-compressed-tile-groups.patch` adds one tile command, a
+compressed group (tag `0x0F`), to the protocol crate, the host, the gateway
+and the viewer, behind the host setting `BPANE_TILE_GROUP=zstd` (off by
+default). Without the setting the host sends the same frames as before. With
+it a run of draw commands (Fill, CacheHit, QOI, Zstd) of one batch becomes a
+zstd frame of the commands; nothing that changes how later commands apply is
+ever inside a group. The viewer offers groups with `tile_group=zstd` on its
+connect URL (it sends no protocol-v1 hello, so this is not a negotiated
+capability); the gateway passes groups only to a viewer that offered them on
+a legacy connection and expands them, then checks each command as before,
+for every other viewer. The gateway gains a `zstd` dependency (already in the
+lock file for the host). The three must travel together: a gateway without
+the patch rejects the tag and closes the viewer, and a viewer without it would
+not draw what a group holds. The GPU worker in `native/vulkan-lease` is
+unchanged; the host groups its packets after it. The offline study behind the
+setting is in [TILE_ENCODING.md](TILE_ENCODING.md).
+
 Patch `0041-selectable-dummy-display-number.patch` changes only
 `deploy/start-host.sh`: the display number, fixed at 99, is taken from
 `BPANE_X11_DISPLAY` (0 to 999, default 99, anything else exits with status 64),
@@ -354,6 +371,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0044 viewer WebGL tile atlas | Client `webgl-compositor.ts`, `render/webgl-tile-atlas*.ts`, `render/webgl-tile-program.ts` | Tiles up to 64×64 upload into one atlas and draw instanced; every other renderer operation flushes first; slots in use are reused only after a flush |
 | 0045 gateway QUIC link settings and benchmark | Gateway `Cargo.toml`, `app.rs`, `config/gateway.rs`, `transport.rs`, `transport/{link,link_bench}.rs` | Opt-in congestion controller and initial window for the viewer link; ignored loopback benchmark |
 | 0046 urgent stream for cursor and audio | Gateway `config/gateway.rs`, `transport.rs`, `transport/{egress,egress_lanes,request,session_task,link,link_bench}.rs`; client `session-transport-runtime.ts`, `session-stream-reader-runtime.ts`, `session-runtime-factory.ts` | Opt-in prioritised stream so pointer and sound frames do not wait behind tile bytes or tile losses |
+| 0048 opt-in compressed tile groups | Protocol `types.rs`, `frame/{tile,tile_group}.rs`, `frame/tile/decode.rs`; host `tiles/group.rs`, `tile_loop/{mod,emit}.rs`, `gpu_tail.rs`, `config/`; gateway `transport/{tile_group,egress,negotiation,request,session_task}.rs`; client `render/tile-group.ts`, `session-frame-router-runtime.ts`, `session-transport-runtime.ts` | `BPANE_TILE_GROUP=zstd` groups each batch's draw commands into zstd frames; viewers offer them, the gateway expands them for any viewer that did not |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback

@@ -66,6 +66,20 @@ measured on a real remote network or on Raspberry Pi hardware. See
 Experimental work on the opt-in custom Xorg/Vulkan mode. The default CPU mode
 is unchanged.
 
+- Tiles: `BPANE_TILE_GROUP=zstd` (off by default, CPU and GPU mode) sends the
+  tile commands of each batch in compressed groups (patch `0048`). Every tile
+  keeps its bytes and pixels; the viewer offers groups when it connects and
+  the gateway expands them for a viewer that did not. On the screenshots of an
+  offline study, full frames of new content became 0.33 to 0.84 of the CPU
+  host's QOI bytes, and the GPU worker's QOI 0.30 to 0.83 of them instead of
+  1.12 to 1.77; the cost is host CPU and viewer time to expand. The study
+  also found the bundle's CPU setting `BPANE_TILE_CODEC=zstd` larger than QOI
+  with groups on every screenshot and slower on host and viewer; it is
+  unchanged until a hardware run compares them. Host, gateway and viewer
+  change together: rebuild the browser images. Checked with unit and
+  round-trip tests and the Linux pipeline tests; not run on a Pi. See
+  `docs/TILE_ENCODING.md`.
+
 - Display: a V3D device whose kernel job queues stopped completing work is
   recognised from the driver's read-only `gpu_stats` counters before anything
   opens it. The display then stays parked and unhealthy instead of restarting

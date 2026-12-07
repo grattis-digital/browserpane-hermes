@@ -29,6 +29,9 @@ shared session, the host rate-limits full-screen snapshots requested over the
 wire, and the gateway completes incoming handshakes concurrently under a
 deadline so one stalled connection cannot keep viewers out. These bound
 accidents and resource use; none is access control or rate limiting. See [deployment boundaries](docs/SECURITY.md).
+Opt-in compressed tile groups (`BPANE_TILE_GROUP=zstd`) are decompressed by the
+gateway and viewer within fixed bounds and add no listener or credential; see
+[compressed tile groups](docs/SECURITY.md#compressed-tile-groups).
 The inherited, automatically updated AdBlock extension is also trusted browser
 code, not a substitute for sandboxing or access control; see its
 [trust and resource boundary](docs/SECURITY.md#managed-extension-and-temporary-storage).

@@ -502,6 +502,21 @@ in the owned container's tmpfs, is capped at 32 MiB and is exported into the
 private pilot directory. It must not be confused with consent to record a user's
 display or profile. GPU fault isolation and production recovery remain unproven.
 
+## Compressed tile groups
+
+`BPANE_TILE_GROUP=zstd` (off by default) adds no listener, credential, file or
+privilege. The viewer's offer, `tile_group=zstd` on its connect URL, is not a
+credential and grants nothing. Groups come
+from the trusted host and are decompressed by the gateway, for viewers that
+did not offer them, and by the viewer. Both bound what one group may cost: at
+most 4096 commands and 16 MiB decompressed, the declared size checked against
+the zstd frame before the viewer allocates, members limited to the four draw
+commands and no group inside a group. A group that fails any check closes
+that viewer's connection at the gateway or makes the viewer request a
+snapshot; neither draws part of it. These are robustness bounds against a
+corrupt frame, not a defence against a compromised host, which can already
+draw anything.
+
 ## Persistent data and shared files
 
 - `browser-data` mounts only into Chromium's container at `/data`; the profile
