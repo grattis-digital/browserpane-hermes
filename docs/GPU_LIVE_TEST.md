@@ -469,8 +469,21 @@ and the parking and running-display loops against a scripted checker. On the Pi
 itself, still in the stalled state, the check reported `queues=bin,render` from
 inside an unprivileged container, and the display image parked for a 40-second
 observation with no Xorg process, no restart, an unhealthy status and an
-unchanged kernel buffer count. That is one device and one fault. A running
-display closing after its device stalls has not been observed on hardware.
+unchanged kernel buffer count. That is one device and one fault.
+
+A second stall on the same device, on a kernel that serialises those timeout
+handlers, looked different and was caught by the running display: after about
+seventeen hours and 1.9 million jobs, in a quiet phase with no viewer
+connected, the worker's fence wait timed out, the display restarted its
+generation once, reported `queues=bin,render` and parked. The kernel logged
+nothing, no kernel worker was blocked, no buffers were held, and the device
+sat runtime-suspended with a job counted as running on both queues. That
+points at the device's runtime power management, which suspends it 100 ms
+after its last job, without establishing it. An operator can take that path
+out with `power/control` set to `on` for the V3D platform device (a udev rule
+makes it last across boots); whether it prevents the stall is not known, and
+the keep-warm window above does not, because it only spans the time after a
+capture.
 
 ### Software fallback of the browser
 
