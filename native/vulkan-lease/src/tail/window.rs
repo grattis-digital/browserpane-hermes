@@ -22,7 +22,7 @@ use crate::pipeline::Pipeline;
 use crate::{require, require_some};
 
 /// The live worker's packet flags: every packet carries its video region.
-const FLAGS: u32 = 16;
+pub(super) const FLAGS: u32 = 16;
 
 /// One packet on its way to the receiver.
 pub(super) struct Transit {
@@ -74,6 +74,9 @@ pub(super) struct Sender<'s, 'p> {
     /// A written packet's image while it waits for its ACK (window of one).
     waiting: Held,
     pub(super) size: (u32, u32),
+    /// The flags of the next packets: the live worker's, or with them a
+    /// diagnostic one.
+    pub(super) flags: u32,
     clock: f64,
     pub(super) counters: Counters,
 }
@@ -99,6 +102,7 @@ impl<'s, 'p> Sender<'s, 'p> {
             reference: Held::default(),
             waiting: Held::default(),
             size,
+            flags: FLAGS,
             clock: 0.0,
             counters: Counters {
                 digest: 0xcbf2_9ce4_8422_2325,
@@ -131,7 +135,7 @@ impl<'s, 'p> Sender<'s, 'p> {
         let pipeline = self.source.pipeline;
         let packet = self
             .tail
-            .encode(pipeline, previous, &mut current.image, (w, h), FLAGS);
+            .encode(pipeline, previous, &mut current.image, (w, h), self.flags);
         self.tail.reject(false);
         self.source.release(&mut current);
         packet
@@ -150,7 +154,7 @@ impl<'s, 'p> Sender<'s, 'p> {
         let pipeline = self.source.pipeline;
         let packet = self
             .tail
-            .encode(pipeline, previous, &mut current.image, (w, h), FLAGS);
+            .encode(pipeline, previous, &mut current.image, (w, h), self.flags);
         if self.tail.unchanged(&packet) {
             self.tail.reject(false);
             self.source.release(&mut current);

@@ -6,7 +6,8 @@
 //! It covers a frame that leaves and returns, a scroll forward and back by
 //! a whole tile and by less, a video region that comes and goes, a lost
 //! packet, more frames than the atlas holds, tokens too old to
-//! reference, tiles too young to keep, and with two packets in flight a
+//! reference, tiles too young to keep, forced fingerprint collisions, and
+//! with two packets in flight a
 //! rejection, a reset, an out-of-order acknowledgement and another frame
 //! size. Every applied packet is checked pixel by pixel. Nothing here is
 //! timed.
@@ -18,7 +19,7 @@ use bpane_gpu_clients::painter::RootPainter;
 
 use super::history::REACH;
 use super::main::{DIMENSIONS, Display, Source};
-use super::window::{Counters, Receiver, Sender, digest, require_refresh};
+use super::window::{Counters, FLAGS, Receiver, Sender, digest, require_refresh};
 use super::{TailPacket, Variant};
 use crate::live::flight::Verdict;
 use crate::pipeline::Pipeline;
@@ -38,6 +39,11 @@ const NEW: [u32; 2] = [25, 26];
 /// under a static band.
 const BANDED: u32 = 12;
 const SCROLLED: u32 = 13;
+/// A frame of one colour: no tile of it is a cache entry.
+const SOLID: u32 = 2;
+/// The diagnostic flag that puts every fingerprint into one bucket and
+/// accepts every candidate of the right size for comparison.
+const COLLIDE: u32 = 4;
 /// The base frame moved up by thirteen rows, with a patch that does not move.
 const UNEVEN: u32 = 4;
 /// A video region and the tiles it touches: eleven columns of six rows.
@@ -269,6 +275,31 @@ fn transient(source: &Source<'_>, variant: Variant, size: (u32, u32), tiles: u32
     link.tx.close()
 }
 
+/// Every fingerprint collides. With no cache entry on the screen the
+/// candidates of a tile are atlas slots that hold other tiles, and only the
+/// comparison with the atlas's pixels tells them apart.
+fn collisions(source: &Source<'_>, variant: Variant, size: (u32, u32), tiles: u32) -> Counters {
+    let mut link = Link::open(source, variant, size, true);
+    for scenario in [PAGE, OTHER, SOLID] {
+        link.show(scenario);
+    }
+    link.tx.flags = FLAGS | COLLIDE;
+    let forced = link.show(PAGE);
+    // Four candidates a tile, of the sixteen slots the one bucket shows:
+    // a tile is referenced only if its own slot is among them.
+    require!(forced.refs <= 16 && forced.qoi == tiles - forced.refs);
+    link.tx.flags = FLAGS;
+    // Nothing was lost: without the flag both frames are in the history.
+    let other = link.show(OTHER);
+    require!(other.qoi == 0 && other.refs == tiles);
+    // The tiles referenced under the flag kept their old slots, and the
+    // atlas is a ring: at the largest frame size the packet before reused
+    // them, so those few are encoded.
+    let page = link.show(PAGE);
+    require!(page.qoi <= forced.refs && page.refs == tiles - page.qoi);
+    link.tx.close()
+}
+
 /// Two packets in flight: references to tiles that the unconfirmed packet
 /// before retired, for a returning frame and for a scroll back.
 fn windowed_returns(tx: &mut Sender<'_, '_>, rx: &mut Receiver, tiles: u32) {
@@ -430,6 +461,7 @@ fn recall(source: &Source<'_>, variant: Variant, size: (u32, u32), other: (u32, 
     report.add(plain.tx.close());
     report.add(expiry(source, variant, size, tiles));
     report.add(transient(source, variant, size, tiles));
+    report.add(collisions(source, variant, size, tiles));
 
     let mut tx = Sender::open(source, variant, size, (2, true));
     let mut rx = Receiver::default();
@@ -462,7 +494,7 @@ pub fn tail_history_main(pipeline: &Pipeline, validation: bool, variant: Variant
         source.resize(w, h);
         let other = DIMENSIONS[(index + 1) % DIMENSIONS.len()];
         let report = recall(&source, variant, (w, h), other);
-        require!(report.rejected == 1 && report.gaps == 1 && report.refreshes == 9);
+        require!(report.rejected == 1 && report.gaps == 1 && report.refreshes == 10);
         // The history must pay for itself where content returns.
         require!(report.returns.0 * 8 < report.returns.1);
         require!(report.scrolls.0 * 2 < report.scrolls.1);
