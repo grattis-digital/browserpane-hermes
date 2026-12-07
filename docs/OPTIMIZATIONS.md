@@ -114,6 +114,70 @@ change that could not be qualified here:
   CDP probe and coalescing resizes change ordering guarantees that need a real
   browser session to qualify.
 
+## Viewer tile decode and upload (patches 0042–0043)
+
+In GPU mode the Vulkan worker waits for the viewer's acknowledgement before
+it reuses a lease, and on heavy pages the recorded worker spans spent about
+as long waiting for it as encoding (`docs/BPH_00009_GPU_LAB_PLAN.md`). Part of
+that wait is the viewer: it decoded every tile only after `BatchEnd`, on the
+main thread, before it drew the batch and acknowledged it. In CPU mode no
+acknowledgement gates the host, but the same work delays the picture and
+input handling. These patches change no wire byte and no decoded pixel.
+
+- **0042** decodes QOI a 32-bit word per pixel. A differential test compares
+  it with the byte decoder on encoded images, truncated and corrupted
+  streams and arbitrary chunk sequences.
+- **0043** decodes QOI and Zstd payloads while the rest of the batch arrives,
+  in posted tasks of at most 4 ms. Cache, miss, epoch and draw decisions stay
+  at apply time, in order; an undecoded payload is decoded there as before.
+  A batch is applied and acknowledged before any tile of a later batch is
+  decoded; a unit test fails if the work moves into a microtask.
+
+How it was measured: a local harness bundles the real client modules
+(`SessionStreamReaderRuntime`, `TileCompositor`, `WebGLTileRenderer`) into a
+page in headless Chrome 158 on an Apple M4 Pro laptop (ANGLE on Metal). It
+feeds synthetic 1920×1080 frames of 510 tiles of 64×64 pixels: text-like
+tiles, noisy photo-like tiles and a mix with one third photo-like, each frame
+new so that no tile is a cache hit. QOI is encoded in the harness, Zstd at
+level 1. Streams are cut into 16 KiB chunks and delivered at a fixed link
+rate; times run from the batch's last byte to its acknowledgement. Every
+variant drew the same canvas pixels. Figures are medians of 20 to 30
+batches on a machine shared with other work, so differences under about
+10 % are noise.
+
+| Batch, link rate | Before | 0042 | 0042 + 0043 |
+| --- | --- | --- | --- |
+| Mixed QOI, 900 Mbit/s | 10.3 ms | 7.7 ms | 2.4 ms |
+| Text QOI, 900 Mbit/s | 9.2 ms | 6.2 ms | 2.7 ms |
+| Photo QOI, 900 Mbit/s | 13.4 ms | 12.4 ms | 3.1 ms |
+| Mixed Zstd, 900 Mbit/s | 33.1 ms | 32.6 ms | 14.2 ms |
+| Mixed QOI, 300 Mbit/s | 10.6 ms | 8.1 ms | 2.3 ms |
+| Mixed Zstd, 300 Mbit/s | 32.3 ms | 31.4 ms | 2.9 ms |
+
+With the page throttled four times by Chrome's CPU emulation (a stand-in for
+a slow viewer, not a model of one), applying a mixed QOI batch delivered at
+once took 32 ms instead of 43 ms (0042), and a batch streamed at 900 Mbit/s
+was acknowledged 25 ms after its last byte instead of 47 ms. A mixed Zstd
+batch still took about 130 ms either way: four times slower, its decode no
+longer fits into the 19 ms the batch takes to arrive. The pure-JavaScript
+Zstd decoder costs about three times QOI's time for the same tiles at full
+speed too. CPU mode sends Zstd tiles by default (`BPANE_TILE_CODEC=zstd`),
+so that cost reaches every CPU-mode viewer; the codec choice belongs to the
+encoder, and the wire format is unchanged here.
+
+A sender that keeps one batch in flight and is ready again when it sees the
+acknowledgement received 43.6 instead of 34.4 mixed QOI batches per second.
+With two in flight and no encode time, the viewer was saturated at about 45
+batches per second with or without the patches: what then limits it is the
+GPU process creating one texture per tile, which these two patches do not
+change.
+
+What only the target can show: the worker's acknowledgement-wait span and the
+delivered batches per second in the render pilot's heavy workloads, with the
+viewer built from the patch set before and after, at window one and two, on
+the viewer devices actually used. The reductions above scale with the
+viewer's decode speed and the link's arrival time, not with the Pi.
+
 ## Historical Raspberry Pi evidence
 
 These are development measurements from the precursor implementation, not a

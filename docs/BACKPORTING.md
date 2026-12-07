@@ -30,6 +30,25 @@ decode exactly alike. The once-per-run index write keeps a leading run's slot
 (53, opaque black) as the reference does; the test fails without it. Backport
 `qoi-word-decoder.test.ts` with it.
 
+Patch `0043-viewer-decode-tiles-ahead.patch` is frontend-only and changes no
+wire format or setting. Until now a QOI or Zstd tile was decoded only when its
+batch was applied, after `BatchEnd`, so the whole decode sat between the last
+byte of a batch and its GPU acknowledgement. The new `TilePredecoder` decodes
+payloads while the rest of the batch is still arriving; the renderers' new
+`decode()` methods are the only code it calls. Everything with an order or
+state contract stays at apply time and in command order: cache lookups and
+insertions, size checks, misses, epoch checks and drawing. A payload that was
+not decoded in time, or whose decoder threw, is decoded there as before, so
+nothing waits for the decoder and a failure is reported at the same command.
+Decoding runs in posted tasks of at most 4 ms, never in the microtask that
+parsed the payload: a batch whose `BatchEnd` was parsed is applied and
+acknowledged in that microtask checkpoint before any tile of a later batch is
+decoded, which keeps patch 0039's per-batch acknowledgement order. A new grid,
+a reset and a pending snapshot drop or skip queued work. `TileCompositor`
+takes an optional seventh argument, `{ predecodeScheduler }`; `null` turns
+decoding ahead off. Backport `tile-predecoder.test.ts`, whose ordering test
+fails if the work is moved into a microtask.
+
 Patch `0041-selectable-dummy-display-number.patch` changes only
 `deploy/start-host.sh`: the display number, fixed at 99, is taken from
 `BPANE_X11_DISPLAY` (0 to 999, default 99, anything else exits with status 64),
@@ -265,6 +284,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0039 viewer GPU acknowledgement per batch | Client `render/gpu-frame-ack.ts`, `tile-compositor.ts` | Each GPU batch in flight is acknowledged by its own completion; a snapshot retires older ones |
 | 0041 selectable dummy display number | `deploy/start-host.sh` | `BPANE_X11_DISPLAY` names the display the start script uses and, for the `dummy` backend, owns; 99 without it |
 | 0042 viewer QOI word decoder | Client `qoi.ts` | Same pixels and accepted inputs, a 32-bit word per pixel and one index write per run |
+| 0043 viewer decodes tiles ahead | Client `tile-compositor.ts`, `render/tile-predecoder.ts`, QOI/Zstd tile renderers, `render/tile-draw-runtime.ts` | Payloads decode in bounded tasks while their batch arrives; cache, misses and draws stay in order at apply; a batch is acknowledged before later batches decode |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback

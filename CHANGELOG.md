@@ -13,6 +13,26 @@ No runtime change.
   isolated world arrive live and how they compare with `LayerTree` and tracing.
   It prints counts and timings only. Its reductions are unit-tested.
 
+## Unreleased — viewer tile decode and upload
+
+Frontend-only; wire format, settings and decoded pixels are unchanged. Both
+CPU and GPU mode benefit; rebuild the images that carry the viewer bundle.
+
+- Viewer (patch 0042): QOI tiles are decoded a 32-bit word per pixel, with
+  one colour-index write per run. Same pixels and the same accepted and
+  rejected inputs as the byte decoder, which stays as the reference of a
+  differential test. Locally, in headless Chrome on an Apple M4 Pro, a batch
+  of 510 synthetic text-like 64×64 tiles decoded in 3.0 ms instead of 6.1 ms
+  and noisy photo-like tiles in 9.2 ms instead of 10.2 ms.
+- Viewer (patch 0043): QOI and Zstd tiles are decoded while the rest of their
+  batch is still arriving, in tasks of at most 4 ms, instead of after
+  `BatchEnd`. Cache, misses and drawing stay in command order at apply time,
+  and a batch is acknowledged before any tile of a later batch is decoded.
+  Locally, a mixed 1920×1080 QOI batch streamed at 900 Mbit/s was
+  acknowledged 2.4 ms after its last byte instead of 10.3 ms (with patch
+  0042 alone 7.7 ms), a mixed Zstd batch 14.2 ms instead of 33.1 ms. Not
+  measured against a Raspberry Pi host; see `docs/OPTIMIZATIONS.md`.
+
 ## Unreleased — GPU mode stability and performance lab
 
 Experimental work on the opt-in custom Xorg/Vulkan mode. The default CPU mode
