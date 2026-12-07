@@ -305,6 +305,11 @@ RGB, DIFF, LUMA and RUN; no cross-lane INDEX state. Each invocation encodes a
 16-pixel segment with the correct preceding pixel. Shared prefix scans place
 variable-length segments; split runs are legal. Edge tiles keep their real size.
 High-entropy tiles may expand; no universal compression ratio is promised.
+On the screenshots of an offline study this QOI was 1.12 to 1.77 times the
+CPU host's for the same tiles, most on text and code. The host's opt-in
+compressed tile groups (`BPANE_TILE_GROUP=zstd`) compress each packet after
+the worker and recover most of that; the worker and its bytes are unchanged
+(see [tile encoding](TILE_ENCODING.md)).
 
 GPU byte-length scans place complete BrowserPane channel/length/command frames.
 Boundary words are cleared and atomically merged; interior words are overwritten
