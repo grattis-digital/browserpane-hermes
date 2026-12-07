@@ -132,6 +132,19 @@ not draw what a group holds. The GPU worker in `native/vulkan-lease` is
 unchanged; the host groups its packets after it. The offline study behind the
 setting is in [TILE_ENCODING.md](TILE_ENCODING.md).
 
+`0048` is made on top of `0046` and `0043`. With `0046` it shares the connect
+URL, the request validation and the egress dispatch: the viewer writes
+`&urgent_stream=1` (with a stream receiver) and then `&tile_group=zstd`
+(always) before its nonce, the gateway reads each parameter on its own, and a
+group that a viewer did not offer is expanded before the per-frame checks and
+the choice between the urgent and the main lane, so its commands, all tile
+commands, take the main lane like any other tile. The link benchmark's
+scripted viewer is not offered groups. With `0043` the viewer expands a group
+when it arrives and hands each command to the compositor as if it had arrived
+alone, so the QOI and Zstd tiles of a group are queued for decoding ahead like
+any other; the expansion itself (fzstd) runs then, not in the decode-ahead
+tasks. `0044` draws the same commands and needs nothing.
+
 Patch `0041-selectable-dummy-display-number.patch` changes only
 `deploy/start-host.sh`: the display number, fixed at 99, is taken from
 `BPANE_X11_DISPLAY` (0 to 999, default 99, anything else exits with status 64),
@@ -371,7 +384,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0044 viewer WebGL tile atlas | Client `webgl-compositor.ts`, `render/webgl-tile-atlas*.ts`, `render/webgl-tile-program.ts` | Tiles up to 64×64 upload into one atlas and draw instanced; every other renderer operation flushes first; slots in use are reused only after a flush |
 | 0045 gateway QUIC link settings and benchmark | Gateway `Cargo.toml`, `app.rs`, `config/gateway.rs`, `transport.rs`, `transport/{link,link_bench}.rs` | Opt-in congestion controller and initial window for the viewer link; ignored loopback benchmark |
 | 0046 urgent stream for cursor and audio | Gateway `config/gateway.rs`, `transport.rs`, `transport/{egress,egress_lanes,request,session_task,link,link_bench}.rs`; client `session-transport-runtime.ts`, `session-stream-reader-runtime.ts`, `session-runtime-factory.ts` | Opt-in prioritised stream so pointer and sound frames do not wait behind tile bytes or tile losses |
-| 0048 opt-in compressed tile groups | Protocol `types.rs`, `frame/{tile,tile_group}.rs`, `frame/tile/decode.rs`; host `tiles/group.rs`, `tile_loop/{mod,emit}.rs`, `gpu_tail.rs`, `config/`; gateway `transport/{tile_group,egress,negotiation,request,session_task}.rs`; client `render/tile-group.ts`, `session-frame-router-runtime.ts`, `session-transport-runtime.ts` | `BPANE_TILE_GROUP=zstd` groups each batch's draw commands into zstd frames; viewers offer them, the gateway expands them for any viewer that did not |
+| 0048 opt-in compressed tile groups | Protocol `types.rs`, `frame/{tile,tile_group}.rs`, `frame/tile/decode.rs`; host `tiles/group.rs`, `tile_loop/{mod,emit}.rs`, `gpu_tail.rs`, `config/`; gateway `transport/{tile_group,egress,negotiation,request,session_task,link_bench}.rs`; client `render/tile-group.ts`, `session-frame-router-runtime.ts`, `session-transport-runtime.ts` | `BPANE_TILE_GROUP=zstd` groups each batch's draw commands into zstd frames; viewers offer them, the gateway expands them for any viewer that did not |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback

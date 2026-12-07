@@ -11,10 +11,10 @@ index 2e19413..2f3ab65 100644
  
  [[package]]
 diff --git a/code/apps/bpane-gateway/Cargo.toml b/code/apps/bpane-gateway/Cargo.toml
-index 259e7fe..276dc7d 100644
+index 00877c4..2365f48 100644
 --- a/code/apps/bpane-gateway/Cargo.toml
 +++ b/code/apps/bpane-gateway/Cargo.toml
-@@ -46,6 +46,8 @@ uuid = { version = "1", features = ["serde", "v7"] }
+@@ -47,6 +47,8 @@ uuid = { version = "1", features = ["serde", "v7"] }
  chrono = { version = "0.4", features = ["serde"] }
  async-trait = "0.1"
  flate2 = "1"
@@ -24,10 +24,10 @@ index 259e7fe..276dc7d 100644
  zip = { version = "2", default-features = false }
  tempfile = "3"
 diff --git a/code/apps/bpane-gateway/src/transport.rs b/code/apps/bpane-gateway/src/transport.rs
-index bf33359..fad379d 100644
+index 889ca5f..d920935 100644
 --- a/code/apps/bpane-gateway/src/transport.rs
 +++ b/code/apps/bpane-gateway/src/transport.rs
-@@ -19,6 +19,7 @@ mod request;
+@@ -22,6 +22,7 @@ mod request;
  mod session;
  mod session_task;
  mod tasks;
@@ -36,7 +36,7 @@ index bf33359..fad379d 100644
  /// Maximum number of concurrent WebTransport sessions.
  const MAX_CONCURRENT_SESSIONS: u64 = 100;
 diff --git a/code/apps/bpane-gateway/src/transport/egress.rs b/code/apps/bpane-gateway/src/transport/egress.rs
-index be225b4..2d331df 100644
+index f709f15..75976ba 100644
 --- a/code/apps/bpane-gateway/src/transport/egress.rs
 +++ b/code/apps/bpane-gateway/src/transport/egress.rs
 @@ -15,6 +15,7 @@ use super::negotiation::ConnectionProtocol;
@@ -47,17 +47,17 @@ index be225b4..2d331df 100644
  use crate::session_hub::SessionHub;
  
  use super::session::Session;
-@@ -29,6 +30,9 @@ pub(super) struct EgressTaskContext {
-     pub dgram_stats: Arc<DatagramStats>,
-     pub transport_policy: SessionTransportPolicy,
+@@ -31,6 +32,9 @@ pub(super) struct EgressTaskContext {
      pub protocol: ConnectionProtocol,
+     /// Open a unidirectional stream for cursor and audio frames.
+     pub urgent_stream: bool,
 +    /// Tile groups go to this viewer as they are; otherwise they are
 +    /// expanded into the commands they stand for (tile_group.rs).
 +    pub tile_groups: bool,
  }
  
- pub(super) fn spawn_agent_to_browser_task(
-@@ -82,53 +86,28 @@ async fn dispatch(
+ /// Transmission priority of the urgent stream over the main stream (0): QUIC
+@@ -136,57 +140,28 @@ async fn dispatch(
  ) -> Option<ProtocolFailure> {
      while ctx.session.is_active() {
          match from_host.recv().await {
@@ -104,7 +104,11 @@ index be225b4..2d331df 100644
 -                } else {
 -                    let wire =
 -                        client_wire_frame(&frame, is_owner, &ctx.transport_policy, &ctx.protocol);
--                    lanes.reliable(wire, false)
+-                    if is_urgent_channel(frame.channel) {
+-                        lanes.urgent(wire)
+-                    } else {
+-                        lanes.reliable(wire, false)
+-                    }
 -                };
 -                if queued.is_err() {
 -                    ctx.hub.record_egress_lagged(1);
@@ -129,7 +133,7 @@ index be225b4..2d331df 100644
              Err(broadcast::error::RecvError::Lagged(n)) => {
                  ctx.hub.record_egress_lagged(n);
                  warn!(
-@@ -153,6 +132,58 @@ async fn dispatch(
+@@ -211,6 +186,62 @@ async fn dispatch(
      None
  }
  
@@ -169,7 +173,11 @@ index be225b4..2d331df 100644
 +        }
 +    } else {
 +        let wire = client_wire_frame(frame, is_owner, &ctx.transport_policy, &ctx.protocol);
-+        lanes.reliable(wire, false)
++        if is_urgent_channel(frame.channel) {
++            lanes.urgent(wire)
++        } else {
++            lanes.reliable(wire, false)
++        }
 +    };
 +    if queued.is_err() {
 +        ctx.hub.record_egress_lagged(1);
@@ -188,6 +196,19 @@ index be225b4..2d331df 100644
  /// Per-viewer wire bytes of a reliable non-video host frame. Only SessionReady
  /// is rewritten per client; every other payload keeps the host frame's buffer.
  pub(super) fn client_wire_frame(
+diff --git a/code/apps/bpane-gateway/src/transport/link_bench.rs b/code/apps/bpane-gateway/src/transport/link_bench.rs
+index 4467477..7e6d000 100644
+--- a/code/apps/bpane-gateway/src/transport/link_bench.rs
++++ b/code/apps/bpane-gateway/src/transport/link_bench.rs
+@@ -528,6 +528,8 @@ fn viewer_link_page_show_and_probe_latency() {
+                 transport_policy: policy.clone(),
+                 protocol: negotiated.protocol.clone(),
+                 urgent_stream,
++                // The scripted viewer reads plain tile commands only.
++                tile_groups: false,
+             },
+             client.from_host,
+         );
 diff --git a/code/apps/bpane-gateway/src/transport/negotiation.rs b/code/apps/bpane-gateway/src/transport/negotiation.rs
 index c1d6c3b..636326b 100644
 --- a/code/apps/bpane-gateway/src/transport/negotiation.rs
@@ -274,44 +295,44 @@ index d1b224f..5a9dc04 100644
                  width: 32,
                  height: 32,
 diff --git a/code/apps/bpane-gateway/src/transport/request.rs b/code/apps/bpane-gateway/src/transport/request.rs
-index d5c2c55..5d1ef86 100644
+index 8fdf6d1..02ee0b0 100644
 --- a/code/apps/bpane-gateway/src/transport/request.rs
 +++ b/code/apps/bpane-gateway/src/transport/request.rs
-@@ -23,6 +23,8 @@ pub(super) struct ValidatedConnectRequest {
-     pub session_id: Uuid,
-     pub client_role: BrowserClientRole,
-     pub transport_policy: SessionTransportPolicy,
+@@ -26,6 +26,8 @@ pub(super) struct ValidatedConnectRequest {
+     /// The viewer reads a server-opened unidirectional stream for cursor and
+     /// audio frames (`urgent_stream=1`). Older viewers never ask for it.
+     pub urgent_stream: bool,
 +    /// The viewer offered compressed tile groups (`tile_group=zstd`).
 +    pub tile_groups: bool,
  }
  
  pub(super) async fn validate_request_path(
-@@ -32,6 +34,7 @@ pub(super) async fn validate_request_path(
-     session_store: &SessionStore,
+@@ -36,6 +38,7 @@ pub(super) async fn validate_request_path(
  ) -> Result<ValidatedConnectRequest, RequestValidationError> {
      let client_role = parsed_client_role(path);
+     let urgent_stream = query_flag(path, "urgent_stream");
 +    let tile_groups = super::tile_group::offers_tile_groups(path);
      match extract_connect_request(path)? {
          ConnectRequest::SessionTicket { ticket } => {
              let claims = connect_ticket_manager
-@@ -60,6 +63,7 @@ pub(super) async fn validate_request_path(
-                 session_id: claims.session_id,
+@@ -65,6 +68,7 @@ pub(super) async fn validate_request_path(
                  client_role,
                  transport_policy,
+                 urgent_stream,
 +                tile_groups,
              })
          }
          ConnectRequest::BearerToken { token, session_id } => {
-@@ -83,6 +87,7 @@ pub(super) async fn validate_request_path(
-                 session_id,
+@@ -89,6 +93,7 @@ pub(super) async fn validate_request_path(
                  client_role,
                  transport_policy,
+                 urgent_stream,
 +                tile_groups,
              })
          }
      }
 diff --git a/code/apps/bpane-gateway/src/transport/session_task.rs b/code/apps/bpane-gateway/src/transport/session_task.rs
-index 8771a46..dfaaa12 100644
+index d972edc..04fa48e 100644
 --- a/code/apps/bpane-gateway/src/transport/session_task.rs
 +++ b/code/apps/bpane-gateway/src/transport/session_task.rs
 @@ -11,7 +11,7 @@ use super::bootstrap::{send_initial_frames, InitialFramesContext};
@@ -332,31 +353,34 @@ index 8771a46..dfaaa12 100644
 +            tile_groups: connect_request.tile_groups
 +                && matches!(protocol, ConnectionProtocol::Legacy),
              protocol: protocol.clone(),
+             urgent_stream: connect_request.urgent_stream,
          },
-         from_host,
 diff --git a/code/apps/bpane-gateway/src/transport/tests/request.rs b/code/apps/bpane-gateway/src/transport/tests/request.rs
-index e91ea2f..5a5213f 100644
+index fa0e52d..828e7e2 100644
 --- a/code/apps/bpane-gateway/src/transport/tests/request.rs
 +++ b/code/apps/bpane-gateway/src/transport/tests/request.rs
-@@ -106,6 +106,7 @@ async fn validate_request_path_accepts_valid_token() {
-             session_id: session.id,
+@@ -107,6 +107,7 @@ async fn validate_request_path_accepts_valid_token() {
              client_role: BrowserClientRole::Interactive,
              transport_policy: SessionTransportPolicy::default(),
+             urgent_stream: false,
 +            tile_groups: false,
          })
      );
  }
-@@ -135,6 +136,37 @@ async fn validate_request_path_accepts_recorder_client_role() {
-             session_id: session.id,
+@@ -137,6 +138,7 @@ async fn validate_request_path_accepts_recorder_client_role() {
              client_role: BrowserClientRole::Recorder,
              transport_policy: SessionTransportPolicy::default(),
+             urgent_stream: false,
 +            tile_groups: false,
-+        })
-+    );
-+}
-+
+         })
+     );
+ }
+@@ -172,6 +174,53 @@ async fn validate_request_path_reads_the_urgent_stream_request_exactly() {
+     }
+ }
+ 
 +#[tokio::test]
-+async fn validate_request_path_records_a_tile_group_offer() {
++async fn validate_request_path_reads_the_tile_group_offer_beside_the_urgent_stream() {
 +    let validator = AuthValidator::from_hmac_secret(b"transport-request-secret".to_vec());
 +    let ticket_manager = SessionConnectTicketManager::new(
 +        b"transport-request-secret".to_vec(),
@@ -369,25 +393,46 @@ index e91ea2f..5a5213f 100644
 +        .create_session(&principal, empty_request(), SessionOwnerMode::Collaborative)
 +        .await
 +        .unwrap();
-+    let path = format!(
-+        "/session?token={token}&session_id={}&tile_group=zstd",
-+        session.id
-+    );
++    // As the viewer writes them: either offer alone, both, in either order,
++    // after the recorder role and before the cache-busting nonce.
++    for (suffix, urgent, groups) in [
++        ("&tile_group=zstd", false, true),
++        ("&tile_group=zstd&_=7", false, true),
++        ("&urgent_stream=1&tile_group=zstd&_=7", true, true),
++        ("&tile_group=zstd&urgent_stream=1", true, true),
++        (
++            "&client_role=recorder&urgent_stream=1&tile_group=zstd&_=7",
++            true,
++            true,
++        ),
++        ("&urgent_stream=1", true, false),
++        ("&tile_group=lz4", false, false),
++        ("&tile_group=ZSTD", false, false),
++        ("&tile_group=zstd1", false, false),
++        ("&tile_groups=zstd", false, false),
++        ("&x_tile_group=zstd", false, false),
++        ("", false, false),
++    ] {
++        let path = format!("/session?token={token}&session_id={}{suffix}", session.id);
++        let request = validate_request_path(&path, &validator, &ticket_manager, &store)
++            .await
++            .unwrap();
++        assert_eq!(
++            (request.urgent_stream, request.tile_groups),
++            (urgent, groups),
++            "{suffix}"
++        );
++        assert_eq!(request.session_id, session.id, "{suffix}");
++    }
++}
 +
-+    assert_eq!(
-+        validate_request_path(&path, &validator, &ticket_manager, &store).await,
-+        Ok(ValidatedConnectRequest {
-+            session_id: session.id,
-+            client_role: BrowserClientRole::Interactive,
-+            transport_policy: SessionTransportPolicy::default(),
-+            tile_groups: true,
-         })
-     );
- }
-@@ -170,6 +202,7 @@ async fn validate_request_path_accepts_valid_session_ticket() {
-             session_id: session.id,
+ #[tokio::test]
+ async fn validate_request_path_accepts_valid_session_ticket() {
+     let validator = AuthValidator::from_hmac_secret(b"transport-request-secret".to_vec());
+@@ -204,6 +253,7 @@ async fn validate_request_path_accepts_valid_session_ticket() {
              client_role: BrowserClientRole::Interactive,
              transport_policy: SessionTransportPolicy::default(),
+             urgent_stream: false,
 +            tile_groups: false,
          })
      );
@@ -1576,7 +1621,7 @@ index d859f3c..bad51c3 100644
      /// The actual H.264 NALs continue on the VIDEO channel with VideoTileInfo
      /// matching this region. Sent when the video region changes.
 diff --git a/code/web/bpane-client/js/__tests__/session-transport-runtime.test.ts b/code/web/bpane-client/js/__tests__/session-transport-runtime.test.ts
-index 6432517..5978e27 100644
+index ede8e3f..68d70d3 100644
 --- a/code/web/bpane-client/js/__tests__/session-transport-runtime.test.ts
 +++ b/code/web/bpane-client/js/__tests__/session-transport-runtime.test.ts
 @@ -149,7 +149,7 @@ describe('SessionTransportRuntime', () => {
@@ -1606,16 +1651,34 @@ index 6432517..5978e27 100644
      );
    });
  
+@@ -222,7 +222,7 @@ describe('SessionTransportRuntime', () => {
+ 
+     const [url] = createTransport.mock.calls[0];
+     expect(url).toMatch(
+-      /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&urgent_stream=1&_=\d+\.\w+$/,
++      /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&urgent_stream=1&tile_group=zstd&_=\d+\.\w+$/,
+     );
+     const urgent = new MockReadableStream<Uint8Array>() as unknown as ReadableStream<Uint8Array>;
+     transport.incomingUnidirectionalStreams.pushValue(urgent);
+@@ -231,6 +231,8 @@ describe('SessionTransportRuntime', () => {
+     const plain = createRuntime({ createTransport, pingIntervalMs: 1000 });
+     await plain.runtime.connect({ gatewayUrl: 'https://localhost:4433', token: 'test-token' });
+     expect(createTransport.mock.calls[1][0]).not.toContain('urgent_stream');
++    // Tile groups are offered with or without the urgent stream.
++    expect(createTransport.mock.calls[1][0]).toMatch(/&tile_group=zstd&_=\d+\.\w+$/);
+     runtime.disconnect();
+     plain.runtime.disconnect();
+   });
 diff --git a/code/web/bpane-client/js/__tests__/session.test.ts b/code/web/bpane-client/js/__tests__/session.test.ts
-index 2f6c1bd..319b345 100644
+index 61e2258..7bd26b7 100644
 --- a/code/web/bpane-client/js/__tests__/session.test.ts
 +++ b/code/web/bpane-client/js/__tests__/session.test.ts
 @@ -506,7 +506,7 @@ describe('BpaneSession', () => {
        expect(globalThis.WebTransport).toHaveBeenCalledOnce();
        const [url, opts] = (globalThis.WebTransport as ReturnType<typeof vi.fn>).mock.calls[0];
        // URL includes token and a unique nonce to prevent QUIC connection pooling
--      expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&_=\d+\.\w+$/);
-+      expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&tile_group=zstd&_=\d+\.\w+$/);
+-      expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&urgent_stream=1&_=\d+\.\w+$/);
++      expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&urgent_stream=1&tile_group=zstd&_=\d+\.\w+$/);
        expect(opts).toEqual({});
      });
  
@@ -1623,22 +1686,23 @@ index 2f6c1bd..319b345 100644
        expect(globalThis.WebTransport).toHaveBeenCalledOnce();
        const [url] = (globalThis.WebTransport as ReturnType<typeof vi.fn>).mock.calls[0];
        expect(url).toMatch(
--        /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&_=\d+\.\w+$/,
-+        /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&tile_group=zstd&_=\d+\.\w+$/,
+-        /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&urgent_stream=1&_=\d+\.\w+$/,
++        /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&urgent_stream=1&tile_group=zstd&_=\d+\.\w+$/,
        );
      });
  
 diff --git a/code/web/bpane-client/js/__tests__/tile-group.test.ts b/code/web/bpane-client/js/__tests__/tile-group.test.ts
 new file mode 100644
-index 0000000..1c96005
+index 0000000..50712d7
 --- /dev/null
 +++ b/code/web/bpane-client/js/__tests__/tile-group.test.ts
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,239 @@
 +import { constants, zstdCompressSync } from 'node:zlib';
 +
-+import { describe, expect, it, vi } from 'vitest';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 +
 +import { decodeQoi } from '../qoi.js';
++import { QoiTileRenderer } from '../render/qoi-tile-renderer.js';
 +import { parseTileMessage } from '../render/tile-message-parser.js';
 +import {
 +  TILE_GROUP_OFFER,
@@ -1647,7 +1711,8 @@ index 0000000..1c96005
 +  isTileGroup,
 +} from '../render/tile-group.js';
 +import { SessionFrameRouterRuntime } from '../session-frame-router-runtime.js';
-+import { CH_TILES } from '../tile-compositor.js';
++import { CH_TILES, TileCompositor } from '../tile-compositor.js';
++import { installCanvasGetContextMock } from './canvas-test-helpers.js';
 +
 +const hex = (text: string): Uint8Array => Uint8Array.from(text.match(/../g)!.map((pair) => parseInt(pair, 16)));
 +
@@ -1796,6 +1861,81 @@ index 0000000..1c96005
 +    expect(seen).toEqual([[0x0B, 0], [0x03, 1], [0x03, 2], [0x03, 3], [0x06, 1]]);
 +  });
 +});
++
++describe('tile groups through the compositor that decodes ahead', () => {
++  beforeEach(() => {
++    // jsdom has no ImageData; the renderers only need its three fields.
++    vi.stubGlobal('ImageData', class {
++      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
++    });
++  });
++  afterEach(() => {
++    vi.unstubAllGlobals();
++    vi.restoreAllMocks();
++  });
++
++  const u16 = (value: number): number[] => [value & 0xff, value >> 8];
++  const u64 = (value: bigint): number[] => Array.from({ length: 8 }, (_, at) => Number((value >> BigInt(8 * at)) & 0xffn));
++  // A 1x1 grid of 4 tiles, as the decode-ahead tests use.
++  const gridConfig = new Uint8Array([0x01, ...u16(1), ...u16(4), ...u16(1), ...u16(4), ...u16(1)]);
++  const batchEnd = new Uint8Array([0x06, 1, 0, 0, 0]);
++  function qoiTile(col: number, hash: bigint, r: number, g: number, b: number): Uint8Array {
++    const image = [0x71, 0x6f, 0x69, 0x66, 0, 0, 0, 1, 0, 0, 0, 1, 4, 0, 0xfe, r, g, b, 0, 0, 0, 0, 0, 0, 0, 1];
++    return new Uint8Array([0x04, ...u16(col), ...u16(0), ...u64(hash), image.length, 0, 0, 0, ...image]);
++  }
++  const cacheHit = (col: number, hash: bigint) => new Uint8Array([0x02, ...u16(col), ...u16(0), ...u64(hash)]);
++
++  async function draw(grouped: boolean) {
++    installCanvasGetContextMock();
++    const tasks: (() => void)[] = [];
++    const qoi = new QoiTileRenderer();
++    const decode = vi.spyOn(qoi, 'decode');
++    const compositor = new TileCompositor(undefined, undefined, undefined, qoi, undefined, undefined,
++      { predecodeScheduler: (run) => { tasks.push(run); } });
++    const ctx = { putImageData: vi.fn(), fillRect: vi.fn(), fillStyle: '', canvas: { width: 4, height: 1 } };
++    compositor.setContext(ctx as unknown as CanvasRenderingContext2D);
++    const router = new SessionFrameRouterRuntime({
++      tileCompositor: compositor,
++      stats: {
++        tileCommandBytes: 0,
++        tileCommandCounts: {} as never,
++        pendingTileBatch: {} as never,
++        resetPendingTileBatch: vi.fn(),
++        finalizePendingTileBatch: vi.fn(),
++        recordHostScrollStats: vi.fn(),
++      },
++      handleVideoFrame: vi.fn(),
++      handleAudioFrame: vi.fn(),
++      handleCursorUpdate: vi.fn(),
++      handleClipboardUpdate: vi.fn(),
++      handleControlMessage: vi.fn(),
++      handleFileDownloadFrame: vi.fn(),
++      clearVideoOverlay: vi.fn(),
++      markDisplayDirty: vi.fn(),
++    });
++    router.handleFrame(CH_TILES, gridConfig);
++    const commands = [qoiTile(0, 11n, 9, 8, 7), qoiTile(1, 12n, 1, 2, 3), fill(2), cacheHit(3, 11n)];
++    if (grouped) router.handleFrame(CH_TILES, group(commands));
++    else for (const command of commands) router.handleFrame(CH_TILES, command);
++    while (tasks.length) tasks.shift()!();
++    const decodedAhead = decode.mock.calls.length;
++    router.handleFrame(CH_TILES, batchEnd);
++    await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
++    const puts = ctx.putImageData.mock.calls.map(([image, x, y]) => [Array.from((image as ImageData).data), x, y]);
++    return { decodedAhead, decodes: decode.mock.calls.length, puts, fills: ctx.fillRect.mock.calls, stats: { ...compositor.stats } };
++  }
++
++  it('decodes a group\'s tiles ahead and draws exactly what the same commands one by one draw', async () => {
++    const plain = await draw(false);
++    const grouped = await draw(true);
++    expect(grouped).toEqual(plain);
++    // Expanded on arrival, so both QOI tiles were decoded before the BatchEnd
++    // and not again when the batch was applied.
++    expect(grouped.decodedAhead).toBe(2);
++    expect(grouped.decodes).toBe(2);
++    expect(grouped.puts).toEqual([[[9, 8, 7, 255], 0, 0], [[1, 2, 3, 255], 1, 0], [[9, 8, 7, 255], 3, 0]]);
++  });
++});
 diff --git a/code/web/bpane-client/js/render/tile-group.ts b/code/web/bpane-client/js/render/tile-group.ts
 new file mode 100644
 index 0000000..69ecb28
@@ -1941,7 +2081,7 @@ index bf386d0..58628fe 100644
      if (!command) {
        this.stats.tileCommandCounts.unknown += 1;
 diff --git a/code/web/bpane-client/js/session-transport-runtime.ts b/code/web/bpane-client/js/session-transport-runtime.ts
-index 9fe90c6..3035a17 100644
+index f200c7c..640902f 100644
 --- a/code/web/bpane-client/js/session-transport-runtime.ts
 +++ b/code/web/bpane-client/js/session-transport-runtime.ts
 @@ -1,4 +1,5 @@
@@ -1950,16 +2090,16 @@ index 9fe90c6..3035a17 100644
  import { UnsupportedFeatureError } from './shared/errors.js';
  
  export interface SessionTransportRuntimeInput {
-@@ -70,9 +71,10 @@ export class SessionTransportRuntime {
+@@ -78,8 +79,11 @@ export class SessionTransportRuntime {
      }
      const queryParam = connectTicket ? 'session_ticket' : 'access_token';
      const queryValue = connectTicket ?? accessToken!;
--    const extraParams = options.clientRole === 'recorder'
-+    // This viewer expands compressed tile groups (render/tile-group.ts).
-+    const extraParams = (options.clientRole === 'recorder'
-       ? '&client_role=recorder'
--      : '';
-+      : '') + `&${TILE_GROUP_OFFER}`;
++    // Every viewer of this build expands compressed tile groups (its frame
++    // router, render/tile-group.ts); the urgent stream only with a handler.
+     const extraParams = (options.clientRole === 'recorder' ? '&client_role=recorder' : '')
+-      + (this.onUniStream ? '&urgent_stream=1' : '');
++      + (this.onUniStream ? '&urgent_stream=1' : '')
++      + `&${TILE_GROUP_OFFER}`;
      const url = `${options.gatewayUrl}?${queryParam}=${encodeURIComponent(queryValue)}${extraParams}&_=${nonce}`;
      const certHash = options.certHashUrl ? await this.fetchCertHash(options.certHashUrl) : null;
  

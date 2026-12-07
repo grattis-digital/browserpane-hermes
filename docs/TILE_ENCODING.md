@@ -28,7 +28,7 @@ smaller.
 | Host, CPU mode | Groups each batch on the capture thread before it is queued (`tiles/group.rs`, `tile_loop/emit.rs`). |
 | Host, GPU mode | Holds the Vulkan worker's packet from its first frame to its batch end and groups it on a blocking thread (`gpu_tail.rs`). The worker, its four stage lists and their bytes are unchanged. |
 | Gateway | Passes groups to a viewer that offered them and expands them for every other viewer, checking each expanded command as if the host had sent it alone. A group that does not expand closes that viewer's connection (it reconnects for a snapshot), as any malformed frame does. |
-| Viewer | Offers groups on its connect URL (`tile_group=zstd`) and expands them with its existing zstd decoder (fzstd) into the commands it already handles. A group that does not expand becomes one undrawable QOI tile, which takes the existing recovery for a bad tile: the batch is not acknowledged and a snapshot is requested. |
+| Viewer | Offers groups on its connect URL (`tile_group=zstd`) and expands them with its existing zstd decoder (fzstd) into the commands it already handles, when the group arrives; their QOI and Zstd tiles are then decoded ahead like any other (patch `0043`). A group that does not expand becomes one undrawable QOI tile, which takes the existing recovery for a bad tile: the batch is not acknowledged and a snapshot is requested. |
 
 The offer is a query parameter, like the recorder role, because the bundle's
 viewer does not send the protocol-v1 hello; a viewer that negotiates v1 is
@@ -89,26 +89,30 @@ to replace it. In GPU mode the grouping is CPU work the worker did not do
 before; in CPU mode QOI plus a group took about two thirds of the time of
 zstd tiles (3.9 against 6.1 ms).
 
-Viewer time per full 1920×1080 frame, the viewer's own decoders (QOI decoder
-of the pinned viewer and fzstd) in Node 26 on the same machine, one batch
-each, median of nine runs (`decode-cost.ts`; repeated runs differed by up to
-about 15 %; a browser's JavaScript engine is the same kind, not the same
-numbers):
+Viewer time per full 1920×1080 frame, the viewer's own decoders (the QOI
+word decoder of patch `0042` and fzstd) in Node 26 on the same machine, one
+batch each, median of nine runs (`decode-cost.ts`; repeated runs differed by
+up to about 15 %; a browser's JavaScript engine is the same kind, not the
+same numbers):
 
 | Page | zstd tiles kB / fzstd ms | QOI kB / decode ms | group kB / expand ms | QOI + group ms |
 | --- | ---: | ---: | ---: | ---: |
-| text (encyclopaedia), CPU | 444 / 59.7 | 503 / 5.6 | 269 / 6.7 | 12.3 |
-| text (encyclopaedia), GPU | — | 898 / 5.6 | 232 / 10.3 | 15.8 |
-| code (dark editor), CPU | 569 / 58.7 | 710 / 5.7 | 143 / 7.2 | 12.9 |
-| photo (gallery page), CPU | 1484 / 61.5 | 1112 / 6.5 | 962 / 17.0 | 23.6 |
-| synthetic article, CPU | 2223 / 101.8 | 2133 / 12.0 | 1592 / 32.0 | 44.0 |
-| synthetic article, GPU | — | 2585 / 11.2 | 1579 / 37.3 | 48.4 |
-| map, GPU | — | 4338 / 14.0 | 2769 / 60.1 | 74.1 |
+| text (encyclopaedia), CPU | 444 / 58.9 | 503 / 2.2 | 269 / 6.6 | 8.8 |
+| text (encyclopaedia), GPU | — | 898 / 2.1 | 232 / 10.0 | 12.1 |
+| code (dark editor), CPU | 569 / 57.3 | 710 / 2.4 | 143 / 7.0 | 9.4 |
+| photo (gallery page), CPU | 1484 / 61.2 | 1112 / 3.3 | 962 / 17.2 | 20.5 |
+| synthetic article, CPU | 2223 / 100.6 | 2133 / 8.1 | 1592 / 31.4 | 39.5 |
+| synthetic article, GPU | — | 2585 / 7.0 | 1579 / 35.9 | 42.8 |
+| map, GPU | — | 4338 / 10.5 | 2769 / 60.4 | 70.9 |
 
-fzstd is a JavaScript decoder and slow per byte: expanding a group took 1.2
-to 4.3 times as long as decoding its QOI tiles. Against the bundle's zstd
-tiles, which run every pixel of every tile through fzstd, QOI with groups
-cost the viewer a fifth to under half of the time. Against plain QOI
+fzstd is a JavaScript decoder and slow per byte: expanding a group took
+about 3 to 6 times as long as decoding its QOI tiles. The viewer decodes QOI
+and Zstd tiles ahead, while their batch arrives (patch `0043`); a group is
+expanded when it arrives, on the stream-reading path, which stays the cost to
+watch. Against the bundle's zstd tiles, which run every pixel of every tile
+through fzstd, QOI with groups cost the viewer 0.15 to 0.52 of the time on
+the CPU-mode batches (text and code lowest, the map and the gallery about
+half). Against plain QOI
 (the GPU mode, or CPU mode with `BPANE_TILE_CODEC=qoi`) groups add viewer time
 to save bytes, so they pay where the link limits (Wi-Fi, a remote link) and
 not where the viewer device does. Measured
@@ -206,7 +210,7 @@ libjpeg-turbo, 4:2:0, `lossy.py`), against their lossless QOI:
 | # | Finding | Where | Effect (study) | Status |
 | --- | --- | --- | --- | --- |
 | 1 | No entropy stage across tiles: QOI leaves repeated glyphs, edges and backgrounds of different tiles uncompressed | host emit / GPU tail, viewer | groups: 0.30–0.54 of CPU QOI on text and code, 0.83 on photos | done, opt-in (`0048`) |
-| 2 | The bundle's CPU codec, zstd per tile, is larger than QOI on photos (1.31) and costs 2× QOI on the host and about 10× QOI decode in the viewer | `runtime/host-runtime.env`, `tiles/emitter.rs` | QOI + groups 0.25–0.73 of its bytes (map 0.90), two thirds of its host time, a fifth to under half of its viewer time | measured; default unchanged, hardware comparison proposed |
+| 2 | The bundle's CPU codec, zstd per tile, is larger than QOI on photos (1.31) and costs 2× QOI on the host and about 10× QOI decode in the viewer | `runtime/host-runtime.env`, `tiles/emitter.rs` | QOI + groups 0.25–0.73 of its bytes (map 0.90), two thirds of its host time, 0.15–0.52 of its viewer time | measured; default unchanged, hardware comparison proposed |
 | 3 | GPU QOI is 1.7× CPU QOI on text and code: no INDEX, runs end at the 16-pixel lane | `tail-qoi.comp` | groups recover it (0.30–0.46); fixing QOI itself would need cross-lane state | superseded by 1 |
 | 4 | Tiles over 256 colours carry most of the bytes of photo pages (over four fifths on the synthetic article and gallery) and stay lossless while they move | both | lossy preview 0.18–0.35 of their QOI bytes | designed (below) |
 | 5 | A small change resends whole tiles | both | changed rectangle or XOR: 2.4–12× fewer bytes for a caret, a progress bar or a button, 1.1–1.3× for a link hover | idea (below) |
