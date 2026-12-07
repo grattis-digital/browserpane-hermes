@@ -372,10 +372,36 @@ See [capture recovery](docs/GPU_LIVE_TEST.md#capture-failure-recovery).
 
 A V3D device whose kernel job queues have stopped completing work is a different
 case: restarting containers cannot repair it, and every new client pins more
-device memory. The display recognises this state from the kernel's read-only
-counters, logs `BPANE_GPU_DEVICE_STALLED`, and stays parked and unhealthy
-instead of opening the device or restarting in a loop. Reboot the host, or
-return to CPU mode as below until you can. See
+device memory. Both GPU containers recognise this state from the kernel's
+read-only counters and log `BPANE_GPU_DEVICE_STALLED`. The display stays parked
+and unhealthy instead of opening the device. The browser container starts the
+CPU pipeline instead, on the same profile and without opening the device, and
+logs:
+
+```text
+BPANE_GPU_FALLBACK reason=device-stalled rendering=software
+```
+
+That session is slower but complete: it is healthy for Compose, `/healthz`
+answers `browserpane-hermes gpu-fallback=device-stalled`, and
+`node /app/server/check-gpu.js` fails with `GPU_FALLBACK_ACTIVE`, so it is never
+taken for a GPU session. Reboot the host to recover: the device is checked at
+every container start, and the first start on a working device is a GPU start
+again, with no further step. `BPANE_GPU_STALL_FALLBACK=0` switches the fallback
+off for measurements; the browser container then starts nothing against a
+stalled device.
+
+Two limits. `docker compose up` does not start a new or changed browser while
+the display is parked, because its dependency is unhealthy; start it without
+the dependency, with the same override set:
+
+```sh
+docker compose -f compose.yaml -f compose.gpu.yaml up -d --no-deps browserpane
+```
+
+And a GPU start that fails for any other reason (missing device, wrong group,
+no display) still fails; the container then waits 10 seconds, doubling up to
+five minutes, before Docker restarts it (`BPANE_GPU_START_BACKOFF`). See
 [stalled device](docs/GPU_LIVE_TEST.md#stalled-gpu-device).
 
 To return to the baseline, finish agent work and stop the GPU pair with the

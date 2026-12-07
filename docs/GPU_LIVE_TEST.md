@@ -454,8 +454,9 @@ round and then every ten minutes, and checks again every 30 seconds; the
 container stays up and unhealthy, so Compose does not start the browser against
 it. A running display repeats the check in a loop of its own and closes after
 two consecutive stalled observations, about fifteen seconds, then parks at the
-next start. The browser container loses its display and keeps restarting
-without a GPU client. There is no automatic change to CPU rendering.
+next start. The browser container loses its display, exits and is restarted by
+Docker; what that start does is described
+[below](#software-fallback-of-the-browser).
 
 The verdict is deliberately narrow. It needs a kernel that publishes
 `gpu_stats`, and it cannot see a device that is slow, lost its context or
@@ -470,6 +471,139 @@ inside an unprivileged container, and the display image parked for a 40-second
 observation with no Xorg process, no restart, an unhealthy status and an
 unchanged kernel buffer count. That is one device and one fault. A running
 display closing after its device stalls has not been observed on hardware.
+
+### Software fallback of the browser
+
+A parked display protects the device, but it left the browser container
+restarting about every 35 seconds for as long as the host was not rebooted: each
+start waited 30 seconds for a display that would not come, and Docker's own
+restart delay only grows for containers that exit within ten seconds. The
+browser container now decides for itself, at every start and before it starts
+anything:
+
+1. `runtime/start.sh` runs the same `bpane-gpu-stall-check` against
+   `/dev/bpane-render`, only when the container is configured for the GPU
+   pipeline. `Dockerfile.gpu` builds the checker from the display's sources,
+   with their unit tests, for the browser image.
+2. Two consecutive stalled verdicts (status 3) are required, about six
+   seconds. Every other outcome is no evidence and leaves the start exactly as
+   it was: a healthy device, an older kernel without `gpu_stats`, unreadable
+   counters, a failing or missing checker. A missing device, a wrong group or a
+   missing display therefore still fail in the GPU start, as before.
+3. On a stalled device the container starts the CPU pipeline of `compose.yaml`
+   through the same pinned start script: a dummy X server of its own, software
+   Chromium and CPU capture, on the same profile, with the same Chromium, the
+   same profile lock and the same graceful shutdown. Nothing in that pipeline
+   opens the render or display node. It logs the verdict and then
+
+   ```text
+   BPANE_GPU_FALLBACK reason=device-stalled rendering=software
+   ```
+
+4. With `BPANE_GPU_STALL_FALLBACK=0` it starts nothing instead, logs why, and
+   exits after the hold described below.
+
+There is no setting, file or test hook that selects the fallback; the only way
+in is the checker's verdict about the mapped device.
+
+**Why the browser decides.** The alternative was a verdict published by the
+display through the shared volume. That would be stale after a reboot until the
+display wrote it again, and it would make the browser depend on the state of the
+one container that is parked. Reading the counters needs no privilege and no
+device access, so each container asks the kernel itself.
+
+**Coexistence with the display.** The browser container still joins the
+display's IPC namespace and shared-memory mount and shares its X11 socket
+volume; Compose fixes those per container, not per start. The fallback X server
+therefore uses display number 98, not 99: neither side ever removes or replaces
+the other's socket, whichever starts, parks or exits first. Patch `0041` makes
+that number selectable in the pinned start script. The shared-memory mount is
+the display's 512 MiB, the size the CPU service has of its own. A fallback
+session keeps running when the display container restarts.
+
+**Visibility.** The session is healthy, because the viewer and Hermes work, and
+it is marked everywhere a GPU session is asserted:
+
+- the log token above, once per start, after `BPANE_GPU_DEVICE_STALLED`;
+- `/healthz` answers 200 with `browserpane-hermes gpu-fallback=device-stalled`;
+- the container health check prints `BPANE_GPU_FALLBACK rendering=software`
+  into Docker's health log (`docker inspect`);
+- `node /app/server/check-gpu.js` exits 1 with `GPU_FALLBACK_ACTIVE`, before it
+  looks at the renderer, which it would reject as well;
+- `node /app/server/doctor.js` reports `"gpuFallback": "device-stalled"`.
+
+The viewer page itself shows no indicator. The render and workflow pilots
+create their browser with `BPANE_GPU_STALL_FALLBACK=0`, and the render pilot
+also refuses a GPU arm whose browser carries the fallback marker.
+
+**Return to GPU mode.** The decision is made again at every container start
+and nothing is remembered between starts. After a host reboot the counters are
+healthy and the ordinary start is a GPU start. A fallback session does not watch
+for the device recovering: if a verdict ever turned out to be temporary, restart
+the browser container to return.
+
+**Hardware video, decoding and lab settings.** `BPANE_GPU_VIDEO` belongs to the
+display and has no effect on a fallback session. `BPANE_H264_MODE=video_tiles`
+is also the CPU pipeline's setting. The fallback switches off present pacing
+and the hardware decoder, which need the GPU display; in the decode image the
+Chromium package and its launcher options stay the same, without the decoder.
+
+**Start orders.**
+
+| Situation | Result |
+| --- | --- |
+| The device stalls under a running GPU session | The display closes and parks. The browser container exits and Docker restarts it; that start is the fallback. |
+| The browser container restarts for any reason while the display is parked | Fallback. |
+| Host reboot | The device works again and the check passes: the ordinary start is a GPU start. The order in which Docker starts the pair is the last row's concern, as before. |
+| Docker daemon restart while the device is stalled | The display parks; the browser falls back, provided Docker starts it while the display container is running (last row). |
+| `docker compose up` while the display is parked | Compose reports the unhealthy dependency. A running browser whose configuration is unchanged keeps running; one that Compose has to create or recreate is created and not started. Start it with `up -d --no-deps browserpane` and the same override set. |
+| The display container is not running at the moment Docker starts the browser | Docker cannot join the display's IPC namespace, fails the start and does not retry. Nothing inside the browser container can change that. Start the pair again once the display is up. |
+
+The last row is how the shared IPC namespace has always behaved; a parked
+display is a running container, so the stalled-device case does not depend on
+it. A display that keeps exiting for another reason can still leave the browser
+stopped.
+
+**No restart loop.** A GPU-configured container whose start did not become
+ready, and that was not asked to stop, holds before it exits: 10 seconds after
+the first failed start, then 20, 40, 80 and 160, then five minutes each time.
+It logs `BPANE_GPU_START_BACKOFF failures=N seconds=S`. The count lives in the
+container's own writable layer, survives restarts, and is cleared by the first
+start that becomes ready or by recreating the container. A stop request during
+the hold ends the container at once. This covers the fallback switched off on a
+stalled device, a display that is missing for another reason, a failed
+readiness check and a fallback whose own start fails. CPU mode has no hold, and
+a session that ends after it was ready restarts at once, as before.
+
+Evidence, all of it local and synthetic; none of this has run on V3D hardware:
+
+- Unit tests drive the gate with a scripted checker and the whole of
+  `runtime/start.sh` in a sandbox of stand-in programs: stalled, healthy, one
+  stalled observation, no evidence, fallback off, invalid setting, a start that
+  fails for another reason, the hold sequence and a stop request.
+- In containers on a development machine without any GPU, a fixture directory
+  was mounted over `/sys/dev/char` and `/dev/null` mapped as both device nodes,
+  so the real checker in the real images read synthetic counters. With stalled
+  counters the real display image parked and Compose created the browser
+  without starting it; started with `--no-deps`, the browser came up healthy in the
+  fallback, with every signal above, an X socket numbered 98 only, the profile
+  in its volume and no process holding a device node open (a snapshot of the
+  open descriptors, not a trace). Ending the session from inside produced one
+  Docker restart into the fallback again, and restarting the display container
+  left the session running. `docker compose up` left a running, unchanged
+  fallback browser alone and replaced a changed one with a container it did
+  not start. With healthy counters and no usable display, the GPU start failed
+  and held 10, 20 and 40 seconds, and with absent counters 10 and 20; when the
+  counters then stalled, the next start was the fallback and the count was
+  gone. With the fallback off, no X server or Chromium existed, the holds were
+  10 and 20 seconds and a stop during the hold took effect at once. In one
+  phase the display container was itself restarting when Docker restarted the
+  browser, and Docker left the browser stopped: the last row of the table.
+  The decode image started its own Chromium package in the fallback the same
+  way.
+- Not shown anywhere: a real stalled device under this change, Chromium's
+  software rendering speed on a Pi, either launcher in a fallback on a Pi, and
+  the order in which Docker starts the pair after a reboot or daemon restart.
 
 ## Optional Pi 4 hardware video regions
 

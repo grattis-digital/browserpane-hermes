@@ -11,6 +11,20 @@ is unchanged.
   in a loop, and a running display closes after two consecutive observations.
   The verdict and the parked start were checked on one Raspberry Pi 4 in that
   state; see `docs/GPU_LIVE_TEST.md`.
+- Browser: on such a device the GPU-configured browser container no longer
+  restarts in a loop. It runs the same check before it starts anything and
+  then starts the CPU pipeline on the same profile, on a dummy display of its
+  own (number 98, patch `0041`), logging `BPANE_GPU_FALLBACK
+  reason=device-stalled rendering=software`. The session is healthy and named
+  as a fallback by `/healthz`, the health log and `doctor.js`, and
+  `check-gpu.js` fails with `GPU_FALLBACK_ACTIVE`. The next container start on
+  a working device is a GPU start again. `BPANE_GPU_STALL_FALLBACK=0` (default
+  `1`) starts nothing instead; both pilots set it. A GPU-configured start that
+  does not become ready for any reason now holds 10 seconds, doubling up to
+  five minutes, before the container exits (`BPANE_GPU_START_BACKOFF`). The
+  GPU browser image carries the checker, so rebuild the base, GPU and decode
+  browser images together. Checked with unit tests and, with synthetic kernel
+  counters, in containers without a GPU; not run on V3D hardware.
 - Vulkan worker: a frame equal to the acknowledged one is no longer sent as an
   empty batch that the next change had to wait behind; the worker logs
   per-interval timing spans; shader loops whose length comes from GPU memory

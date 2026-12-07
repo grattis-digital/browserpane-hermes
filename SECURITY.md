@@ -112,4 +112,8 @@ the private X11 volume, without new network listeners or privileges. Deploy its
 browser/display health changes together; see [recovery limits](docs/GPU_LIVE_TEST.md#capture-failure-recovery).
 The display additionally reads the driver's world-readable device-wide job
 counters in sysfs to avoid opening a GPU that stopped completing work; it adds
-no device, privilege or listener. See [stalled device](docs/SECURITY.md).
+no device, privilege or listener. The GPU-configured browser container reads
+the same counters and, on such a device, runs the CPU pipeline with an X server
+of its own whose Unix socket lies in the X11 volume the pair already shares.
+No network listener, credential, mount, device or privilege changes. See
+[stalled device](docs/SECURITY.md).

@@ -69,6 +69,12 @@ Prepare a private JSON file locally and remotely, using your own values:
 }
 ```
 
+The browser is created with `BPANE_GPU_STALL_FALLBACK=0`: on a GPU device that
+stopped completing jobs it starts nothing, and the run fails instead of
+measuring [software rendering](../../docs/GPU_LIVE_TEST.md#software-fallback-of-the-browser)
+under a GPU label. A `gpu-tail` run also stops if its browser carries the
+fallback marker.
+
 The example addresses are documentation-only. For the matched GPU configuration,
 use `"mode": "gpu-tail"`, another config filename, and **the same browser image**.
 Run one pilot at a time, alternating CPU/GPU with repeat runs and cooling/load

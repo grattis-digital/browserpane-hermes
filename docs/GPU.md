@@ -22,6 +22,17 @@ discovery, paired builds, enablement, validation, video options and rollback.
   inherited by Chromium only, never the host/gateway/display processes.
   Readiness rejects software fallback, missing rasterization/compositing,
   GPU-process crashes and an unresponsive capture worker.
+- `BPANE_GPU_STALL_FALLBACK` (browser service, default `1`): when the kernel's
+  counters show that the GPU device stopped completing jobs, the browser
+  container starts the CPU pipeline of `compose.yaml` instead, on the same
+  profile, and logs `BPANE_GPU_FALLBACK reason=device-stalled
+  rendering=software`. `0` starts nothing against such a device and is what
+  measurements use. Nothing else selects the fallback, and any other value stops
+  the container with status 64. A fallback session is healthy, but it is not a
+  GPU session: `check-gpu.js` fails with `GPU_FALLBACK_ACTIVE`, and `/healthz`
+  and `doctor.js` name it. The next container start on a working device is a
+  GPU start again. See
+  [software fallback](GPU_LIVE_TEST.md#software-fallback-of-the-browser).
 - `BPANE_GPU_REFRESH_HZ` (display service, default `60`) is a lab setting: a
   whole rate from 10 to 59 that the display advertises to Chromium instead of
   60. See [frame production](GPU_LIVE_TEST.md#frame-production-and-the-advertised-refresh).

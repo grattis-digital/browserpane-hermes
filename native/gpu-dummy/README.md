@@ -143,6 +143,11 @@ a job queue that stopped completing work (`clients/src/gpu_stats.rs`, with the
 verdict as a pure function over parsed readings). The live display's start
 script uses it to stay parked on such a device; see
 [stalled device](../../docs/GPU_LIVE_TEST.md#stalled-gpu-device).
+`Dockerfile.gpu` compiles the same three source files with plain `rustc`, runs
+their unit tests and installs the binary in the GPU browser image, which uses it
+to start in software rendering on such a device. The check and `gpu_stats.rs`
+therefore use the standard library only; keep it that way, or that build needs
+Cargo and this crate's X11 dependencies.
 
 From the repository root:
 

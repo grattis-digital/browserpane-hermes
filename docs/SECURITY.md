@@ -23,6 +23,34 @@ privilege, listener or mount is added. The counters describe every client of
 the shared GPU, so the display learns that other workloads exist, not what they
 draw. See [stalled device](GPU_LIVE_TEST.md#stalled-gpu-device).
 
+The browser container of the GPU layer makes the same read at every start, with
+a copy of the checker built into its image, and on a stalled device starts the
+CPU pipeline instead (`BPANE_GPU_STALL_FALLBACK`, on by default). What this
+changes, and what it does not:
+
+- No network listener, published port, credential, mount, device mapping,
+  group or capability is added or removed. The Compose files differ by one
+  environment variable.
+- In a fallback session the browser container runs a dummy X server of its own,
+  as the CPU service does. Its Unix socket, number 98, lies in the X11 volume
+  the pair already shares, so the display container could connect to it, as
+  the browser can connect to the display's. The two were already mutually
+  trusted X11 peers; the parked display starts no X client. The fallback
+  session opens neither GPU node, although both stay mapped.
+- The fallback is slower software rendering of the same pages with the same
+  profile, sandbox, seccomp profile and policies. It is not a reduced-trust or
+  increased-trust mode.
+- Nothing but the kernel's counters selects it: there is no setting, file or
+  request that forces a GPU-configured container into software rendering. A
+  process that can already write kernel state or replace files inside the
+  container is beyond this boundary anyway.
+- The session says what it is: a log token, the `/healthz` body, Docker's
+  health log and `doctor.js`. The health body is also served below the viewer's
+  base path, to the clients that can already control the browser; it now tells
+  them that rendering fell back, and nothing about pages, users or the host.
+- A count of failed GPU starts is kept in a file in the browser container's
+  writable layer. It holds one small number.
+
 The optional `compose.gpu-video.yaml` extends the trusted display service's
 kernel-driver surface with one explicitly selected `bcm2835-codec-encode` node.
 Do not map all `/dev/video*`, DMA heaps or `/dev` wholesale. The service remains

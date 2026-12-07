@@ -128,6 +128,17 @@ test window, a fresh labelled profile, a single Pi Chromium and rollback to the
 exact original containers. Do not start a competing browser beside live use.
 Never benchmark the persistent profile or use its logins in a synthetic test.
 
+On a GPU device that stopped completing jobs the browser container starts in
+[software rendering](GPU_LIVE_TEST.md#software-fallback-of-the-browser). In this
+image that session runs the same pinned Raspberry Pi Chromium package with the
+launcher options `--no-gl-override --enable-remote-extensions`, without the
+decoder, its device checks and its feature switch. That session was started
+once in a container on a development machine with neither a GPU nor a decoder:
+the pinned package ran with the software flags, its GPU process had GL
+disabled and no process held a device node open. It has not run on a Pi.
+Include it in the qualification below, or set `BPANE_GPU_STALL_FALLBACK=0`
+until it is.
+
 ## Acceptance gates, not just an image build
 
 1. Default-off, wrapper, Compose, package hash and readiness tests pass locally.
