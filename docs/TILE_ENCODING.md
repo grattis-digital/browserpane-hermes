@@ -139,6 +139,60 @@ In CPU mode compare three settings: the bundle's
 both on a fast wired link and on a constrained one; the expected outcome
 differs between them.
 
+### First hardware comparison
+
+One Raspberry Pi 4 on a wired LAN, the viewer a fast laptop, 1920×1080, the
+render pilot's heavy and page workloads with its `tileCodec` and `tileGroup`
+options, a fresh profile per run. Two runs per setting unless stated; one
+device and one link, so these are observations, not a general result. A
+constrained link was not measured.
+
+CPU mode, delivered tile batches per second (higher is better):
+
+| Setting | layers | canvas | repaint | scroll | photo gallery scroll |
+| --- | --- | --- | --- | --- | --- |
+| `zstd` tiles (bundle default), three runs | 9.8–11.5 | 4.4–7.6 | 3.3–6.3 | 12.5–16.1 | 12.1–13.1 |
+| `qoi` with groups | 11.3, 11.7 | 11.2, 11.2 | 7.0, 7.6 | 16.8, 17.5 | 16.3, 16.4 |
+
+- Bytes per batch with QOI and groups were 0.70–0.84 of the zstd tiles' on
+  layers, canvas and scroll and about equal on repaint. The page of 36
+  pictures took 1559 KiB instead of 2204 KiB the first time and 66 KiB instead
+  of 91 KiB on a repeat.
+- Time from key press to the readable page was the same: 0.73 s against
+  0.74–0.91 s the first time, 0.45–0.52 s against 0.46–0.62 s on a repeat.
+  So was key press to a small change (p50 42–44 ms against 40–48 ms).
+- Plain `qoi` without groups did not finish either of its two runs: the viewer
+  was reconnected during or right after the canvas workload, in which the one
+  completed pass delivered 10.9 batches per second at about 17 MiB/s. The
+  cause was not examined. It fits a viewer queue that fills, which CPU mode
+  has no acknowledgement to prevent.
+
+GPU mode (paced, window two, tile history on), without and with groups:
+
+| | layers | canvas | repaint | scroll | photo gallery scroll |
+| --- | --- | --- | --- | --- | --- |
+| Batches/s without | 16.1, 15.9 | 7.8, 8.0 | 7.0, 6.9 | 15.2, 16.2 | 16.4, 14.8 |
+| Batches/s with groups | 17.0, 16.7 | 7.6, 7.7 | 7.2, 7.2 | 16.6, 15.8 | 11.8, 11.7 |
+| KiB/s without | 8599, 8487 | 12274, 12469 | 14008, 13857 | 8371, 7944 | 11042, 11644 |
+| KiB/s with groups | 4773, 4681 | 5996, 5983 | 7596, 7594 | 3542, 3613 | 8026, 5595 |
+
+- Bytes per batch fell to 0.39–0.53 on the four synthetic workloads at an
+  unchanged update rate. The first show of the picture page took 1436 and
+  1540 KiB instead of 2431 KiB; the time to show it did not change.
+- The photo gallery lost about a quarter of its update rate with groups, and
+  one of the two runs took 1.03 s instead of 0.55–0.60 s to present the
+  gallery. Photographs gain least from the entropy stage and pay its time on
+  the host and in the viewer's JavaScript decoder. A group that skips itself
+  when a sample of its run does not compress is the obvious refinement; it
+  is not built.
+
+What this supports: in CPU mode, QOI with groups was at least as fast as the
+bundle's zstd tiles in every cell and clearly faster on full-canvas change,
+with fewer bytes. In GPU mode groups halve the bytes of text-like change on
+a link that did not need it and cost update rate on photographs, so there
+they remain a setting for a constrained link, which is still unmeasured.
+The default is unchanged.
+
 ## The study
 
 `scripts/tile-codec-lab` (not shipped; see its README) cuts screenshots into

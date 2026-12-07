@@ -387,6 +387,35 @@ interval should matter as well is open. A trace on the device would show it:
    refused as too close point to late BeginFrames. Long swaps point to the
    GPU thread.
 
+Step 1 was run on one Pi 4 with the GPU kept powered (`power/control` `on`,
+see "Stalled GPU device"), which the earlier slow runs did not have. Time to
+generate the 36 pictures, fresh profile each, 1920×1080:
+
+| Pacing | Advertised refresh | Window | Runs | Generation |
+| --- | --- | --- | --- | --- |
+| `paced` | 60 | 1 | 3 | 4.2–4.3 s |
+| `paced` | 60 | 2 | 1 | 3.9 s |
+| `paced` | `auto` (30 here) | 2 | 4 | 3.6–3.9 s |
+| `paced` | 30, the build before | 2 | 2 | 4.3 s and 44.2 s |
+| `vsync` | 60 | 1 | 2 | not finished after 60 s, both |
+| CPU mode | — | — | 5 | 4.4–5.1 s |
+
+- The stall is intermittent, not a property of 60 Hz: paced runs at 60 Hz
+  were fast four times out of four here, and one of two runs at 30 Hz was
+  slow. A lower advertised refresh is therefore not a reliable remedy.
+- 44.2 s is 36 times 1.2 s, the idle-task start timeout once per picture
+  again.
+- `vsync` without the driver's gate stalled both times, so the gate is not
+  needed for the stall. In that mode Chromium also produced 17–59 frames per
+  second in the heavy workloads of which the viewer received 3–8.
+- Whether keeping the GPU powered changed the paced case is not shown: the
+  build and the boot differed as well.
+
+Step 3 is still open; `vsync` at 60 Hz is the case to trace, since it
+reproduced twice. A page that waits on `requestIdleCallback` would be
+affected in the same way as `toBlob`, which makes this worth a direct probe
+of idle callbacks per second in the pilot.
+
 ## Keeping the GPU awake between inputs
 
 The Pi's V3D device uses runtime power management: the kernel suspends it a

@@ -36,6 +36,16 @@ Absolute numbers below are local and are not Pi predictions.
 | 5 | The image's system font cache was stale for one font directory, so every new container rescanned it at its first font lookup. | First `fc-list` in a new container: 45 ms before, 4 ms after. | Fixed in the image. |
 | 6 | Upstream's start script sleeps a fixed 2.6 s before launching Chromium (display, window manager, audio) and 5 s after it. | Container start to Chromium 2.78–2.89 s; Chromium to DevTools 0.17–0.24 s; container start to healthy 8.29–8.49 s (n=4). | Upstream-patch candidate (readiness polling); not changed here. |
 
+On one Pi 4 with a restored multi-tab session in GPU mode, the attach did
+not finish within the 60 seconds on two consecutive starts and did on the
+third. With the earlier 10 seconds it had failed once and succeeded on the
+next start on two occasions. The attach there does not merely run slowly;
+something keeps it waiting until Chromium is started again, and the longer
+budget lengthened that outage from about one minute to about three. What
+it waits for is open: the next step is to log the number and kind of
+targets (no addresses) when an attach times out, and to retry the attach
+inside the running container before ending it.
+
 The engine needs page visibility for its own work: Playwright's actionability
 checks wait for animation frames, which a hidden tab does not produce. A change
 would limit focus emulation to the tabs the engine acts on (Playwright's

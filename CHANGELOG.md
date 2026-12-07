@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — first hardware comparison of the performance hunt
+
+No runtime change; `scripts/render-pilot` gains `tileCodec` and `tileGroup`.
+
+- One Raspberry Pi 4, wired LAN, 1920×1080: in CPU mode `BPANE_TILE_CODEC=qoi`
+  with `BPANE_TILE_GROUP=zstd` delivered as many or more batches per second
+  than the bundle's zstd tiles in every workload (canvas 11.2 against
+  4.4–7.6) with fewer bytes; plain `qoi` reconnected the viewer in both of
+  its runs. In GPU mode groups roughly halved the bytes of the synthetic
+  workloads and cost about a quarter of the update rate on a photo gallery.
+  Defaults are unchanged; see `docs/TILE_ENCODING.md`.
+- Patches 0042–0044 on that device: update rates unchanged, key press to
+  pixel 1.6–6.4 ms lower at the median in GPU mode with a fast laptop as the
+  viewer; see `docs/OPTIMIZATIONS.md`.
+- The idle-work stall under pacing is intermittent and also occurred at
+  30 Hz; `vsync` without the gate reproduced it twice. See "Idle work under
+  pacing" in `docs/GPU_LIVE_TEST.md`.
+- A restored multi-tab session exceeded the 60-second attach budget on two
+  consecutive starts; see `docs/BROWSER_TUNING.md`.
+
 ## Unreleased — remoting architecture study
 
 No runtime change.

@@ -205,6 +205,19 @@ the viewer devices actually used. The reductions above depend on the viewer
 device's CPU and GPU and on the link's arrival time, not on the Pi; an
 integrated mobile GPU may gain more or less from the atlas than this laptop.
 
+A first comparison on one Raspberry Pi 4 over a wired LAN, with a fast laptop
+as the viewer, used the images built before and after patches 0042–0048 with
+identical settings (the newer build also carries the gateway patches, all
+off). In GPU mode at 1920×1080 (two pairs) and 1280×720 (one pair) the
+delivered batches per second stayed within the run-to-run spread
+(1920×1080: layers 15.8, 16.0 against 16.1, 15.9; scroll 12.9, 15.4 against
+15.2, 16.2). The median time from a key press to its readable viewer pixel
+was lower with the newer build in all twelve phase pairs, by 1.6–6.4 ms
+(for example 63.1 and 57.0 ms against 58.3 and 53.7 ms for a small change at
+1920×1080). One CPU-mode pair showed no difference. On this viewer the
+acknowledgement was therefore not what limited the Pi's update rate; a slow
+viewer device was not measured.
+
 ## Viewer link under delay and loss (patches 0045–0046)
 
 The real complaint is a remote viewer: tens of milliseconds of delay, limited
