@@ -11,13 +11,13 @@ type SyntheticRealm = { localStorage: object; navigator: object;
   document: { createElement?: (tag: string) => { canPlayType(codec: string): unknown } } };
 
 const query = (...args: string[]) => execFileSync('dpkg-query', args, { encoding: 'utf8' }).trim();
-const version = '1:152.0.7977.82-1~deb12u1+rpt1';
+const version = '1:156.0.8078.129-1~deb12u1+rpt1';
 for (const name of ['chromium', 'chromium-common', 'chromium-sandbox']) {
   assert.equal(query('-W', '-f=${Version}', name), version);
   assert.equal(query('-W', '-f=${Architecture}', name), 'arm64');
 }
 assert.equal(query('-W', '-f=${Version}', 'zenoty'), '0.2');
-assert.match(execFileSync('/usr/lib/chromium/chromium', ['--version'], { encoding: 'utf8' }), /152\.0\.7977\.82/);
+assert.match(execFileSync('/usr/lib/chromium/chromium', ['--version'], { encoding: 'utf8' }), /156\.0\.8078\.129/);
 const libraries = execFileSync('ldd', ['/usr/lib/chromium/chromium'], { encoding: 'utf8' });
 assert(!libraries.includes('not found'), 'Chromium shared-library dependencies must resolve');
 

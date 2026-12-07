@@ -74,7 +74,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     IFS=: read -r decode_major decode_minor < <(stat -Lc '%t:%T' /dev/video10)
     test "$(cat "/sys/dev/char/$((16#$decode_major)):$((16#$decode_minor))/name")" = bcm2835-codec-decode
     # Read-only startup identity check. Fail closed on a stale/non-Pi image.
-    test "$(dpkg-query -W -f='${Version}' chromium)" = '1:152.0.7977.82-1~deb12u1+rpt1'
+    test "$(dpkg-query -W -f='${Version}' chromium)" = '1:156.0.8078.129-1~deb12u1+rpt1'
   fi
   # Prevent the upstream restart loop reopening the profile during graceful shutdown.
   while [ -f /tmp/bpane/shutdown ]; do sleep 1; done

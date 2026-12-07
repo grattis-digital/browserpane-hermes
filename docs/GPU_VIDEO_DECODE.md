@@ -21,8 +21,10 @@ video engines are distinct from its programmable V3D GPU.
 ## What this adds
 
 - `Dockerfile.gpu-decode` extends a current paired GPU-tail browser image with
-  Raspberry Pi's prebuilt **Bookworm arm64 Chromium 152.0.7977.82** packages.
-  Their small `zenoty` dialog dependency is pinned as well.
+  Raspberry Pi's prebuilt **Bookworm arm64 Chromium 156.0.8078.129** packages,
+  the same Chromium release as Debian's package in the base image. Their small
+  `zenoty` dialog dependency is pinned as well. The build fails unless the pinned
+  package is the base image's release (see [one profile](#one-profile-for-both-images)).
   It neither builds Chromium nor upgrades the host or changes Mesa deliberately.
 - `compose.gpu-decode.yaml` gives only Chromium one explicitly selected
   `bcm2835-codec-decode` device. The outgoing encoder stays in the display
@@ -55,6 +57,37 @@ current Linux path is stateful V4L2, and the package excludes unsupported
 stateless devices from its advertised codecs. Codec availability can constrain
 site quality choices (including YouTube's higher-resolution formats).
 
+## One profile for both images
+
+The persistent profile belongs to whichever Chromium opened it last. Chromium
+migrates profile databases forward and does not open them with an older
+release, so switching between the default image and an older decode image would
+be a downgrade that can lose or corrupt profile state. The decode image therefore
+pins Raspberry Pi's rebuild of the **same release** the base image installed
+from Debian: the build records the base image's Chromium version before it
+installs the pinned packages and fails unless the two differ only by Raspberry
+Pi's `+rptN` suffix (and epoch). A base image built after a Debian security update
+stops the decode build until the pins follow; never bypass that check.
+
+Why not the Debian package that is already in the image? Debian's arm64 build
+does compile Chromium's V4L2 decoder (`use_v4l2_codec=true` in its build rules),
+but it lacks Raspberry Pi's packaging patches: the GPU sandbox does not admit
+the decoder devices, Linux hardware decoding is off by default, stateless codecs
+are advertised that the Pi's stateful decoder cannot handle, and the stateful
+decoder's instance limit, end-of-stream polling and X11 BGRX import fixes are
+missing. A command-line switch can enable the decode features, but the sandbox
+and decoder fixes need a rebuild with those patches, which is what Raspberry
+Pi's package is. Security updates arrive as a new Debian release and then a
+matching Raspberry Pi rebuild; update the version, the package digests, the
+wrapper identity check and the packaging commit together and requalify.
+
+The Raspberry Pi patch set changed between the 152 build this candidate was
+first qualified with and the 156 build: the X11 BGRX import is now the upstream
+change backported, a stateful end-of-stream polling fix was added and the
+capture-format patch was dropped. The `AcceleratedVideoDecodeLinuxZeroCopyGL`
+workaround above was found with 152; repeat every gate below with 156 before
+relying on either path.
+
 ## Build and configure — do not roll out before qualification
 
 Build the current paired application as described in [GPU live tests](GPU_LIVE_TEST.md).
@@ -81,7 +114,7 @@ A hardware-free package smoke check can run locally or on an arm64 CI runner:
 docker run --rm -i --label io.browserpane.test=decode-package-check \
   --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   --pids-limit 32 --memory 192m --entrypoint node \
-  browserpane-hermes-browser:gpu-decode-candidate --input-type=module \
+  browserpane-hermes-browser:gpu-decode-candidate --input-type=module-typescript \
   < scripts/check-gpu-decode-package.ts
 ```
 
@@ -165,7 +198,8 @@ until it is.
 Outgoing video cadence is independent of tile ACKs in the paired GPU worker;
 source-decoder qualification alone still does not establish viewer FPS.
 
-An isolated Pi 4 diagnostic with one disposable tab selected `V4L2VideoDecoder`
+An isolated Pi 4 diagnostic with one disposable tab and the earlier 152 package
+selected `V4L2VideoDecoder`
 and `kIsPlatformVideoDecoder=true` for a synthetic 1280×720 H.264 clip. The
 default NV12 path failed after a few frames with a SharedImage import error;
 the alternative output path sustained playback without that failure. This is
@@ -177,16 +211,21 @@ on the exact image and paired display stack before deployment.
 
 - [Pi 4 specifications](https://www.raspberrypi.com/products/raspberry-pi-4-model-b/specifications/).
 - [Chromium's GL zero-copy feature rationale](https://chromium.googlesource.com/chromium/src/+/fb42a91ffae45f6a7c1639ebf0f1622b7c346d1d)
-  and [Linux decoder format selection](https://github.com/chromium/chromium/blob/152.0.7977.82/media/mojo/services/gpu_mojo_media_client_linux.cc).
-- [Pi Chromium packaging](https://github.com/RPi-Distro/chromium/tree/4d53fbc65790635e85719396282493ba55c5c511),
-  Bookworm version `1:152.0.7977.82-1~deb12u1+rpt1`. SHA256 pins are from the
-  [official arm64 package index](https://archive.raspberrypi.com/debian/dists/bookworm/main/binary-arm64/Packages.gz),
+  and [Linux decoder format selection](https://github.com/chromium/chromium/blob/156.0.8078.129/media/mojo/services/gpu_mojo_media_client_linux.cc).
+- [Pi Chromium packaging](https://github.com/RPi-Distro/chromium/tree/492bdfd086b09665d0e5d35dc094daf352543b56),
+  Bookworm version `1:156.0.8078.129-1~deb12u1+rpt1`. SHA256 pins are from the
+  [official arm64 package index](https://archive.raspberrypi.com/debian/dists/bookworm/main/binary-arm64/Packages.gz)
+  (whose own digest is listed in the signed `InRelease`),
   verified against downloaded artifacts during build; the base's Debian apt
   configuration verifies dependency packages. No unverified apt source is added.
-- That package includes stateful capture-format selection, bounded decoder
-  instances, sandbox broker/GBM access, opaque BGRX X11 import and stateless-codec
-  advertisement fixes. See its `debian/patches/rpi/` and `debian/patches/series`.
-  We consume these maintained fixes rather than claiming them as our code.
+- That package includes the decoder-device sandbox allowance, Linux hardware
+  decoding enabled by default, bounded and correctly counted decoder instances,
+  stateful end-of-stream polling, X11 BGRX native-pixmap binding and
+  stateless-codec advertisement fixes. See its `debian/patches/rpi/` and
+  `debian/patches/series`. We consume these maintained fixes rather than
+  claiming them as our code. Debian's own build rules
+  ([`debian/rules`](https://salsa.debian.org/chromium-team/chromium/-/blob/bookworm/debian/rules))
+  enable `use_v4l2_codec` for arm64 but carry none of these patches.
 - [h264ify source and MIT license](https://github.com/erkserkserks/h264ify/tree/f894cef9d704dfb5fcf3aecddc25d734c3934af2).
   Commit and archive digest are fixed in the Dockerfile. It modifies YouTube
   page codec APIs, has `scripting`/`storage` permissions and site-scoped access

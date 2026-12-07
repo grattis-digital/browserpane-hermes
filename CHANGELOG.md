@@ -74,6 +74,11 @@ Configuration, packaging and start-up of the browser itself.
   Playwright waits for every open page, and a restarted browser restores and
   loads its tabs at the same time; a slower attach ended the container, which
   then restored the same tabs again.
+- GPU decode candidate: Raspberry Pi's Chromium 156.0.8078.129 replaces 152, the
+  same release as Debian's package in the base image, and the build fails unless
+  the two are the same release, so the persistent profile can move between the
+  default and the decode image in both directions. Raspberry Pi's V4L2 patches
+  changed with that release; the hardware gates must be repeated before use.
 
 ## Unreleased — GPU mode stability and performance lab
 
