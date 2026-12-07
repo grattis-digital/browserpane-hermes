@@ -32,8 +32,8 @@ discovery, paired builds, enablement, validation, video options and rollback.
   [present pacing](GPU_LIVE_TEST.md#present-pacing-by-the-capture-worker).
 - `BPANE_GPU_TAIL_VARIANT` (display service, default `lean`) selects the
   capture worker's stage list; `base` is the original one, `split` a lab mix
-  and `dense` a candidate for frames in which most tiles change, not yet timed
-  on hardware. Every list emits the same bytes; an unknown name stops the worker. See
+  and `dense` a shorter path for frames in which most tiles change. Every list
+  emits the same bytes; an unknown name stops the worker. See
   the [worker's notes](../native/vulkan-lease/README.md#tail-variants).
 - `BPANE_GPU_KEEP_WARM_MS` (display service, default `0`) is a lab setting:
   for that many milliseconds after a captured frame, at most 60000, the
@@ -41,10 +41,14 @@ discovery, paired builds, enablement, validation, video options and rollback.
   [keeping the GPU awake](GPU_LIVE_TEST.md#keeping-the-gpu-awake-between-inputs).
 - `BPANE_GPU_ACK_WINDOW` (display service, default `1`) is a lab setting: `2`
   lets the capture worker encode and send one tile batch while the previous
-  one is unacknowledged. It needs the viewer of the same build, has no effect
-  at 1920×1080 or while a video region is active, and any other value stops
-  the worker. See the
+  one is unacknowledged. It needs the viewer and gateway of the same build,
+  has no effect while a video region is active, and any other value stops the
+  worker. See the
   [acknowledgement window](GPU_LIVE_TEST.md#acknowledgement-window).
+- `BPANE_GPU_VIDEO_TILE_SPACING_MS` (display service, default `16`) is a lab
+  setting: the least time between two tile captures while a hardware video
+  region is steady, 16 to 1000 milliseconds. See
+  [tiles beside a video](GPU_LIVE_TEST.md#tiles-beside-a-video-region).
 - Only `dummy` and `gpu-dummy` are accepted X11 backends; both use the exact
   sole-output `DUMMY0` resize contract. GPU mode requires `gpu-dummy`.
 

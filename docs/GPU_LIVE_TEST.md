@@ -453,6 +453,32 @@ briefly busy renderer from an explicit region exit. Canvas/WebGL animations
 remain lossless tiles. Crops use even pixel edges for 4:2:0, independent of the
 64-pixel tile grid; uncovered edge pixels remain lossless.
 
+### Tiles beside a video region
+
+While a region is active the tile worker keeps capturing the rest of the page
+as before, as often as acknowledgements allow. On a page that animates around
+its player that is one GPU compare-and-encode pass per frame for a few
+kilobytes, on the same GPU queue Chromium composites the video on.
+`BPANE_GPU_VIDEO_TILE_SPACING_MS` on the display service is an opt-in lab
+setting for that case: the least time between two tile captures while a video
+region is steady, a whole number from 16 to 1000. The default, 16, is the
+ordinary spacing and changes nothing; any other value stops the worker.
+
+Steady means the region is active, its hint is fresh and the encoder has not
+failed. A new or moved hint, an expired one and an encoder failure are
+captured at the ordinary spacing, so entering, moving and repairing a region
+are not delayed. What is delayed, by at most the configured time, is every
+change outside the region while it plays: a typed character, a hover, a
+scroll of the page below the player. With the setting on the worker logs
+`GPU tail: N ms between tile captures beside a steady video region (lab
+setting)` at start.
+
+Evidence: the rule and the accepted values are unit-tested. On one Raspberry
+Pi 4 without the setting, playing a web video in a real session, the tile
+worker sent about 19 batches of about 28 KB per second beside the region
+while Chromium presented 12 to 21 frames per second on a fully loaded CPU;
+the setting has not been measured.
+
 An independent video thread leases its own immutable GPU snapshot, crops and converts RGB to limited-range
 BT.709 NV12 directly into a DMA-BUF exported by the V4L2 encoder. The raw buffer is
 never CPU-mapped. Explicit Vulkan completion/foreign ownership transfer precedes

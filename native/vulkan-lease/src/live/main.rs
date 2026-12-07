@@ -21,6 +21,8 @@ use crate::{require, require_some};
 
 /// Minimum spacing between captures.
 const CAPTURE_SPACING_MS: f64 = 16.0;
+/// Longest spacing between tile captures while a video region is steady.
+const VIDEO_SPACING_MAX_MS: u32 = 1000;
 /// A packet unacknowledged for this long parks the sender.
 const ACK_TIMEOUT_MS: f64 = 5000.0;
 /// Sleep while the video worker may read the shared X connection.
@@ -95,6 +97,45 @@ fn ack_window() -> usize {
     }
 }
 
+/// The spacing a `BPANE_GPU_VIDEO_TILE_SPACING_MS` value names: a plain whole
+/// number of milliseconds from the ordinary spacing up to one second. Unset
+/// is the ordinary spacing, which changes nothing.
+fn parse_video_spacing(value: Option<&str>) -> Option<f64> {
+    let Some(text) = value else {
+        return Some(CAPTURE_SPACING_MS);
+    };
+    let plain = !text.is_empty()
+        && text.len() <= 4
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && !text.starts_with('0');
+    let value = text.parse::<u32>().ok().filter(|_| plain)?;
+    let spacing = f64::from(value);
+    (spacing >= CAPTURE_SPACING_MS && value <= VIDEO_SPACING_MAX_MS).then_some(spacing)
+}
+
+/// The spacing named by `BPANE_GPU_VIDEO_TILE_SPACING_MS`. Anything but a
+/// supported number is a configuration error.
+fn video_spacing() -> f64 {
+    let value = std::env::var_os("BPANE_GPU_VIDEO_TILE_SPACING_MS");
+    let text = value.as_ref().map(|value| value.to_str().unwrap_or("?"));
+    require_some!(parse_video_spacing(text))
+}
+
+/// Minimum time between two tile captures.
+///
+/// While a hardware video region is steady the moving picture travels as
+/// video, and what is left for tiles is the page around it; `video_spacing_ms`
+/// then spaces those captures so that they leave the GPU to the producer and
+/// the video conversion. A region that failed, lost its hint or was replaced
+/// is not steady: its repair is captured at the ordinary spacing.
+fn capture_spacing_ms(video_steady: bool, video_spacing_ms: f64) -> f64 {
+    if video_steady {
+        video_spacing_ms
+    } else {
+        CAPTURE_SPACING_MS
+    }
+}
+
 /// Polls descriptors; an interrupted call counts as "nothing ready".
 fn poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> i32 {
     // SAFETY: `fds` is a live, writable slice of pollfds.
@@ -152,6 +193,7 @@ impl<'p> Live<'p> {
             video_height: 0,
             video_hint_at: 0.0,
             video_enabled,
+            video_spacing_ms: video_spacing(),
         }
     }
 
@@ -219,7 +261,11 @@ impl<'p> Live<'p> {
             eprintln!("GPU tail: ACK timeout; parked until refresh");
         }
         let idle = !self.parked && self.may_capture() && self.dirty;
-        let spacing_left = CAPTURE_SPACING_MS - (now - self.captured_at);
+        let video_steady = self.active_video.w != 0
+            && !video.failed
+            && now - self.video_hint_at <= HINT_LIFETIME_MS;
+        let spacing = capture_spacing_ms(video_steady, self.video_spacing_ms);
+        let spacing_left = spacing - (now - self.captured_at);
         if idle && spacing_left <= 0.0 {
             return self.capture().is_ok();
         }
@@ -256,6 +302,12 @@ pub fn live_main(pipeline: &mut Pipeline, heartbeat: Option<BorrowedFd<'_>>) -> 
     let mut warm = keep_warm();
     if warm.keep_ms() != 0.0 {
         eprintln!("GPU tail keep-warm: {} ms after a capture", warm.keep_ms());
+    }
+    if live.video_spacing_ms != CAPTURE_SPACING_MS {
+        eprintln!(
+            "GPU tail: {} ms between tile captures beside a steady video region (lab setting)",
+            live.video_spacing_ms
+        );
     }
     if live.flight.window() > 1 {
         eprintln!(

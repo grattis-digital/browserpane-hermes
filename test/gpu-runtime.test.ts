@@ -122,6 +122,16 @@ test('the capture worker stage list is a display-only setting that defaults to t
   // The worker refuses an unknown name instead of falling back.
   assert.match(readFileSync('native/vulkan-lease/src/live/main.rs', 'utf8'), /BPANE_GPU_TAIL_VARIANT/);
 });
+test('the tile spacing beside a video region is a display-only lab setting that defaults to the ordinary spacing', () => {
+  const [browser, display] = readFileSync('compose.gpu.yaml', 'utf8').split('\n  gpu-display:\n');
+  assert(browser !== undefined && display !== undefined, 'Expected a gpu-display service in the GPU layer');
+  assert.match(display, /BPANE_GPU_VIDEO_TILE_SPACING_MS: \$\{BPANE_GPU_VIDEO_TILE_SPACING_MS:-16\}/);
+  assert.doesNotMatch(browser, /BPANE_GPU_VIDEO_TILE_SPACING_MS/);
+  assert.doesNotMatch(readFileSync('compose.yaml', 'utf8'), /BPANE_GPU_VIDEO_TILE_SPACING_MS/);
+  const worker = readFileSync('native/vulkan-lease/src/live/main.rs', 'utf8');
+  assert.match(worker, /const CAPTURE_SPACING_MS: f64 = 16\.0;/);
+  assert.match(worker, /var_os\("BPANE_GPU_VIDEO_TILE_SPACING_MS"\)/);
+});
 test('the acknowledgement window is a display-only lab setting that defaults to one batch in flight', () => {
   const [browser, display] = readFileSync('compose.gpu.yaml', 'utf8').split('\n  gpu-display:\n');
   assert(browser !== undefined && display !== undefined, 'Expected a gpu-display service in the GPU layer');

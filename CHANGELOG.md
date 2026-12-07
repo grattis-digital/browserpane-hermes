@@ -91,6 +91,11 @@ is unchanged.
   The 16 MiB byte budget per viewer is unchanged. The software evidence run
   now drives the whole protocol at all three sizes. Not yet run on V3D at
   1920×1080.
+- Vulkan worker: `BPANE_GPU_VIDEO_TILE_SPACING_MS` on the display service (16
+  by default, which changes nothing; up to 1000) spaces the tile captures of
+  the page around a steady hardware video region, so that they leave the GPU
+  to Chromium and the video conversion. Entering, moving and repairing a
+  region are not delayed. Unit-tested; its effect is not yet measured.
 - Optional `vulkan-v3dv-statistics` build target: the instruction and thread
   counts Mesa's V3D compiler reports for the tail programs, on Mesa's no-op
   DRM shim. Compile statistics without hardware, not timings.

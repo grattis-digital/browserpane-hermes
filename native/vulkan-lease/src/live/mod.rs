@@ -113,4 +113,6 @@ pub(crate) struct Live<'p> {
     video_height: u32,
     video_hint_at: f64,
     video_enabled: bool,
+    /// Spacing between tile captures while a video region is steady.
+    video_spacing_ms: f64,
 }
