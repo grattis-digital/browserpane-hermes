@@ -338,6 +338,55 @@ paced. The mechanism is not established. Until it is, pair pacing with a
 second (`BPANE_GPU_REFRESH_HZ=auto` does that by frame size), and treat
 pacing as unsuitable for a default.
 
+What reading the sources (Chromium 156, ANGLE's GLES-on-EGL backend, Mesa
+25.0's DRI3 loader and this driver) rules out:
+
+- Chromium itself runs the same way paced and unpaced except for the GL swap
+  interval. `--disable-gpu-vsync` reaches only `SkiaOutputDeviceGL`, which
+  then calls `eglSwapInterval(0)`; both runs use a `DelayBasedBeginFrameSource`
+  at the XRandR interval. Only `--disable-frame-rate-limit` selects the
+  back-to-back source.
+- Neither the swap acknowledgement nor presentation feedback waits for a
+  Present event. The swap is synchronous and the feedback comes from a GL
+  fence or GPU timer (`GLSurfacePresentationHelper`). ANGLE's GLES-on-EGL
+  backend exposes no sync control, so Chromium never reads the driver's
+  UST/MSC.
+- Mesa blocks the GPU thread only when both back buffers are busy
+  (`dri3_find_back`), that is, when two presents are queued. A static screen
+  makes about one a second.
+- The driver delivers such sparse presents at once. The simulator test
+  `sparse_presents_are_delivered_at_once_paced_and_by_the_next_tick_unpaced`
+  reproduces the device's counters (every delivery pulled in, none held), and
+  no present in it waits longer than the server timer's millisecond.
+
+What fits: each encode taking a second or more matches `toBlob`'s idle-task
+start timeout (`kIdleTaskStartTimeoutDelayMs`, 1000 ms on desktop). That
+suggests the renderer got no idle period for a second at a time. Blink starts
+a short one after a commit only while the current time is still before the
+BeginFrame's `frame_time + interval`, or when cc reports that no main frame is
+expected (`ProxyMain::MaybeIdleMainThread`). A 16.7 ms interval under
+1920×1080 load leaves far less room for either than 33 ms does. Why the swap
+interval should matter as well is open. A trace on the device would show it:
+
+1. On a fresh profile at 1920×1080, run the page workload's `p` step four
+   times: `presentPacing` `paced`, `vsync` and `off` at `refreshHz` 60, then
+   `paced` with `refreshHz` `auto`. Record the page's `generateMs` and the
+   display's `BPANE_PRESENT_PACING_STATS` lines.
+2. If `vsync` is as slow as `paced`, the swap interval is the cause and the
+   driver's gate is not. If `vsync` is as fast as `off`, the gate is involved
+   even though the counters show no hold. If the `auto` run is not near the
+   `off` run, the size rule does not mitigate it.
+3. Repeat the slowest case with a trace that adds
+   `disabled-by-default-renderer.scheduler` to the pilot's categories. Count
+   `StartIdlePeriod`, `NotStartingIdlePeriodBecauseDeadlineIsTooClose` and
+   `EnableLongIdlePeriod` on the renderer's main thread. Next to them, count
+   `ProxyMain::BeginMainFrameNotExpectedSoon` and `…NotExpectedUntil` (cc),
+   `Swap throttled` (viz), and the duration of
+   `NativeViewGLSurfaceEGL:RealSwapBuffers` (gpu). No idle periods with
+   `NotExpectedSoon` absent points to cc keeping BeginFrames. Idle periods
+   refused as too close point to late BeginFrames. Long swaps point to the
+   GPU thread.
+
 ## Keeping the GPU awake between inputs
 
 The Pi's V3D device uses runtime power management: the kernel suspends it a

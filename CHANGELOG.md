@@ -32,6 +32,10 @@ is unchanged.
   every size. The render pilot accepts it as `refreshHz: "auto"`. Checked with
   unit tests and in a real Xorg on the software fixture; not run on V3D
   hardware. Rebuild the display image to use it.
+- Docs: `docs/GPU_LIVE_TEST.md` now lists what the Chromium, ANGLE and Mesa
+  sources rule out as the cause of that starvation, and the device experiment
+  that would decide the rest. A new pacing-simulator test shows that the
+  display delivers sparse presents at once and holds none.
 - Vulkan worker: a frame equal to the acknowledged one is no longer sent as an
   empty batch that the next change had to wait behind; the worker logs
   per-interval timing spans; shader loops whose length comes from GPU memory

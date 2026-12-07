@@ -14,9 +14,16 @@ struct Sim {
     clock: PresentClock,
     pacer: Option<Pacer>,
     now: u64,
-    /// Presents queued in the server; each keeps one back buffer busy.
-    queued: Vec<u64>,
+    /// Presents queued in the server, with when each was queued; each keeps
+    /// one back buffer busy.
+    queued: Vec<(u64, u64)>,
     next_begin: u64,
+    /// The producer begins a frame this often.
+    producer_period: u64,
+    /// Begins skipped because every back buffer was busy.
+    blocked: u64,
+    /// Longest time from a present's queueing to its delivery.
+    slowest: u64,
     /// When the driver's timer fires next, if it is armed.
     wake: Option<u64>,
     /// The consumer acquires this often, and only a frame it has not seen.
@@ -36,6 +43,9 @@ impl Sim {
             now: 0,
             queued: Vec::new(),
             next_begin: 3_000,
+            producer_period: PERIOD,
+            blocked: 0,
+            slowest: 0,
             wake: None,
             consumer_period,
             next_capture: 0,
@@ -53,14 +63,16 @@ impl Sim {
         self.wake = (delay != 0).then(|| self.now + u64::from(delay) * 1_000);
     }
 
-    /// The producer starts a frame on its own 60 Hz timer when a back buffer
-    /// is idle, and presents it for the tick after its outstanding swaps.
+    /// The producer starts a frame on its own timer (60 Hz unless changed)
+    /// when a back buffer is idle, and presents it for the tick after its
+    /// outstanding swaps.
     fn produce(&mut self) {
         if self.now < self.next_begin {
             return;
         }
-        self.next_begin += PERIOD;
+        self.next_begin += self.producer_period;
         if self.queued.len() >= BACK_BUFFERS {
+            self.blocked += 1;
             return;
         }
         let (_, msc) = self.clock.sample(self.now);
@@ -69,7 +81,7 @@ impl Sim {
             self.clock
                 .queue(self.rendered, msc + 1 + self.queued.len() as u64)
         );
-        self.queued.push(self.rendered);
+        self.queued.push((self.rendered, self.now));
         self.arm();
     }
 
@@ -100,7 +112,10 @@ impl Sim {
             let Some((id, _, _)) = due else {
                 break;
             };
-            self.queued.retain(|queued| *queued != id);
+            for (_, at) in self.queued.iter().filter(|(queued, _)| *queued == id) {
+                self.slowest = self.slowest.max(self.now - at);
+            }
+            self.queued.retain(|(queued, _)| *queued != id);
             self.root_changed = true;
             if let Some(pacer) = &mut self.pacer {
                 pacer.damaged(self.now);
@@ -189,4 +204,38 @@ fn paced_a_consumer_that_stops_costs_a_few_holds_and_then_nothing() {
     sim.run(1);
     assert!(resumed <= 45, "{resumed}");
     assert!(sim.captured > captured);
+}
+
+#[test]
+fn sparse_presents_are_delivered_at_once_paced_and_by_the_next_tick_unpaced() {
+    // An idle page: one present a second, a consumer that takes every change.
+    // No present may wait behind the gate or find both back buffers busy.
+    let mut paced = Sim::new(true, Some(20_000));
+    paced.producer_period = 1_000_000;
+    paced.run(10);
+    let stats = paced.stats();
+    assert_eq!((paced.rendered, paced.captured, paced.blocked), (10, 10, 0));
+    // The first delivery precedes the consumer's first acquire, which
+    // starts the statistics.
+    assert_eq!((stats.delivered, stats.pulled_in), (9, 9), "{stats:?}");
+    assert_eq!(
+        (stats.held, stats.replaced, stats.parked),
+        (0, 0, 0),
+        "{stats:?}"
+    );
+    // One millisecond: the resolution of the server's timer.
+    assert_eq!(paced.slowest, STEP);
+
+    let mut unpaced = Sim::new(false, Some(20_000));
+    unpaced.producer_period = 1_000_000;
+    unpaced.run(10);
+    assert_eq!(
+        (unpaced.rendered, unpaced.captured, unpaced.blocked),
+        (10, 10, 0)
+    );
+    assert!(
+        unpaced.slowest > STEP && unpaced.slowest <= PERIOD + STEP,
+        "{}",
+        unpaced.slowest
+    );
 }
