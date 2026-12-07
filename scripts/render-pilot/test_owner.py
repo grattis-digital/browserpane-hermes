@@ -45,6 +45,12 @@ class OwnerTests(unittest.TestCase):
                   "cpuShares": 1024, "niceLimit": True, "refreshHz": 60, "presentPacing": "off", "presentHoldMs": 100,
                   "tailVariant": "lean", "keepWarmMs": 0, "ackWindow": 1}
         self.assertEqual(RenderOwner.lab_from(chosen), chosen)
+        caches = ["--gpu-program-cache-size-kb=32768", "--gpu-disk-cache-size-kb=65536"]
+        self.assertEqual(RenderOwner.lab_from({"chromiumFlags": caches})["chromiumFlags"], caches)
+        for flags in (["--gpu-program-cache-size-kb=0"], ["--gpu-disk-cache-size-kb=1000000"], ["--gpu-program-cache-size-kb"],
+                      ["--gpu-program-cache-size-kb=16384", "--gpu-program-cache-size-kb=32768"]):
+            with self.assertRaises(AssertionError, msg=flags):
+                RenderOwner.lab_from({"chromiumFlags": flags})
         for flags in (["--no-sandbox"], ["--disable-gpu-sandbox"], ["--use-angle=vulkan"], ["--disable-gpu-rasterization"],
                       ["--num-raster-threads=3 --no-sandbox"], ["--num-raster-threads=9"], ["--enable-zero-copy=1"],
                       ["--num-raster-threads=2", "--num-raster-threads=3"], "--enable-zero-copy", [1], ["--enable-zero-copy"] * 9):

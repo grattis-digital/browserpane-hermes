@@ -83,7 +83,8 @@ class RenderOwner:
     # X11 backend, the GL backend or what the GPU readiness check requires.
     LAB_FLAGS = (r"--gpu-rasterization-msaa-sample-count=(0|2|4|8)", r"--num-raster-threads=[1-4]",
                  r"--default-tile-(width|height)=(256|384|512|1024)", r"--enable-zero-copy",
-                 r"--enable-native-gpu-memory-buffers")
+                 r"--enable-native-gpu-memory-buffers",
+                 r"--gpu-(program|disk)-cache-size-kb=(16384|32768|65536)")
 
     @classmethod
     def lab_from(cls, config):

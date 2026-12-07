@@ -91,8 +91,10 @@ Seven further optional settings select a rendering experiment for a matched A/B;
 each is recorded in the owner record and the report. `chromiumFlags` is a list
 of at most eight flags from a fixed set: `--gpu-rasterization-msaa-sample-count`
 (0, 2, 4, 8), `--num-raster-threads` (1–4), `--default-tile-width`/`-height`
-(256, 384, 512, 1024), `--enable-zero-copy` and
-`--enable-native-gpu-memory-buffers`. Anything else is rejected before Docker is
+(256, 384, 512, 1024), `--enable-zero-copy`,
+`--enable-native-gpu-memory-buffers`, and `--gpu-program-cache-size-kb` and
+`--gpu-disk-cache-size-kb` (16384, 32768, 65536) for Chromium's cache of
+compiled GPU programs. Anything else is rejected before Docker is
 touched, including sandbox, GL-backend and rasterization switches, which the
 launcher or the GPU readiness check would refuse anyway. `cpuShares` (128
 default, 512 or 1024) replaces the low weight of both disposable containers;
