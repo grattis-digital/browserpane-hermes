@@ -1,0 +1,834 @@
+diff --git a/code/web/bpane-client/js/__tests__/webgl-tile-atlas.test.ts b/code/web/bpane-client/js/__tests__/webgl-tile-atlas.test.ts
+new file mode 100644
+index 0000000..631354f
+--- /dev/null
++++ b/code/web/bpane-client/js/__tests__/webgl-tile-atlas.test.ts
+@@ -0,0 +1,219 @@
++import { describe, expect, it } from 'vitest';
++import { WebGLTileRenderer } from '../webgl-compositor.js';
++import { WebGLTileAtlas } from '../render/webgl-tile-atlas.js';
++
++type Call = [string, ...any[]];
++
++/** A WebGL2 stand-in that records every call in order. */
++function recordingGl(options: { maxTextureSize?: number; error?: number; missing?: string[]; failUploads?: number } = {}) {
++  const calls: Call[] = [];
++  const constants = new Map<string, number>();
++  const constant = (name: string) => {
++    if (name === 'NO_ERROR') return 0;
++    if (!constants.has(name)) constants.set(name, 0x1000 + constants.size);
++    return constants.get(name)!;
++  };
++  let nextId = 1;
++  let failUploads = options.failUploads ?? 0;
++  const handlers: Record<string, (...args: any[]) => unknown> = {
++    getParameter: (param) => (param === constant('MAX_TEXTURE_SIZE') ? options.maxTextureSize ?? 16384 : null),
++    getShaderParameter: () => true,
++    getProgramParameter: () => true,
++    getError: () => options.error ?? 0,
++    getAttribLocation: (_program, name) => ['a_position', 'a_texCoord', 'a_unit', 'a_dst', 'a_src'].indexOf(name),
++    getUniformLocation: (_program, name) => ({ name }),
++    getExtension: () => null,
++    checkFramebufferStatus: () => constant('FRAMEBUFFER_COMPLETE'),
++    texSubImage2D: () => {
++      if (failUploads > 0) { failUploads--; throw new Error('source detached'); }
++    },
++  };
++  const canvas = document.createElement('canvas');
++  const gl = new Proxy({}, {
++    get(_target, prop) {
++      if (prop === 'canvas') return canvas;
++      if (typeof prop !== 'string') return undefined;
++      if (/^[A-Z0-9_]+$/.test(prop)) return constant(prop);
++      if (options.missing?.includes(prop)) return undefined;
++      return (...args: unknown[]) => {
++        calls.push([prop, ...args]);
++        if (handlers[prop]) return handlers[prop](...args);
++        return prop.startsWith('create') ? { id: nextId++ } : undefined;
++      };
++    },
++  }) as WebGL2RenderingContext;
++  const names = () => calls.map((call) => call[0]);
++  /** Uploads and instanced draws in order: 'upload x,y' and 'draw <instances>'. */
++  const sequence = () => calls
++    .filter(([name]) => name === 'texSubImage2D' || name === 'drawArraysInstanced')
++    .map((call) => (call[0] === 'texSubImage2D' ? `upload ${call[3]},${call[4]}` : `draw ${call[4]}`));
++  return { gl, calls, names, sequence, constant };
++}
++
++function tile(width: number, height: number, seed: number): ImageData {
++  return { width, height, data: new Uint8ClampedArray(width * height * 4).fill(seed) } as unknown as ImageData;
++}
++
++const frame = { displayWidth: 4, displayHeight: 4 } as unknown as VideoFrame;
++
++describe('WebGLTileRenderer with a tile atlas', () => {
++  it('uploads tiles into atlas slots and draws them with one instanced draw before the task ends', async () => {
++    const { gl, calls, names, constant } = recordingGl();
++    const renderer = new WebGLTileRenderer(gl);
++    renderer.resize(128, 64);
++    calls.length = 0;
++    const a = tile(64, 64, 1), b = tile(64, 64, 2);
++    renderer.drawTileImageData(0, 0, 64, 64, a);
++    renderer.drawTileImageData(64, 0, 64, 64, b);
++    renderer.drawTileImageData(64, 0, 64, 64, a);
++    expect(names()).not.toContain('drawArraysInstanced');
++    expect(names()).not.toContain('texImage2D');
++    expect(names()).not.toContain('drawArrays');
++    expect(calls.filter(([name]) => name === 'texSubImage2D').map((call) => call.slice(3, 5))).toEqual([[0, 0], [64, 0]]);
++
++    await Promise.resolve();
++    expect(calls.filter(([name]) => name === 'drawArraysInstanced')).toEqual([
++      ['drawArraysInstanced', constant('TRIANGLES'), 0, 6, 3],
++    ]);
++    const instances = calls.find(([name, , data]) => name === 'bufferData' && data instanceof Int32Array)![2];
++    expect(Array.from(instances)).toEqual([0, 0, 64, 64, 0, 0, 64, 0, 64, 64, 64, 0, 64, 0, 64, 64, 0, 0]);
++    expect(calls.filter(([name]) => name === 'uniform2f').at(-1)!.slice(2)).toEqual([128, 64]);
++    renderer.destroy();
++  });
++
++  const operations: [string, (renderer: WebGLTileRenderer) => void, string | null][] = [
++    ['a fill', (r) => r.drawFill(0, 0, 1, 1, 0, 0, 0, 1), 'drawArrays'],
++    ['a tile larger than a slot', (r) => r.drawTileImageData(0, 0, 65, 64, tile(65, 64, 3)), 'texImage2D'],
++    ['a scaled tile', (r) => r.drawTileImageData(0, 0, 32, 32, tile(64, 64, 3)), 'texImage2D'],
++    ['a tile at a fractional position', (r) => r.drawTileImageData(0.5, 0, 64, 64, tile(64, 64, 3)), 'texImage2D'],
++    ['a video frame', (r) => r.drawVideoFrame(0, 0, 4, 4, frame), 'texImage2D'],
++    ['the cached video', (r) => { r.uploadVideoFrame(frame); r.drawCachedVideo(0, 0, 4, 4); }, 'drawArrays'],
++    ['a cropped cached video', (r) => { r.uploadVideoFrame(frame); r.drawCachedVideoCropped(0, 0, 2, 2, 0, 0, 4, 4); }, 'drawArrays'],
++    ['a canvas source', (r) => r.drawTexImageSource(0, 0, 1, 1, document.createElement('canvas')), 'texImage2D'],
++    ['a cropped source', (r) => r.drawTexImageSourceCropped(document.createElement('canvas'), 0, 0, 1, 1, 0, 0, 1, 1, 1, 1), 'texImage2D'],
++    ['a scroll copy', (r) => r.scrollCopy(0, -32, 0, 64, 128, 128, 64), 'blitFramebuffer'],
++    ['a clear', (r) => r.clear(), 'clear'],
++    ['a resize', (r) => r.resize(256, 64), 'viewport'],
++    ['a tile cache reset', (r) => r.clearTileCache(), null],
++    ['destroy', (r) => r.destroy(), 'deleteProgram'],
++    ['an explicit flush', (r) => r.flush(), null],
++  ];
++
++  it.each(operations)('issues queued tile draws before %s', (_label, operation, marker) => {
++    const { gl, calls, names } = recordingGl();
++    const renderer = new WebGLTileRenderer(gl);
++    renderer.resize(128, 64);
++    renderer.drawTileImageData(0, 0, 64, 64, tile(64, 64, 1));
++    const before = calls.length;
++    operation(renderer);
++    const after = names().slice(before);
++    const drawn = after.indexOf('drawArraysInstanced');
++    expect(drawn).toBeGreaterThanOrEqual(0);
++    if (marker) expect(after.indexOf(marker)).toBeGreaterThan(drawn);
++    // Queued draws use the size they were queued for.
++    expect(calls.slice(before).filter(([name]) => name === 'uniform2f')[0].slice(2)).toEqual([128, 64]);
++  });
++
++  it('flushes nothing after destroy, even from an already scheduled microtask', async () => {
++    const { gl, calls, names } = recordingGl();
++    const renderer = new WebGLTileRenderer(gl);
++    renderer.resize(64, 64);
++    renderer.drawTileImageData(0, 0, 64, 64, tile(64, 64, 1));
++    renderer.destroy();
++    const destroyed = calls.length;
++    await Promise.resolve();
++    expect(calls.length).toBe(destroyed);
++    expect(names().filter((name) => name === 'drawArraysInstanced')).toHaveLength(1);
++  });
++
++  it.each([
++    ['without integer instanced attributes', { missing: ['vertexAttribIPointer'] }],
++    ['when the atlas texture cannot be allocated', { error: 0x0505 }],
++    ['when the maximum texture size is too small', { maxTextureSize: 64 }],
++  ])('keeps the per-tile texture path %s', (_label, options) => {
++    const { gl, names } = recordingGl(options);
++    const renderer = new WebGLTileRenderer(gl);
++    renderer.resize(64, 64);
++    renderer.drawTileImageData(0, 0, 64, 64, tile(64, 64, 1));
++    expect(names()).toContain('texImage2D');
++    expect(names()).toContain('drawArrays');
++    expect(names()).not.toContain('drawArraysInstanced');
++  });
++
++  it('fetches whole texels at high precision instead of interpolating mediump coordinates', () => {
++    const { gl, calls } = recordingGl();
++    new WebGLTileAtlas(gl);
++    const fragment = calls.filter(([name]) => name === 'shaderSource').map((call) => call[2] as string).find((s) => s.includes('u_atlas'))!;
++    expect(fragment).toContain('precision highp float');
++    expect(fragment).toContain('texelFetch');
++  });
++});
++
++describe('WebGLTileAtlas slots', () => {
++  // 2×2 slots: three retained (0,0) (64,0) (0,64) and one one-shot slot (64,64).
++  function smallAtlas(options: Parameters<typeof recordingGl>[0] = {}) {
++    const recording = recordingGl(options);
++    const atlas = new WebGLTileAtlas(recording.gl, { width: 128, height: 128, transientSlots: 1 });
++    atlas.resize(256, 256);
++    const draw = (x: number, t: ImageData, retain = true) => {
++      expect(atlas.accepts(x, 0, t.width, t.height, t)).toBe(true);
++      atlas.draw(x, 0, t, retain);
++    };
++    return { ...recording, atlas, draw };
++  }
++
++  it('overwrites a slot only after the draws that sample it were issued', () => {
++    const { atlas, draw, sequence } = smallAtlas();
++    const tiles = [1, 2, 3, 4].map((seed) => tile(64, 64, seed));
++    tiles.forEach((t, i) => draw(i * 64, t));
++    expect(sequence()).toEqual(['upload 0,0', 'upload 64,0', 'upload 0,64', 'draw 3', 'upload 0,0']);
++    expect(atlas.slotStats.evictions).toBe(1);
++    expect(atlas.pendingDraws).toBe(1);
++  });
++
++  it('evicts the least recently drawn tile, not the least recently uploaded one', () => {
++    const { atlas, draw, sequence } = smallAtlas();
++    const [a, b, c, d] = [1, 2, 3, 4].map((seed) => tile(64, 64, seed));
++    draw(0, a); draw(64, b); draw(128, c);
++    atlas.flush();
++    draw(0, a); // hit: no upload
++    draw(64, d); // evicts b, the least recently drawn
++    draw(128, b); // b uploads again and evicts c
++    expect(sequence()).toEqual(['upload 0,0', 'upload 64,0', 'upload 0,64', 'draw 3', 'upload 64,0', 'upload 0,64']);
++    expect({ ...atlas.slotStats, uploads: atlas.stats.uploads }).toEqual({ hits: 1, evictions: 2, uploads: 5 });
++  });
++
++  it('cycles one-shot tiles through their own slots without evicting or retaining', () => {
++    const { atlas, draw, sequence } = smallAtlas();
++    const [a, b, c] = [1, 2, 3].map((seed) => tile(64, 64, seed));
++    draw(0, a); draw(64, b); draw(128, c);
++    atlas.flush();
++    const repair = tile(64, 64, 9);
++    draw(0, repair, false); draw(64, repair, false); draw(128, repair, false);
++    expect(sequence().slice(4)).toEqual(['upload 64,64', 'draw 1', 'upload 64,64', 'draw 1', 'upload 64,64']);
++    expect(atlas.retainedTiles).toBe(3);
++    expect(atlas.slotStats.evictions).toBe(0);
++    draw(0, a); // still retained
++    expect(atlas.slotStats.hits).toBe(1);
++  });
++
++  it('gives the slot of a tile whose upload failed to the next tile and retains nothing for it', () => {
++    const { atlas, draw, sequence } = smallAtlas({ failUploads: 1 });
++    const [broken, next] = [1, 2].map((seed) => tile(64, 64, seed));
++    expect(atlas.accepts(0, 0, 64, 64, broken)).toBe(true);
++    expect(() => atlas.draw(0, 0, broken, true)).toThrow('source detached');
++    draw(0, next);
++    expect(sequence()).toEqual(['upload 0,0', 'upload 0,0']);
++    expect(atlas.retainedTiles).toBe(1);
++    expect(atlas.pendingDraws).toBe(1);
++  });
++
++  it('forgets retained tiles on clear after issuing the draws that still sample them', () => {
++    const { atlas, draw, sequence } = smallAtlas();
++    const a = tile(64, 64, 1);
++    draw(0, a);
++    atlas.clear();
++    draw(0, a);
++    expect(sequence()).toEqual(['upload 0,0', 'draw 1', 'upload 0,0']);
++  });
++});
+diff --git a/code/web/bpane-client/js/render/webgl-tile-atlas-program.ts b/code/web/bpane-client/js/render/webgl-tile-atlas-program.ts
+new file mode 100644
+index 0000000..f1bf6d9
+--- /dev/null
++++ b/code/web/bpane-client/js/render/webgl-tile-atlas-program.ts
+@@ -0,0 +1,107 @@
++import { compileShader, linkProgram } from './webgl-tile-program.js';
++
++/** Integers per queued draw: x, y, w, h on the canvas, then the slot's x, y in the atlas. */
++export const ATLAS_INTS_PER_DRAW = 6;
++
++// Integer texel fetches at high precision: exact for any atlas size, unlike
++// normalized coordinates interpolated at mediump.
++const VERTEX_SHADER_SRC = `#version 300 es
++precision highp float;
++precision highp int;
++in vec2 a_unit;
++in ivec4 a_dst;  // x, y, w, h in canvas pixels, origin top-left
++in ivec2 a_src;  // slot origin in the atlas
++uniform vec2 u_resolution;
++out vec2 v_local;
++flat out ivec4 v_src; // first and last texel of the tile
++void main() {
++  vec2 size = vec2(a_dst.zw);
++  vec2 pos = vec2(a_dst.xy) + a_unit * size;
++  vec2 clip = (pos / u_resolution) * 2.0 - 1.0;
++  clip.y = -clip.y;
++  gl_Position = vec4(clip, 0.0, 1.0);
++  v_local = a_unit * size;
++  v_src = ivec4(a_src, a_src + a_dst.zw - 1);
++}
++`;
++
++const FRAGMENT_SHADER_SRC = `#version 300 es
++precision highp float;
++precision highp int;
++in vec2 v_local;
++flat in ivec4 v_src;
++uniform highp sampler2D u_atlas;
++out vec4 fragColor;
++void main() {
++  fragColor = texelFetch(u_atlas, min(v_src.xy + ivec2(v_local), v_src.zw), 0);
++}
++`;
++
++export type WebGLTileAtlasProgram = {
++  program: WebGLProgram;
++  vao: WebGLVertexArrayObject;
++  unitBuffer: WebGLBuffer;
++  instanceBuffer: WebGLBuffer;
++  uResolution: WebGLUniformLocation | null;
++};
++
++/** Throws where the context cannot compile it or lacks integer/instanced attributes. */
++export function createWebGLTileAtlasProgram(gl: WebGL2RenderingContext): WebGLTileAtlasProgram {
++  const vertexShader = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
++  let program: WebGLProgram;
++  try {
++    const fragmentShader = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER_SRC);
++    try {
++      program = linkProgram(gl, vertexShader, fragmentShader);
++    } finally {
++      gl.deleteShader(fragmentShader);
++    }
++  } finally {
++    gl.deleteShader(vertexShader);
++  }
++
++  let vao: WebGLVertexArrayObject | null = null;
++  let unitBuffer: WebGLBuffer | null = null;
++  let instanceBuffer: WebGLBuffer | null = null;
++  try {
++    gl.useProgram(program);
++    const uResolution = gl.getUniformLocation(program, 'u_resolution');
++    gl.uniform1i(gl.getUniformLocation(program, 'u_atlas'), 0);
++    vao = gl.createVertexArray();
++    unitBuffer = gl.createBuffer();
++    instanceBuffer = gl.createBuffer();
++    if (!vao || !unitBuffer || !instanceBuffer) throw new Error('Tile atlas buffers unavailable');
++    gl.bindVertexArray(vao);
++    gl.bindBuffer(gl.ARRAY_BUFFER, unitBuffer);
++    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1]), gl.STATIC_DRAW);
++    const aUnit = gl.getAttribLocation(program, 'a_unit');
++    gl.enableVertexAttribArray(aUnit);
++    gl.vertexAttribPointer(aUnit, 2, gl.FLOAT, false, 0, 0);
++    gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
++    const stride = ATLAS_INTS_PER_DRAW * 4;
++    const aDst = gl.getAttribLocation(program, 'a_dst');
++    gl.enableVertexAttribArray(aDst);
++    gl.vertexAttribIPointer(aDst, 4, gl.INT, stride, 0);
++    gl.vertexAttribDivisor(aDst, 1);
++    const aSrc = gl.getAttribLocation(program, 'a_src');
++    gl.enableVertexAttribArray(aSrc);
++    gl.vertexAttribIPointer(aSrc, 2, gl.INT, stride, 16);
++    gl.vertexAttribDivisor(aSrc, 1);
++    gl.bindVertexArray(null);
++    gl.bindBuffer(gl.ARRAY_BUFFER, null);
++    return { program, vao, unitBuffer, instanceBuffer, uResolution };
++  } catch (error) {
++    if (instanceBuffer) gl.deleteBuffer(instanceBuffer);
++    if (unitBuffer) gl.deleteBuffer(unitBuffer);
++    if (vao) gl.deleteVertexArray(vao);
++    gl.deleteProgram(program);
++    throw error;
++  }
++}
++
++export function deleteWebGLTileAtlasProgram(gl: WebGL2RenderingContext, atlasProgram: WebGLTileAtlasProgram): void {
++  gl.deleteBuffer(atlasProgram.unitBuffer);
++  gl.deleteBuffer(atlasProgram.instanceBuffer);
++  gl.deleteVertexArray(atlasProgram.vao);
++  gl.deleteProgram(atlasProgram.program);
++}
+diff --git a/code/web/bpane-client/js/render/webgl-tile-atlas-slots.ts b/code/web/bpane-client/js/render/webgl-tile-atlas-slots.ts
+new file mode 100644
+index 0000000..0c675ed
+--- /dev/null
++++ b/code/web/bpane-client/js/render/webgl-tile-atlas-slots.ts
+@@ -0,0 +1,94 @@
++import type { CachedTile } from '../tile-cache.js';
++
++/**
++ * Slot bookkeeping of the tile atlas, without GL. Retained slots mirror the
++ * CPU cache the way the per-tile textures did: keyed by the decoded object's
++ * identity and least recently drawn evicted first. One-shot (zero-hash) tiles
++ * cycle through a small pool of their own and never evict retained tiles.
++ *
++ * A slot that a queued draw still samples is never handed out without calling
++ * `flush` first; `flushed` marks every queued draw as issued.
++ */
++export class WebGLTileAtlasSlots {
++  private readonly retained = new Map<CachedTile, number>(); // least recently drawn first
++  private readonly freeSlots: number[] = [];
++  private nextFreshSlot = 0;
++  private nextTransient = 0;
++  // Flush generation in which each slot was last queued; equal to `generation` means a
++  // queued draw still samples the slot.
++  private readonly queuedIn: Uint32Array;
++  private generation = 1;
++  readonly stats = { hits: 0, evictions: 0 };
++
++  constructor(
++    private readonly retainedSlots: number,
++    private readonly transientSlots: number,
++    private readonly flush: () => void,
++  ) {
++    this.queuedIn = new Uint32Array(retainedSlots + transientSlots);
++  }
++
++  get retainedTiles(): number { return this.retained.size; }
++
++  /** The tile's slot if it is retained, now the most recently drawn. */
++  lookup(tile: CachedTile): number | undefined {
++    const slot = this.retained.get(tile);
++    if (slot === undefined) return undefined;
++    this.retained.delete(tile);
++    this.retained.set(tile, slot);
++    this.stats.hits++;
++    return slot;
++  }
++
++  /** A slot for a tile to retain; register it with `retain` once its upload succeeded. */
++  takeRetained(): number {
++    const free = this.freeSlots.pop();
++    if (free !== undefined) {
++      if (this.isQueued(free)) this.flush();
++      return free;
++    }
++    if (this.nextFreshSlot < this.retainedSlots) return this.nextFreshSlot++;
++    const [tile, slot] = this.retained.entries().next().value!;
++    // Least recently drawn is still queued only when one batch drew every retained slot.
++    if (this.isQueued(slot)) this.flush();
++    this.retained.delete(tile);
++    this.stats.evictions++;
++    return slot;
++  }
++
++  retain(tile: CachedTile, slot: number): void {
++    this.retained.set(tile, slot);
++  }
++
++  /** Return a slot whose upload failed. */
++  release(slot: number): void {
++    this.freeSlots.push(slot);
++  }
++
++  takeTransient(): number {
++    const slot = this.retainedSlots + this.nextTransient;
++    this.nextTransient = (this.nextTransient + 1) % this.transientSlots;
++    if (this.isQueued(slot)) this.flush();
++    return slot;
++  }
++
++  markQueued(slot: number): void {
++    this.queuedIn[slot] = this.generation;
++  }
++
++  /** Every draw queued so far was issued. */
++  flushed(): void {
++    this.generation++;
++  }
++
++  /** Forget retained tiles. Call only when no queued draw remains. */
++  clear(): void {
++    this.retained.clear();
++    this.freeSlots.length = 0;
++    this.nextFreshSlot = 0;
++  }
++
++  private isQueued(slot: number): boolean {
++    return this.queuedIn[slot] === this.generation;
++  }
++}
+diff --git a/code/web/bpane-client/js/render/webgl-tile-atlas.ts b/code/web/bpane-client/js/render/webgl-tile-atlas.ts
+new file mode 100644
+index 0000000..5fc09ea
+--- /dev/null
++++ b/code/web/bpane-client/js/render/webgl-tile-atlas.ts
+@@ -0,0 +1,198 @@
++import type { CachedTile } from '../tile-cache.js';
++import {
++  ATLAS_INTS_PER_DRAW,
++  createWebGLTileAtlasProgram,
++  deleteWebGLTileAtlasProgram,
++  type WebGLTileAtlasProgram,
++} from './webgl-tile-atlas-program.js';
++import { WebGLTileAtlasSlots } from './webgl-tile-atlas-slots.js';
++
++/**
++ * Decoded tiles of up to 64×64 pixels share one atlas texture and are drawn
++ * with one instanced draw per flush, instead of one texture and one draw call
++ * per tile: creating a texture per tile cost the GPU process more than decoding
++ * a full-screen batch. Draws are issued in queue order: before any other draw,
++ * copy, clear or resize of the renderer (it flushes), before a slot a queued
++ * draw still samples is overwritten, otherwise in a microtask, so before the
++ * page presents or reads the canvas. A GPU eviction costs only a re-upload.
++ */
++export const ATLAS_SLOT_SIZE = 64;
++const DEFAULT_WIDTH = 2048;
++const DEFAULT_HEIGHT = 4096; // 32 MiB, the per-tile texture cache's byte bound
++const DEFAULT_TRANSIENT_SLOTS = 64;
++
++export type WebGLTileAtlasOptions = { width?: number; height?: number; transientSlots?: number };
++
++export class WebGLTileAtlas {
++  private readonly glProgram: WebGLTileAtlasProgram;
++  private readonly slots: WebGLTileAtlasSlots;
++  private readonly width: number;
++  private readonly height: number;
++  private readonly columns: number;
++  private texture: WebGLTexture | null = null;
++  private usable = true;
++  private destroyed = false;
++  private instances = new Int32Array(ATLAS_INTS_PER_DRAW * 512);
++  private queued = 0;
++  private flushScheduled = false;
++  private canvasWidth = 0;
++  private canvasHeight = 0;
++  readonly stats = { queued: 0, flushes: 0, uploads: 0 };
++
++  /** Returns null where the GPU or context cannot run the atlas program. */
++  static tryCreate(gl: WebGL2RenderingContext, options: WebGLTileAtlasOptions = {}): WebGLTileAtlas | null {
++    try { return new WebGLTileAtlas(gl, options); } catch { return null; }
++  }
++
++  constructor(private readonly gl: WebGL2RenderingContext, options: WebGLTileAtlasOptions = {}) {
++    const maxSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0;
++    const fit = (wanted: number) => Math.floor(Math.min(wanted, maxSize) / ATLAS_SLOT_SIZE) * ATLAS_SLOT_SIZE;
++    this.width = fit(options.width ?? DEFAULT_WIDTH);
++    this.height = fit(options.height ?? DEFAULT_HEIGHT);
++    this.columns = this.width / ATLAS_SLOT_SIZE;
++    const capacity = this.columns * (this.height / ATLAS_SLOT_SIZE);
++    const transientSlots = options.transientSlots ?? DEFAULT_TRANSIENT_SLOTS;
++    if (transientSlots < 1 || capacity - transientSlots < transientSlots) {
++      throw new Error('Tile atlas does not fit the maximum texture size');
++    }
++    this.glProgram = createWebGLTileAtlasProgram(gl);
++    this.slots = new WebGLTileAtlasSlots(capacity - transientSlots, transientSlots, () => this.flush());
++  }
++
++  get pendingDraws(): number { return this.queued; }
++  get retainedTiles(): number { return this.slots.retainedTiles; }
++  get slotStats(): Readonly<{ hits: number; evictions: number }> { return this.slots.stats; }
++
++  /**
++   * Whether this tile can be drawn from the atlas at this rectangle. Tiles
++   * drawn scaled or at fractional positions, tiles larger than a slot, and any
++   * tile once the atlas texture could not be allocated take the per-tile path.
++   */
++  accepts(x: number, y: number, width: number, height: number, tile: CachedTile): boolean {
++    if (!this.usable || this.destroyed) return false;
++    if (width !== tile.width || height !== tile.height) return false;
++    if (!Number.isInteger(x) || !Number.isInteger(y)) return false;
++    if (width <= 0 || height <= 0 || width > ATLAS_SLOT_SIZE || height > ATLAS_SLOT_SIZE) return false;
++    return this.texture !== null || this.allocateTexture();
++  }
++
++  /** Queue a tile draw at (x, y). Call only after `accepts` returned true. */
++  draw(x: number, y: number, tile: CachedTile, retain: boolean): void {
++    let slot = retain ? this.slots.lookup(tile) : undefined;
++    if (slot === undefined && retain) {
++      slot = this.slots.takeRetained();
++      try {
++        this.upload(slot, tile);
++      } catch (error) {
++        this.slots.release(slot);
++        throw error;
++      }
++      this.slots.retain(tile, slot);
++    } else if (slot === undefined) {
++      slot = this.slots.takeTransient();
++      this.upload(slot, tile);
++    }
++    this.queue(x, y, tile.width, tile.height, slot);
++  }
++
++  /** Issue every queued draw now, in queue order. */
++  flush(): void {
++    if (this.queued === 0 || this.destroyed) return;
++    const gl = this.gl;
++    const { program, vao, instanceBuffer, uResolution } = this.glProgram;
++    gl.useProgram(program);
++    gl.bindVertexArray(vao);
++    gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
++    gl.bufferData(gl.ARRAY_BUFFER, this.instances.subarray(0, this.queued * ATLAS_INTS_PER_DRAW), gl.STREAM_DRAW);
++    gl.bindBuffer(gl.ARRAY_BUFFER, null);
++    gl.uniform2f(uResolution, this.canvasWidth, this.canvasHeight);
++    gl.bindTexture(gl.TEXTURE_2D, this.texture);
++    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, this.queued);
++    gl.bindTexture(gl.TEXTURE_2D, null);
++    gl.bindVertexArray(null);
++    this.queued = 0;
++    this.slots.flushed();
++    this.stats.flushes++;
++  }
++
++  /** Canvas size for the queued draws' coordinates. Flush before changing it. */
++  resize(width: number, height: number): void {
++    this.canvasWidth = width;
++    this.canvasHeight = height;
++  }
++
++  /** Forget retained tiles (grid/session reset) after issuing queued draws. */
++  clear(): void {
++    this.flush();
++    this.slots.clear();
++  }
++
++  destroy(): void {
++    if (this.destroyed) return;
++    this.flush();
++    this.destroyed = true;
++    this.slots.clear();
++    if (this.texture) this.gl.deleteTexture(this.texture);
++    deleteWebGLTileAtlasProgram(this.gl, this.glProgram);
++  }
++
++  private allocateTexture(): boolean {
++    const gl = this.gl;
++    const texture = gl.createTexture();
++    if (texture) {
++      gl.bindTexture(gl.TEXTURE_2D, texture);
++      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
++      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
++      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
++      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
++      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, this.width, this.height);
++      gl.bindTexture(gl.TEXTURE_2D, null);
++    }
++    // One synchronous check, once: an atlas the GPU could not allocate would draw black.
++    if (!texture || gl.getError() !== gl.NO_ERROR) {
++      if (texture) gl.deleteTexture(texture);
++      this.usable = false;
++      return false;
++    }
++    this.texture = texture;
++    return true;
++  }
++
++  private upload(slot: number, tile: CachedTile): void {
++    const gl = this.gl;
++    gl.bindTexture(gl.TEXTURE_2D, this.texture);
++    try {
++      gl.texSubImage2D(gl.TEXTURE_2D, 0, this.slotX(slot), this.slotY(slot), gl.RGBA, gl.UNSIGNED_BYTE, tile);
++    } finally {
++      gl.bindTexture(gl.TEXTURE_2D, null);
++    }
++    this.stats.uploads++;
++  }
++
++  private slotX(slot: number): number { return (slot % this.columns) * ATLAS_SLOT_SIZE; }
++  private slotY(slot: number): number { return Math.floor(slot / this.columns) * ATLAS_SLOT_SIZE; }
++
++  private queue(x: number, y: number, width: number, height: number, slot: number): void {
++    if ((this.queued + 1) * ATLAS_INTS_PER_DRAW > this.instances.length) {
++      const grown = new Int32Array(this.instances.length * 2);
++      grown.set(this.instances);
++      this.instances = grown;
++    }
++    const at = this.queued * ATLAS_INTS_PER_DRAW, instances = this.instances;
++    instances[at] = x;
++    instances[at + 1] = y;
++    instances[at + 2] = width;
++    instances[at + 3] = height;
++    instances[at + 4] = this.slotX(slot);
++    instances[at + 5] = this.slotY(slot);
++    this.queued++;
++    this.slots.markQueued(slot);
++    this.stats.queued++;
++    if (this.flushScheduled) return;
++    this.flushScheduled = true;
++    queueMicrotask(() => {
++      this.flushScheduled = false;
++      this.flush();
++    });
++  }
++}
+diff --git a/code/web/bpane-client/js/render/webgl-tile-program.ts b/code/web/bpane-client/js/render/webgl-tile-program.ts
+index c9249a0..5f9da89 100644
+--- a/code/web/bpane-client/js/render/webgl-tile-program.ts
++++ b/code/web/bpane-client/js/render/webgl-tile-program.ts
+@@ -39,7 +39,7 @@ void main() {
+ }
+ `;
+ 
+-function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
++export function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
+   const shader = gl.createShader(type);
+   if (!shader) throw new Error('Failed to create shader');
+   gl.shaderSource(shader, source);
+@@ -52,7 +52,7 @@ function compileShader(gl: WebGL2RenderingContext, type: number, source: string)
+   return shader;
+ }
+ 
+-function linkProgram(gl: WebGL2RenderingContext, vs: WebGLShader, fs: WebGLShader): WebGLProgram {
++export function linkProgram(gl: WebGL2RenderingContext, vs: WebGLShader, fs: WebGLShader): WebGLProgram {
+   const program = gl.createProgram();
+   if (!program) throw new Error('Failed to create program');
+   gl.attachShader(program, vs);
+diff --git a/code/web/bpane-client/js/webgl-compositor.ts b/code/web/bpane-client/js/webgl-compositor.ts
+index 80cbe0a..464d5ec 100644
+--- a/code/web/bpane-client/js/webgl-compositor.ts
++++ b/code/web/bpane-client/js/webgl-compositor.ts
+@@ -5,7 +5,10 @@
+  * drawn via a minimal vertex + fragment shader pair.
+  *
+  * Design:
+- * - Immutable decoded tiles retain textures in a bounded GPU LRU.
++ * - Decoded tiles of up to 64×64 pixels share one atlas texture and are drawn
++ *   with one instanced draw per flush (render/webgl-tile-atlas.ts); larger or
++ *   scaled tiles retain textures in a bounded GPU LRU.
++ * - Every other draw, copy, clear and resize first flushes queued tile draws.
+  * - Mutable sources use a separate reusable texture, uploaded on every draw.
+  * - Solid-color fills use a uniform color (no texture upload).
+  * - Scroll copies use a framebuffer blit approach (read to temp texture, redraw shifted).
+@@ -21,6 +24,7 @@ import {
+ import { WebGLCachedVideoRenderer } from './render/webgl-cached-video-renderer.js';
+ import { WebGLScrollCopyRenderer } from './render/webgl-scroll-copy-renderer.js';
+ import { WebGLTextureSourceRenderer } from './render/webgl-texture-source-renderer.js';
++import { WebGLTileAtlas } from './render/webgl-tile-atlas.js';
+ import { createWebGLTileProgram } from './render/webgl-tile-program.js';
+ import { PresentationDamage } from './render/presentation-damage.js';
+ 
+@@ -52,6 +56,7 @@ export class WebGLTileRenderer {
+   private cachedVideoRenderer: WebGLCachedVideoRenderer;
+   private scrollCopyRenderer: WebGLScrollCopyRenderer;
+   private textureSourceRenderer: WebGLTextureSourceRenderer;
++  private atlas: WebGLTileAtlas | null;
+ 
+   // Current canvas dimensions (set via resize())
+   private canvasW = 0;
+@@ -91,6 +96,9 @@ export class WebGLTileRenderer {
+ 
+     // Clear color
+     gl.clearColor(0, 0, 0, 1);
++
++    // Null where the context cannot run the atlas program: every tile takes the per-tile path.
++    this.atlas = WebGLTileAtlas.tryCreate(gl);
+   }
+ 
+   /** WebGL renderer diagnostics for the active context. */
+@@ -123,6 +131,8 @@ export class WebGLTileRenderer {
+ 
+   /** Update viewport and resolution uniform after canvas resize. */
+   resize(width: number, height: number): void {
++    this.flush();
++    this.atlas?.resize(width, height);
+     this.canvasW = width;
+     this.canvasH = height;
+     this.cachedVideoRenderer.resize(height);
+@@ -136,6 +146,7 @@ export class WebGLTileRenderer {
+ 
+   /** Draw a solid-color rectangle at pixel coordinates. */
+   drawFill(x: number, y: number, w: number, h: number, r: number, g: number, b: number, a: number): void {
++    this.flush();
+     const gl = this.gl;
+     gl.useProgram(this.program);
+     gl.bindVertexArray(this.vao);
+@@ -149,10 +160,15 @@ export class WebGLTileRenderer {
+ 
+   /** Draw a tile from ImageData at pixel coordinates. */
+   drawTileImageData(x: number, y: number, w: number, h: number, imageData: ImageData, retain = true): void {
+-    if (retain) {
++    if (this.atlas?.accepts(x, y, w, h, imageData)) {
++      // Zero-hash repair/edge tiles (retain = false) use one-shot atlas slots.
++      this.atlas.draw(x, y, imageData, retain);
++    } else if (retain) {
++      this.flush();
+       this.textureSourceRenderer.drawTile(x, y, w, h, imageData);
+     } else {
+       // Zero-hash repair/edge tiles are one-shot pixels, not reusable content.
++      this.flush();
+       this.textureSourceRenderer.draw(x, y, w, h, imageData);
+     }
+     PresentationDamage.notify(this.gl.canvas, x, y, w, h);
+@@ -160,12 +176,27 @@ export class WebGLTileRenderer {
+ 
+   /** Draw a tile from an ImageBitmap at pixel coordinates (zero-copy on Chrome). */
+   drawTileImageBitmap(x: number, y: number, w: number, h: number, bitmap: ImageBitmap): void {
+-    this.textureSourceRenderer.drawTile(x, y, w, h, bitmap);
++    if (this.atlas?.accepts(x, y, w, h, bitmap)) {
++      this.atlas.draw(x, y, bitmap, true);
++    } else {
++      this.flush();
++      this.textureSourceRenderer.drawTile(x, y, w, h, bitmap);
++    }
+     PresentationDamage.notify(this.gl.canvas, x, y, w, h);
+   }
+ 
++  /**
++   * Issue queued tile draws now. They are otherwise issued before any other
++   * draw of this renderer and at the end of the current task, before the page
++   * presents or reads the canvas; call this before reading pixels synchronously.
++   */
++  flush(): void {
++    this.atlas?.flush();
++  }
++
+   /** Drop GPU tile references on grid/session reset. Does not alter framebuffer. */
+   clearTileCache(): void {
++    this.atlas?.clear();
+     this.textureSourceRenderer.clearTileCache();
+   }
+ 
+@@ -174,6 +205,7 @@ export class WebGLTileRenderer {
+    * The caller is responsible for closing the VideoFrame after this call.
+    */
+   drawVideoFrame(x: number, y: number, w: number, h: number, frame: VideoFrame): void {
++    this.flush();
+     this.textureSourceRenderer.draw(x, y, w, h, frame);
+     PresentationDamage.notify(this.gl.canvas, x, y, w, h, 'video');
+   }
+@@ -191,6 +223,7 @@ export class WebGLTileRenderer {
+    * Returns false if no video texture has been uploaded yet.
+    */
+   drawCachedVideo(x: number, y: number, w: number, h: number): boolean {
++    this.flush();
+     const drawn = this.cachedVideoRenderer.draw(x, y, w, h);
+     if (drawn) PresentationDamage.notify(this.gl.canvas, x, y, w, h, 'video');
+     return drawn;
+@@ -204,6 +237,7 @@ export class WebGLTileRenderer {
+     srcX: number, srcY: number, srcW: number, srcH: number,
+     dstX: number, dstY: number, dstW: number, dstH: number,
+   ): boolean {
++    this.flush();
+     const drawn = this.cachedVideoRenderer.drawCropped(srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH);
+     if (drawn) PresentationDamage.notify(this.gl.canvas, dstX, dstY, dstW, dstH, 'video');
+     return drawn;
+@@ -219,6 +253,7 @@ export class WebGLTileRenderer {
+    * at pixel coordinates. Useful for compositing the video overlay buffer.
+    */
+   drawTexImageSource(x: number, y: number, w: number, h: number, source: TexImageSource): void {
++    this.flush();
+     this.textureSourceRenderer.draw(x, y, w, h, source);
+     PresentationDamage.notify(this.gl.canvas, x, y, w, h, 'video');
+   }
+@@ -237,6 +272,7 @@ export class WebGLTileRenderer {
+     destX: number, destY: number, destW: number, destH: number,
+     sourceWidth: number, sourceHeight: number,
+   ): void {
++    this.flush();
+     this.textureSourceRenderer.drawCropped(
+       source,
+       srcX,
+@@ -270,6 +306,7 @@ export class WebGLTileRenderer {
+     screenW: number,
+     screenH: number,
+   ): void {
++    this.flush();
+     this.scrollCopyRenderer.scrollCopy({
+       canvasWidth: this.canvasW,
+       canvasHeight: this.canvasH,
+@@ -288,6 +325,7 @@ export class WebGLTileRenderer {
+ 
+   /** Clear the entire canvas. */
+   clear(): void {
++    this.flush();
+     this.gl.clear(this.gl.COLOR_BUFFER_BIT);
+     PresentationDamage.notify(this.gl.canvas, 0, 0, this.canvasW, this.canvasH, 'reset');
+   }
+@@ -296,6 +334,8 @@ export class WebGLTileRenderer {
+   destroy(): void {
+     const gl = this.gl;
+     PresentationDamage.notify(gl.canvas, 0, 0, this.canvasW, this.canvasH, 'reset');
++    this.atlas?.destroy();
++    this.atlas = null;
+     this.cachedVideoRenderer.destroy();
+     this.scrollCopyRenderer.destroy();
+     this.textureSourceRenderer.destroy();

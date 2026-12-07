@@ -49,6 +49,29 @@ takes an optional seventh argument, `{ predecodeScheduler }`; `null` turns
 decoding ahead off. Backport `tile-predecoder.test.ts`, whose ordering test
 fails if the work is moved into a microtask.
 
+Patch `0044-viewer-webgl-tile-atlas.patch` is frontend-only and changes no
+wire format, setting or drawn pixel. The WebGL renderer created a texture and
+issued a draw call for every tile; decoded tiles of up to 64×64 pixels, drawn
+unscaled at integer positions, now upload with `texSubImage2D` into slots of
+one 2048×4096 RGBA atlas (32 MiB, the old per-tile cache's byte bound,
+smaller where `MAX_TEXTURE_SIZE` is) and are drawn with one instanced draw per
+flush. The shader fetches whole texels (`texelFetch`, highp), so slot
+addressing does not depend on mediump precision. Retained slots are keyed by
+the decoded object, least recently drawn first, as the per-tile textures
+were; zero-hash tiles cycle through 64 one-shot slots and never evict them.
+Ordering is the contract: `WebGLTileRenderer` flushes queued tile draws before
+every other draw, copy, clear, resize, cache reset and destroy; a slot that a
+queued draw still samples is reused only after a flush; otherwise the queue is
+flushed in a microtask, so before the page presents or reads the canvas. A
+caller that reads pixels synchronously calls the new `flush()` first, as
+`scripts/check-webgl-pixels.ts` now does. Larger, scaled or fractional tiles
+keep the per-tile texture path, and so does every tile where the atlas
+program cannot be built or the texture cannot be allocated. The pixel check
+draws more distinct tiles in one task than the atlas retains, at distinct
+pixels, and fails with the slot-reuse flushes removed. Backport the three
+`render/webgl-tile-atlas*.ts` files, the exported shader helpers of
+`render/webgl-tile-program.ts` and `webgl-tile-atlas.test.ts` together.
+
 Patch `0041-selectable-dummy-display-number.patch` changes only
 `deploy/start-host.sh`: the display number, fixed at 99, is taken from
 `BPANE_X11_DISPLAY` (0 to 999, default 99, anything else exits with status 64),
@@ -285,6 +308,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0041 selectable dummy display number | `deploy/start-host.sh` | `BPANE_X11_DISPLAY` names the display the start script uses and, for the `dummy` backend, owns; 99 without it |
 | 0042 viewer QOI word decoder | Client `qoi.ts` | Same pixels and accepted inputs, a 32-bit word per pixel and one index write per run |
 | 0043 viewer decodes tiles ahead | Client `tile-compositor.ts`, `render/tile-predecoder.ts`, QOI/Zstd tile renderers, `render/tile-draw-runtime.ts` | Payloads decode in bounded tasks while their batch arrives; cache, misses and draws stay in order at apply; a batch is acknowledged before later batches decode |
+| 0044 viewer WebGL tile atlas | Client `webgl-compositor.ts`, `render/webgl-tile-atlas*.ts`, `render/webgl-tile-program.ts` | Tiles up to 64×64 upload into one atlas and draw instanced; every other renderer operation flushes first; slots in use are reused only after a flush |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback

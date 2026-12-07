@@ -18,6 +18,7 @@ work; the experimental GPU driver's full-frame probe is not the application base
 | Scroll detection | Gather the existing sampled columns contiguously before the exact search | Improve memory locality without approximating scores, thresholds or tie order |
 | Host caches and encoding | Bounded O(1) sent-hash LRU, dimension-aware hashes, reused level-1 Zstd context and output scratch | Reduce bookkeeping/allocation while retaining independently decodable tiles |
 | Client rendering | CPU accounting, bounded WebGL texture reuse, reduced redundant decode/upload | Reuse valid tiles without retaining mutable video/canvas sources |
+| Client decode and upload | Word-at-a-time QOI, decoding while a batch arrives, one WebGL tile atlas with instanced draws (0042–0044) | Shorten the time from a batch's last byte to its acknowledgement and the GPU work behind it |
 | Scroll integrity | Exact regional residual repair; invalidate position hashes that no longer describe copied pixels; preserve content-addressed L2 reuse | Prevent persistent holes and stale fixed/footer tiles, including partial rows and direction reversals |
 | Half-tile scrolling | Verified 32-pixel copies with exact residuals and both position maps invalidated for fractional-row moves | Reuse copied pixels without incorrectly shifting 64-pixel tile hashes |
 | Recovery | Fail closed on missing stateful commands; coalesced fresh snapshots; failed client batch blocks dependent deltas until recovery completes | Make loss/reconnect/cache eviction recoverable, including idle pages |
@@ -114,7 +115,7 @@ change that could not be qualified here:
   CDP probe and coalescing resizes change ordering guarantees that need a real
   browser session to qualify.
 
-## Viewer tile decode and upload (patches 0042–0043)
+## Viewer tile decode and upload (patches 0042–0044)
 
 In GPU mode the Vulkan worker waits for the viewer's acknowledgement before
 it reuses a lease, and on heavy pages the recorded worker spans spent about
@@ -132,6 +133,11 @@ input handling. These patches change no wire byte and no decoded pixel.
   at apply time, in order; an undecoded payload is decoded there as before.
   A batch is applied and acknowledged before any tile of a later batch is
   decoded; a unit test fails if the work moves into a microtask.
+- **0044** uploads WebGL tiles of up to 64×64 pixels into one atlas texture
+  and draws them with one instanced draw, instead of creating a texture and
+  issuing a draw per tile. Queued draws are issued before every other
+  renderer operation and before a slot they sample is reused; the real-Chrome
+  pixel check reuses slots within one task and fails without those flushes.
 
 How it was measured: a local harness bundles the real client modules
 (`SessionStreamReaderRuntime`, `TileCompositor`, `WebGLTileRenderer`) into a
@@ -166,17 +172,33 @@ so that cost reaches every CPU-mode viewer; the codec choice belongs to the
 encoder, and the wire format is unchanged here.
 
 A sender that keeps one batch in flight and is ready again when it sees the
-acknowledgement received 43.6 instead of 34.4 mixed QOI batches per second.
-With two in flight and no encode time, the viewer was saturated at about 45
-batches per second with or without the patches: what then limits it is the
-GPU process creating one texture per tile, which these two patches do not
-change.
+acknowledgement received 43.6 instead of 34.4 mixed QOI batches per second
+with 0042 and 0043. With two in flight and no encode time, the viewer was
+saturated at about 45 to 52 batches per second with or without them, because
+the GPU process creating one texture per tile fell behind and the main thread
+waited for it. Patch 0044 addresses that; same harness, same session, 20
+batches each:
+
+| Measure | 0042 + 0043 | + 0044 |
+| --- | --- | --- |
+| GPU work left after acknowledging a mixed QOI batch | 22.1 ms | 6.2 ms |
+| … a text-like batch | 21.8 ms | 7.2 ms |
+| … a photo-like batch | 13.2 ms | 6.3 ms |
+| … 510 cache hits | 2.0–2.3 ms | 0.8–1.0 ms |
+| Text batches per second, two in flight, 900 Mbit/s | 52 | 150 |
+| Acknowledgement after last byte, same run | 32 ms | 3.5 ms |
+| Mixed batches per second, two in flight (link-bound near 57) | 53 | 57 |
+
+"GPU work left" is the time a one-pixel `readPixels` waited right after the
+acknowledgement. The atlas allocates 32 MiB of GPU memory at the first tile,
+the bound the per-tile textures could grow to before.
 
 What only the target can show: the worker's acknowledgement-wait span and the
 delivered batches per second in the render pilot's heavy workloads, with the
 viewer built from the patch set before and after, at window one and two, on
-the viewer devices actually used. The reductions above scale with the
-viewer's decode speed and the link's arrival time, not with the Pi.
+the viewer devices actually used. The reductions above depend on the viewer
+device's CPU and GPU and on the link's arrival time, not on the Pi; an
+integrated mobile GPU may gain more or less from the atlas than this laptop.
 
 ## Historical Raspberry Pi evidence
 

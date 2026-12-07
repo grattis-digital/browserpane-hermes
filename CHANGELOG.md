@@ -15,8 +15,8 @@ No runtime change.
 
 ## Unreleased — viewer tile decode and upload
 
-Frontend-only; wire format, settings and decoded pixels are unchanged. Both
-CPU and GPU mode benefit; rebuild the images that carry the viewer bundle.
+Frontend-only; wire format, settings and drawn pixels are unchanged. Both
+CPU and GPU mode use this viewer; rebuild the images that carry its bundle.
 
 - Viewer (patch 0042): QOI tiles are decoded a 32-bit word per pixel, with
   one colour-index write per run. Same pixels and the same accepted and
@@ -32,6 +32,15 @@ CPU and GPU mode benefit; rebuild the images that carry the viewer bundle.
   acknowledged 2.4 ms after its last byte instead of 10.3 ms (with patch
   0042 alone 7.7 ms), a mixed Zstd batch 14.2 ms instead of 33.1 ms. Not
   measured against a Raspberry Pi host; see `docs/OPTIMIZATIONS.md`.
+- Viewer (patch 0044): with WebGL, tiles of up to 64×64 pixels upload into
+  one 32 MiB atlas texture, allocated at the first tile, and are drawn with
+  one instanced draw instead of a texture and a draw call each. Larger or
+  scaled tiles and contexts that cannot run the atlas keep the previous path.
+  Locally, the GPU work left after a full-screen batch of new tiles was
+  acknowledged fell from about 22 ms to 6–7 ms, and a sender with two
+  batches in flight received 150 instead of 52 text batches per second.
+  `scripts/check-webgl-pixels.ts` also checks exact pixels while atlas slots
+  are reused within one batch.
 
 ## Unreleased — GPU mode stability and performance lab
 
