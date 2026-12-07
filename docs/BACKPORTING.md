@@ -8,6 +8,23 @@ license.
 
 ## Patch map
 
+Patch `0040-gateway-queue-two-gpu-tile-batches.patch` is gateway-only and
+changes no wire format, listener or setting. `0030` bounded a viewer's reliable
+queue to 512 messages and upstream's hub fans frames out through a broadcast
+channel of 1024; a viewer that exceeds either is closed for a snapshot
+reconnect. One GPU tile batch is up to 515 messages (510 tiles at 1920×1080
+and its framing), so the capture worker's opt-in acknowledgement window of two
+(`BPANE_GPU_ACK_WINDOW=2`, in `native/vulkan-lease`, not in this series) could
+only open where two batches stayed under 512, which excluded 1920×1080. Both
+bounds are now 2048 messages, with a compile-time check that three of the
+largest batches fit the queue. The byte budget of `0030`, 16 MiB plus one
+frame header for queued and in-flight bytes together, is unchanged and stays
+the memory bound of a slow viewer. The hub keeps its most recent 2048 frames
+alive instead of 1024, whatever viewers do. It depends on `0030` and `0037`.
+The worker's `MESSAGE_BUDGET` in `src/live/flight.rs` must not exceed the
+queue bound; deploy the two together, and backport the test in
+`egress_lanes_tests.rs` with it.
+
 Patch `0039-viewer-gpu-ack-per-batch.patch` is frontend-only and changes no
 wire format. `0027`'s viewer remembered one GPU batch awaiting acknowledgement
 and every batch begin replaced it, which is exact while the capture worker
@@ -209,6 +226,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0036 host recovery bounds | Host `session.rs`, `tiles/emitter.rs`, `tile_loop/{run,emit,scroll_send}.rs`, `capture/ffmpeg.rs`, `cdp_video.rs`, `config/` | Idle damage tracker, snapshot and telemetry rate limits, decodable backpressure |
 | 0037 gateway shared frames | Gateway `transport/{egress,egress_lanes,bootstrap,negotiation,session,ingress}.rs`; protocol `frame/envelope.rs` | Per-viewer copy/decode removal, egress lifetime, held-input release |
 | 0038 gateway connection admission | Gateway `transport.rs`, `transport/admission.rs` | Concurrent, deadline-bounded handshakes; one stalled peer no longer blocks later viewers |
+| 0040 gateway queue for two GPU tile batches | Gateway `session_hub.rs`, `transport/egress_lanes.rs` | A viewer's reliable queue and the hub's fan-out hold 2048 messages instead of 512 and 1024; the byte budget is unchanged |
 | 0039 viewer GPU acknowledgement per batch | Client `render/gpu-frame-ack.ts`, `tile-compositor.ts` | Each GPU batch in flight is acknowledged by its own completion; a snapshot retires older ones |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,

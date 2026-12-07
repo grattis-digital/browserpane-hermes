@@ -15,8 +15,10 @@ pub(crate) const WINDOW_MAX: usize = 2;
 pub(crate) const BATCH_FRAMING: u32 = 5;
 /// Messages that unacknowledged batches may hold together. The gateway queues
 /// this many reliable messages for a viewer and closes a viewer that needs
-/// more, so a second batch is only sent where both still fit.
-const MESSAGE_BUDGET: u32 = 512;
+/// more, so a second batch is only sent where both still fit. Two batches of
+/// the largest frame (510 tiles at 1920x1080) are 1030 messages, which leaves
+/// the rest of the queue to everything else on that stream.
+const MESSAGE_BUDGET: u32 = 2048;
 /// Bytes that unacknowledged batches may hold together; the same gateway
 /// queue is bounded to this many.
 const BYTE_BUDGET: u64 = 16 * 1024 * 1024;

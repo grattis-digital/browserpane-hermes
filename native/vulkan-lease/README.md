@@ -211,14 +211,15 @@ two (`src/live/flight.rs`). An ACK is accepted for the oldest of them only; a
 rejection of either, an ACK for the newer one first, a reset command or the
 ACK timeout drops the list and forces a full refresh, and the out-of-order
 case also returns the worker to a window of one. A second packet is written
-only if both fit 512 stream messages and 16 MiB, the gateway's queue for one
-viewer, assuming the largest packet of the frame size. The run drives the same
+only if both fit 2048 stream messages and 16 MiB, the gateway's queue for one
+viewer, assuming the largest packet of the frame size; two of the largest
+(515 messages each at 1920×1080) do. The run drives the same
 `Tail` and list calls without leases or a socket: two packets in flight
 confirmed in order (the second referencing a tile only the unconfirmed first
 one defined), an unchanged frame behind an unconfirmed one, a receiver that
 lost its cache and rejects the older of two, a reset between two, stale and
-out-of-order ACKs, a demoted window and a disconnect, at 1280×720; and the
-bound at 1365×767 and 1920×1080. The receiver applies packets in arrival
+out-of-order ACKs, a demoted window and a disconnect, at 1280×720, 1365×767
+and 1920×1080. The receiver applies packets in arrival
 order, applies nothing but a refresh after a failure, and checks every pixel.
 The report has the counts and a digest of all bytes written per geometry; the
 Docker build runs it for every tail variant and requires equal digests. It

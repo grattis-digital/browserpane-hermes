@@ -169,14 +169,14 @@ RUN variants=$(grep -o '{"name":"[a-z0-9]*","stages"' /build/vulkan-stages-softw
 # just written and a receiver applies them in order, through a rejection, a
 # reset, stale and out-of-order acknowledgements and a disconnect, with every
 # pixel checked. Every stage list must write the same bytes here as well.
-RUN timeout 180 ./vulkan-probe --software --validate --tail-window > /build/vulkan-window-software.json \
+RUN timeout 600 ./vulkan-probe --software --validate --tail-window > /build/vulkan-window-software.json \
     && digests=$(grep -o '"digest":"[0-9a-f]*"' /build/vulkan-window-software.json) \
     && test "$(echo "$digests" | wc -l)" -eq 3 \
     && variants=$(grep -o '{"name":"[a-z0-9]*","stages"' /build/vulkan-stages-software.json | cut -d'"' -f4) \
     && default=$(echo $variants | cut -d' ' -f1) \
     && for variant in $variants; do \
       test "$variant" = "$default" && continue; \
-      timeout 180 ./vulkan-probe --software --validate --tail-window "--tail-variant=$variant" \
+      timeout 600 ./vulkan-probe --software --validate --tail-window "--tail-variant=$variant" \
            > "/build/vulkan-window-$variant.json" \
       && test "$(grep -o '"digest":"[0-9a-f]*"' "/build/vulkan-window-$variant.json")" = "$digests" || exit 1; \
       echo "tail variant $variant: window run identical to $default"; \

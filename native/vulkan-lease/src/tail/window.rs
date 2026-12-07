@@ -258,7 +258,7 @@ fn require_refresh(transit: &Transit) {
     require!(packet.skipped == 0 && packet.refs == 0 && packet.scroll == 0);
 }
 
-/// The whole protocol at a size where two full batches fit the window.
+/// The whole protocol at one size; two full batches fit the queue at each.
 fn protocol(source: &Source<'_>, variant: Variant, size: (u32, u32)) -> Counters {
     let mut tx = Sender::open(source, variant, size, 2);
     let mut rx = Receiver::default();
@@ -379,35 +379,6 @@ fn protocol(source: &Source<'_>, variant: Variant, size: (u32, u32)) -> Counters
     counters
 }
 
-/// At sizes where two full batches do not fit, the window opens only behind
-/// a small packet, or not at all.
-fn bounded(source: &Source<'_>, variant: Variant, size: (u32, u32)) -> Counters {
-    let tiles = size.0.div_ceil(64) * size.1.div_ceil(64);
-    let mut tx = Sender::open(source, variant, size, 2);
-    let mut rx = Receiver::default();
-    let cold = tx.must_send(0);
-    require_refresh(&cold);
-    require!(cold.packet.fills + cold.packet.qoi == tiles);
-    require!(!tx.may_send()); // a full batch is alone in flight
-    rx.shows(&cold);
-    tx.applied(&cold);
-    let small = tx.must_send(1);
-    let opens = tx.flight.room(tiles + BATCH_FRAMING, TAIL_OUTPUT_BYTES);
-    require!(tx.may_send() == opens);
-    if opens {
-        let copy = tx.must_send(5);
-        require!(!tx.may_send());
-        rx.shows(&small);
-        tx.applied(&small);
-        rx.shows(&copy);
-        tx.applied(&copy);
-    } else {
-        rx.shows(&small);
-        tx.applied(&small);
-    }
-    tx.close()
-}
-
 /// Runs the evidence sequence with the stages of `variant` and prints its
 /// JSON document.
 pub fn tail_window_main(pipeline: &Pipeline, validation: bool, variant: Variant) -> i32 {
@@ -428,18 +399,10 @@ pub fn tail_window_main(pipeline: &Pipeline, validation: bool, variant: Variant)
     );
     for (index, (w, h)) in DIMENSIONS.into_iter().enumerate() {
         source.resize(w, h);
-        let counters = if index == 0 {
-            let counters = protocol(&source, variant, (w, h));
-            require!(counters.sent == 19 && counters.overlapped == 7);
-            require!(counters.unchanged == 1 && counters.refreshes == 5);
-            require!(counters.gaps == 1 && counters.rejected == 1);
-            counters
-        } else {
-            bounded(&source, variant, (w, h))
-        };
-        // 1365x767 opens the window behind a small packet; 1920x1080 never.
-        require!(index != 1 || counters.overlapped == 1);
-        require!(index != 2 || counters.overlapped == 0);
+        let counters = protocol(&source, variant, (w, h));
+        require!(counters.sent == 19 && counters.overlapped == 7);
+        require!(counters.unchanged == 1 && counters.refreshes == 5);
+        require!(counters.gaps == 1 && counters.rejected == 1);
         print!(
             "{}{{\"width\":{w},\"height\":{h},\"sent\":{},\"overlapped\":{},\"unchanged\":{},\
              \"refreshes\":{},\"applied\":{},\"rejected\":{},\"gaps\":{},\"stale\":{},\

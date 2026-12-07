@@ -96,11 +96,12 @@ With a window of two:
   authorizes or ends hardware video. While a region is active the window is
   therefore one.
 - At most two batches are ever unacknowledged, and the second is only sent if
-  both fit the gateway's queue for one viewer (512 messages and 16 MiB; a viewer
-  that needs more is disconnected to resynchronize). The check assumes the
-  largest batch the frame size can produce. Two full 1280×720 batches fit. At
-  1365×767 a second batch is sent only behind a small one, and at 1920×1080
-  never, so the setting does nothing there.
+  both fit the gateway's queue for one viewer (2048 messages and 16 MiB; a
+  viewer that needs more is disconnected to resynchronize). The check assumes
+  the largest batch the frame size can produce. Since patch `0040` two full
+  batches fit at every size up to 1920×1080, where one is 515 messages. With
+  a gateway from before that patch the queue held 512 messages, so the browser
+  image must be built from the same tree as the display image.
 
 The viewer part is patch `0039`: it remembers each batch in flight and
 acknowledges it when that batch has been drawn, and a snapshot retires the
@@ -499,7 +500,7 @@ its existing same-rectangle re-entry limitation.
 Patch `0030-video-stability-and-delivery.patch` adds bounded independent gateway
 delivery lanes. Reliable tile/control/codec bytes retain stream order; video
 datagrams wait for preceding codec/keyframe writes, not unrelated tile writes.
-The queues cap at 512 reliable messages and 256 video fragments, with a shared
+The queues cap at 2048 reliable messages (512 before patch `0040`) and 256 video fragments, with a shared
 16 MiB + 5 byte budget (one maximum protocol frame), including in-flight writes.
 Overflow reconnects only the affected viewer for a fresh snapshot; no dependent
 tile or arbitrary H.264 delta is silently dropped. Network congestion and the

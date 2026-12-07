@@ -77,13 +77,20 @@ is unchanged.
   newer batch is encoded against the unconfirmed one; any rejection, reset,
   out-of-order acknowledgement or timeout drops both, and the next batch is a
   full refresh. Batches with a video region still wait, and a second batch is
-  only sent where both fit the gateway's queue for one viewer, which excludes
-  1920×1080. The viewer now acknowledges each batch by its own completion.
+  only sent where both fit the gateway's queue for one viewer. The viewer now
+  acknowledges each batch by its own completion.
   Packet bytes are unchanged; with the default the worker behaves as before.
   Unit tests and a software evidence run (`--tail-window`). On one Raspberry
   Pi 4 at 1280 pixels wide, with present pacing, heavy pages delivered 1.5 to
   1.8 times the batches of a window of one, with exact pixels and no
   out-of-order acknowledgement; see `docs/BPH_00009_GPU_LAB_PLAN.md`.
+- Gateway (patch 0040) and Vulkan worker: a viewer's reliable queue and the
+  hub's fan-out hold 2048 messages instead of 512 and 1024, and the worker's
+  budget follows, so the acknowledgement window of two can open at every size
+  up to 1920×1080 instead of only where two batches stayed under 512 messages.
+  The 16 MiB byte budget per viewer is unchanged. The software evidence run
+  now drives the whole protocol at all three sizes. Not yet run on V3D at
+  1920×1080.
 - Optional `vulkan-v3dv-statistics` build target: the instruction and thread
   counts Mesa's V3D compiler reports for the tail programs, on Mesa's no-op
   DRM shim. Compile statistics without hardware, not timings.

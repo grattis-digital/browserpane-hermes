@@ -1,0 +1,59 @@
+diff --git a/code/apps/bpane-gateway/src/session_hub.rs b/code/apps/bpane-gateway/src/session_hub.rs
+index cbc6631..05b0354 100644
+--- a/code/apps/bpane-gateway/src/session_hub.rs
++++ b/code/apps/bpane-gateway/src/session_hub.rs
+@@ -24,8 +24,11 @@ pub use self::types::{
+     BrowserClientRole, ClientHandle, ResizeResult, SessionTerminationReason, SubscribeError,
+ };
+ 
+-/// Broadcast channel capacity. At 30fps, 1024 frames is ~34 seconds of buffer.
+-const BROADCAST_CAPACITY: usize = 1024;
++/// Broadcast channel capacity, in frames of any kind. A viewer whose task has
++/// not taken this many is closed for a snapshot reconnect. It is not smaller
++/// than a viewer's reliable queue, so that two unacknowledged GPU tile batches
++/// (up to 1030 frames) written in one burst are judged by that queue's bound.
++pub(crate) const BROADCAST_CAPACITY: usize = 2048;
+ 
+ /// Central fan-out/merge coordinator for a single host agent session.
+ ///
+diff --git a/code/apps/bpane-gateway/src/transport/egress_lanes.rs b/code/apps/bpane-gateway/src/transport/egress_lanes.rs
+index 5329e9c..7beadf2 100644
+--- a/code/apps/bpane-gateway/src/transport/egress_lanes.rs
++++ b/code/apps/bpane-gateway/src/transport/egress_lanes.rs
+@@ -9,7 +9,13 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
+ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+ 
+ const BYTE_LIMIT: usize = 16 * 1024 * 1024 + 5; // one maximum legal wire frame
+-const RELIABLE_PACKETS: usize = 512;
++// A GPU tile batch is at most 515 messages (510 tiles at 1920x1080 and its
++// framing), and the capture worker may have two unacknowledged at once. The
++// queue holds both with room for control messages; memory stays bounded by
++// BYTE_LIMIT, which counts queued and in-flight bytes whatever their number.
++const GPU_TILE_BATCH_MESSAGES: usize = 515;
++const RELIABLE_PACKETS: usize = 2048;
++const _: () = assert!(RELIABLE_PACKETS >= 3 * GPU_TILE_BATCH_MESSAGES);
+ const VIDEO_PACKETS: usize = 256;
+ // Below this a frame stays one contiguous write: copying it is cheaper than a
+ // second stream write. At or above it the payload buffer is shared instead.
+diff --git a/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs b/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs
+index 55b9c21..73de967 100644
+--- a/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs
++++ b/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs
+@@ -100,6 +100,17 @@ async fn reliable_order_and_inflight_byte_budget_are_preserved() {
+     assert_eq!(budget.available_permits(), BYTE_LIMIT);
+ }
+ 
++#[test]
++fn two_unacknowledged_gpu_tile_batches_fit_a_stalled_reliable_lane() {
++    // Nothing drains: the viewer's stream is blocked for both batches.
++    let (mut lanes, _reliable, _video) = EgressLanes::new();
++    for _ in 0..2 * GPU_TILE_BATCH_MESSAGES {
++        lanes.reliable(Bytes::from_static(b"tile"), false).unwrap();
++    }
++    // The hub's fan-out must not be the tighter bound for such a burst.
++    assert!(crate::session_hub::BROADCAST_CAPACITY >= RELIABLE_PACKETS);
++}
++
+ #[test]
+ fn overflow_is_explicit_and_cancellation_releases_every_permit() {
+     let (mut lanes, reliable, video) = EgressLanes::new();

@@ -165,23 +165,21 @@ fn a_second_packet_needs_both_to_fit_the_queue_behind_the_sender() {
         messages,
         bytes,
     };
-    // Two full 1280x720 batches fit; that is the case the window is for.
+    // Two full batches fit at every size, the largest included.
+    for (width, height) in [(1280, 720), (1365, 767), (1920, 1080)] {
+        let mut flight = Flight::new(2);
+        flight.push(packet(full(width, height), 1 << 20));
+        assert!(flight.room(full(width, height), 9 << 20));
+    }
+    assert_eq!(full(1920, 1080), 515);
+    assert!(2 * full(1920, 1080) <= MESSAGE_BUDGET);
+    // The bound itself: what is in flight and the largest next batch together.
     let mut flight = Flight::new(2);
-    flight.push(packet(full(1280, 720), 1 << 20));
-    assert!(flight.room(full(1280, 720), 9 << 20));
-    assert!(2 * full(1280, 720) <= MESSAGE_BUDGET);
-    // A full 1920x1080 batch never shares the queue, however small the other.
+    flight.push(packet(MESSAGE_BUDGET - full(1920, 1080), 10));
+    assert!(flight.room(full(1920, 1080), 9 << 20));
+    let mut flight = Flight::new(2);
+    flight.push(packet(MESSAGE_BUDGET - full(1920, 1080) + 1, 10));
     assert!(!flight.room(full(1920, 1080), 9 << 20));
-    let mut flight = Flight::new(2);
-    flight.push(packet(BATCH_FRAMING, 10));
-    assert!(!flight.room(full(1920, 1080), 9 << 20));
-    // In between it depends on what is in flight.
-    let mut flight = Flight::new(2);
-    flight.push(packet(MESSAGE_BUDGET - full(1365, 767), 10));
-    assert!(flight.room(full(1365, 767), 9 << 20));
-    let mut flight = Flight::new(2);
-    flight.push(packet(MESSAGE_BUDGET - full(1365, 767) + 1, 10));
-    assert!(!flight.room(full(1365, 767), 9 << 20));
     // Bytes are bounded the same way.
     let mut flight = Flight::new(2);
     flight.push(packet(BATCH_FRAMING, 7 << 20));
