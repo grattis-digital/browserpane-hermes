@@ -70,6 +70,10 @@ Configuration, packaging and start-up of the browser itself.
   container scanned it again at its first font lookup (45 ms against 4 ms in a
   local arm64 container; more on a Pi's processor and SD card). The build fails
   if any font directory still needs a cache write.
+- Compact MCP: the first attach to Chromium may take 60 seconds instead of 10.
+  Playwright waits for every open page, and a restarted browser restores and
+  loads its tabs at the same time; a slower attach ended the container, which
+  then restored the same tabs again.
 
 ## Unreleased — GPU mode stability and performance lab
 

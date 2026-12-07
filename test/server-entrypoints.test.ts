@@ -21,6 +21,14 @@ test('compact MCP exits with its own status when its CDP link is lost, and the w
   assert.match(await readFile('compose.yaml', 'utf8'), /browserpane:\n(?: {4}.*\n)*? {4}restart: unless-stopped\n/);
 });
 
+test('compact MCP gives its first attach time for a browser that restores and loads its tabs', async () => {
+  // Playwright waits for every open page; a slow attach would otherwise end the container and restore them again.
+  const runtime = await readFile('server/compact/main.ts', 'utf8');
+  assert.match(runtime, /static readonly attachTimeoutMs = 60_000;/);
+  assert.match(runtime, /chromium\.connectOverCDP\(endpoint, \{ timeout: CompactRuntime\.attachTimeoutMs \}\)/);
+  assert.doesNotMatch(runtime, /connectOverCDP\([^)]*timeout: \d/);
+});
+
 test('static files release their descriptor when the client disconnects mid-transfer', async () => {
   const source = await readFile('server/main.ts', 'utf8');
   assert.match(source, /const stream = createReadStream\(file\[0\]\);\n(?:.*\n)?\s*response\.once\('close', \(\) => \{? ?stream\.destroy\(\);? ?\}?\);/);

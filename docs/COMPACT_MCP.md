@@ -408,6 +408,13 @@ restarting the container or the viewer. MCP sessions, observations and refs from
 before the relaunch are gone; clients reconnect and observe again. More than
 three such losses within a minute, or a browser that does not come back within a
 minute, end the container so its restart policy starts everything fresh.
+The engine's first attach to Chromium may take up to 60 seconds (previously 10):
+Playwright waits for every open page, and a restarted browser restores and loads
+all its tabs at the same time. In a local container limited to a quarter of one
+fast core, an attach during the restore of seven synthetic tabs took 3.6 seconds
+against 0.6 seconds with a whole core; a Pi starting real sites and extensions
+needs more. A failed attach still ends the container, which restores the same
+tabs again, so the longer budget avoids a restart rather than hiding a fault.
 Downloads that compact mode has forwarded to `/shared/downloads` are removed from
 Playwright's private artifact directory; the legacy mode still keeps its copies.
 
