@@ -18,6 +18,19 @@ changes either needs `VIEWER_CACHE_ENTRIES` in
 `native/vulkan-lease/src/tail/history.rs` and the reasoning beside it to
 follow.
 
+Patch `0041-selectable-dummy-display-number.patch` changes only
+`deploy/start-host.sh`: the display number, fixed at 99, is taken from
+`BPANE_X11_DISPLAY` (0 to 999, default 99, anything else exits with status 64),
+and the `dummy` backend removes the lock and socket of that number and starts
+its Xorg on it. Without the variable nothing changes. The bundle sets it to 98
+in one case only: a container of the GPU layer that starts the CPU pipeline
+because the GPU device stalled (`runtime/gpu-stall-gate.sh`). That container
+shares the display service's X11 socket volume, and a second server on 99 would
+remove or replace the display's socket there. The patch adds no listener beyond
+the dummy server's existing Unix socket, and no host, gateway, viewer or wire
+change. It can be dropped by a consumer that never runs two X servers on one
+socket directory.
+
 Patch `0040-gateway-queue-two-gpu-tile-batches.patch` is gateway-only and
 changes no wire format, listener or setting. `0030` bounded a viewer's reliable
 queue to 512 messages and upstream's hub fans frames out through a broadcast
@@ -238,6 +251,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0038 gateway connection admission | Gateway `transport.rs`, `transport/admission.rs` | Concurrent, deadline-bounded handshakes; one stalled peer no longer blocks later viewers |
 | 0040 gateway queue for two GPU tile batches | Gateway `session_hub.rs`, `transport/egress_lanes.rs` | A viewer's reliable queue and the hub's fan-out hold 2048 messages instead of 512 and 1024; the byte budget is unchanged |
 | 0039 viewer GPU acknowledgement per batch | Client `render/gpu-frame-ack.ts`, `tile-compositor.ts` | Each GPU batch in flight is acknowledged by its own completion; a snapshot retires older ones |
+| 0041 selectable dummy display number | `deploy/start-host.sh` | `BPANE_X11_DISPLAY` names the display the start script uses and, for the `dummy` backend, owns; 99 without it |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback

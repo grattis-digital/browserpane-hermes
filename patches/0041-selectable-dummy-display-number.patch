@@ -1,0 +1,26 @@
+diff --git a/deploy/start-host.sh b/deploy/start-host.sh
+index 05c6548..d2e61c5 100644
+--- a/deploy/start-host.sh
++++ b/deploy/start-host.sh
+@@ -118,12 +118,18 @@
+ 
+ validate_browser_local_file_policy "$BPANE_CHROMIUM_POLICY_FILE"
+ 
+-export DISPLAY=:99
++# The display number is 99 unless the supervisor names another one, so that a
++# server this script owns never takes the socket path of an external display.
++BPANE_X11_DISPLAY="${BPANE_X11_DISPLAY:-99}"
++case "$BPANE_X11_DISPLAY" in
++  ''|*[!0-9]*|????*) echo 'BPANE_X11_DISPLAY must be a display number from 0 to 999' >&2; exit 64 ;;
++esac
++export DISPLAY=":${BPANE_X11_DISPLAY}"
+ case "${BPANE_X11_BACKEND:-dummy}" in
+   dummy)
+     # Only this backend owns these locks and the Xorg process.
+-    rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+-    Xorg :99 -noreset -config /etc/X11/xorg-dummy.conf -nocursor 2>/dev/null &
++    rm -f "/tmp/.X${BPANE_X11_DISPLAY}-lock" "/tmp/.X11-unix/X${BPANE_X11_DISPLAY}"
++    Xorg "$DISPLAY" -noreset -config /etc/X11/xorg-dummy.conf -nocursor 2>/dev/null &
+     sleep 1
+     xrandr --newmode "1280x720_60.00" 74.48 1280 1344 1472 1664 720 723 728 748 -hsync +vsync 2>/dev/null || true
+     xrandr --addmode DUMMY0 "1280x720_60.00" 2>/dev/null || true
