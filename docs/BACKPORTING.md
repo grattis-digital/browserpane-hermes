@@ -72,6 +72,49 @@ pixels, and fails with the slot-reuse flushes removed. Backport the three
 `render/webgl-tile-atlas*.ts` files, the exported shader helpers of
 `render/webgl-tile-program.ts` and `webgl-tile-atlas.test.ts` together.
 
+Patch `0046-urgent-stream-for-cursor-and-audio.patch` changes the gateway and
+the viewer together but no frame format. The gateway sent every reliable frame
+on the one bidirectional stream, so a cursor or audio frame waited behind all
+tile bytes queued before it and behind any of them lost on the way. A viewer
+may now ask for an urgent stream with `urgent_stream=1` in its connect URL
+(exactly `1`; other values and other names are ignored), and the gateway grants
+it only with `--quic-urgent-stream` (`BPANE_GATEWAY_QUIC_URGENT_STREAM`, off by
+default). It then opens one server-initiated unidirectional stream with a
+higher QUIC send priority and queues `Cursor` and `AudioOut` frames there,
+after the same per-viewer policy checks, in a lane that shares the 16 MiB byte
+budget of `0030` and fails closed on overflow like the main lane. If the stream
+cannot be opened within a second, those frames stay on the main stream. The
+viewer adds the parameter whenever its transport runtime has a receiver for
+such streams, reads each with the same frame parser and routes the frames as
+before. Each stream keeps its own order; a cursor or audio frame is no longer
+ordered against tiles, video or control frames. The pinned viewer routes both
+channels by themselves and resets cursor state only at teardown; a consumer
+whose viewer ties them to other frames must check that before enabling the
+setting. One visible case is known: a pointer shape replayed to a joining
+viewer on the main stream can arrive after a newer one sent on the urgent
+stream, and then shows until the shape next changes. An old viewer never asks; an old
+gateway ignores the unknown parameter. It depends on `0045` for the setting and
+on `0030`/`0037` for the lanes. Backport the cases in `egress_lanes_tests.rs`,
+`tests/request.rs`, `app/tests.rs`, `session-transport-runtime.test.ts`,
+`session-runtime-factory.test.ts` and `session.test.ts` with it.
+
+Patch `0045-gateway-quic-link-settings-and-benchmark.patch` is gateway-only
+and changes no wire format or listener. The gateway built its WebTransport
+server with the transport library's defaults plus a 3 s keep-alive. It now
+builds the same configuration through `transport/link.rs`, which adds two
+settings: `--quic-congestion` (`BPANE_GATEWAY_QUIC_CONGESTION`: `cubic`, the
+library default; `bbr`; `new-reno`) and `--quic-initial-window`
+(`BPANE_GATEWAY_QUIC_INITIAL_WINDOW`, 2400 to 4194304 bytes, unset keeps the
+controller's). Unset, the configuration is the previous one; a unit test
+compares the two field by field. It enables wtransport's `quinn` feature, which
+only exposes the QUIC library the crate already uses: `Cargo.lock` does not
+change. The patch also adds `transport/link_bench.rs`, an ignored benchmark
+that drives the real gateway path between a synthetic host socket and a
+scripted viewer (`scripts/link-bench.sh` in this repository); it is test code
+only. A newer wtransport must still accept a custom `TransportConfig` and
+expose quinn's congestion controller factories, or the settings go with the
+dependency bump.
+
 Patch `0041-selectable-dummy-display-number.patch` changes only
 `deploy/start-host.sh`: the display number, fixed at 99, is taken from
 `BPANE_X11_DISPLAY` (0 to 999, default 99, anything else exits with status 64),
@@ -309,6 +352,8 @@ Paths below are relative to upstream `code/`. Host means
 | 0042 viewer QOI word decoder | Client `qoi.ts` | Same pixels and accepted inputs, a 32-bit word per pixel and one index write per run |
 | 0043 viewer decodes tiles ahead | Client `tile-compositor.ts`, `render/tile-predecoder.ts`, QOI/Zstd tile renderers, `render/tile-draw-runtime.ts` | Payloads decode in bounded tasks while their batch arrives; cache, misses and draws stay in order at apply; a batch is acknowledged before later batches decode |
 | 0044 viewer WebGL tile atlas | Client `webgl-compositor.ts`, `render/webgl-tile-atlas*.ts`, `render/webgl-tile-program.ts` | Tiles up to 64×64 upload into one atlas and draw instanced; every other renderer operation flushes first; slots in use are reused only after a flush |
+| 0045 gateway QUIC link settings and benchmark | Gateway `Cargo.toml`, `app.rs`, `config/gateway.rs`, `transport.rs`, `transport/{link,link_bench}.rs` | Opt-in congestion controller and initial window for the viewer link; ignored loopback benchmark |
+| 0046 urgent stream for cursor and audio | Gateway `config/gateway.rs`, `transport.rs`, `transport/{egress,egress_lanes,request,session_task,link,link_bench}.rs`; client `session-transport-runtime.ts`, `session-stream-reader-runtime.ts`, `session-runtime-factory.ts` | Opt-in prioritised stream so pointer and sound frames do not wait behind tile bytes or tile losses |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback

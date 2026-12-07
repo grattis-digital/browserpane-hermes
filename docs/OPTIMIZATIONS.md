@@ -105,8 +105,10 @@ change that could not be qualified here:
   channel, so recovery after video loss waits for its keyframe interval.
 - **Congestion-driven bitrate.** The gateway's estimate never reaches the
   host; routing it today would override the configured encoder rate. It needs
-  host-side scaling relative to the configured rate and QUIC path statistics
-  that the current transport dependency does not expose.
+  host-side scaling relative to the configured rate. (This list said the
+  transport dependency did not expose QUIC path statistics; its `quinn`
+  feature does, and the link benchmark of patch `0045` reads round trip,
+  congestion window and losses from it.)
 - **Frame acknowledgement and queue-depth pacing**, a pointer-shape cache and
   mandatory capability negotiation from the web client. The gateway already
   implements negotiation; enabling it adds a per-frame check for every viewer
@@ -199,6 +201,105 @@ viewer built from the patch set before and after, at window one and two, on
 the viewer devices actually used. The reductions above depend on the viewer
 device's CPU and GPU and on the link's arrival time, not on the Pi; an
 integrated mobile GPU may gain more or less from the atlas than this laptop.
+
+## Viewer link under delay and loss (patches 0045–0046)
+
+The real complaint is a remote viewer: tens of milliseconds of delay, limited
+bandwidth, some loss. Nothing had measured that. `scripts/link-bench.sh` (see
+[CONTRIBUTING.md](../CONTRIBUTING.md)) sends pages of three GPU tile batches of
+510 tiles and about 850 kB each, 2.6 MB a page (the top of the recorded 1.2 to
+2.6 MB), from a synthetic host socket through the real gateway path to a
+scripted WebTransport viewer, 12 pages per run with an acknowledgement window
+of two. The viewer acknowledges a batch as soon as its end arrives; it decodes
+and draws nothing, so these are transport times only. A 7-byte cursor frame is
+sent halfway through the first batch of every page ("busy") and again 400 ms
+after the page ("idle"). Profiles are `tc netem` on the container's loopback,
+in both directions: `wan30` is 15 ms each way (30 ms round trip) and 50 Mbit/s,
+`wan30-loss` adds 0.5 % random loss, `wan80-loss` is 40 ms each way, 20 Mbit/s
+and 1 % loss. One run per cell on a Linux arm64 container of a laptop VM,
+with other containers active; p50 over 12 pages with the maximum in brackets.
+
+**Congestion controller (0045).** Page time, without the urgent stream:
+
+| Profile | `cubic` (default) | `bbr` |
+| --- | --- | --- |
+| loopback, no netem | 6.9 ms (11.2) | 7.8 ms (68.7) |
+| `wan30` | 486 ms (587) | 485 ms (498) |
+| `wan30-loss` | 3,475 ms (4,521) | 535 ms (556) |
+| `wan80-loss` | 13,136 ms (16,278) | 1,360 ms (1,413) |
+
+Without loss both controllers fill the emulated link. With 0.5 to 1 % random
+loss CUBIC cuts its window at each loss and spends most of a page below the
+link rate, as its loss-based design implies; BBR does not treat random loss as
+congestion. A later run of the lossy cells from the patched gateway, urgent
+stream off, gave 3,731 and 13,023 ms for CUBIC and 539 and 1,360 ms for BBR.
+On plain loopback BBR's tail was worse in this run. The library marks its BBR
+experimental, so it stays opt-in.
+
+On `wan30` with CUBIC the slowest page, presumably the first after the
+connection, took 580 ms with the default 12 kB initial window and 509 and
+503 ms with
+`BPANE_GATEWAY_QUIC_INITIAL_WINDOW` at 256 KiB and 1 MiB; the median page was
+487 ms in all three. One run each: a hint for the first page after a connect
+or reconnect, not a result. A large initial window sends a burst into an
+unknown path, so it also stays opt-in.
+
+**Urgent stream (0046).** Cursor frame latency while a page is in flight, with
+the stream off and on, from the patched gateway:
+
+| Profile | Controller | Idle | Busy, off | Busy, on |
+| --- | --- | --- | --- | --- |
+| `wan30` | `cubic` | 18 ms | 88 ms (204) | 36 ms (50) |
+| `wan30` | `bbr` | 18–19 ms | 89 ms (253) | 71 ms (91) |
+| `wan30-loss` | `cubic` | 17–18 ms | 457 ms (787) | 46 ms (62) |
+| `wan30-loss` | `bbr` | 18–19 ms | 313 ms (328) | 60 ms (84) |
+| `wan80-loss` | `cubic` | 42–44 ms | 1,862 ms (2,571) | 133 ms (145) |
+| `wan80-loss` | `bbr` | 43 ms | 805 ms (885) | 160 ms (205) |
+
+An earlier build that differed only by the batched writes described below gave
+the same picture (for example 479 to 20 ms for `wan30-loss` with `cubic`, and
+1,859 to 126 ms for `wan80-loss`). On plain loopback both were about 1 to 2 ms;
+those runs were disturbed by other work on the machine and are not tabulated.
+
+Off, the cursor frame waits behind the rest of the page's queued tile bytes
+and behind every lost tile packet ahead of it on the one reliable stream. On,
+QUIC sends it first and a tile loss no longer holds it. What remains above the
+idle time is the emulated link's own queue, which the controller fills; page
+times were unchanged within run-to-run variation. Audio frames take the same
+path but were not measured separately.
+
+**Acknowledgement window (not changed here).** With small updates the round
+trip, not the bandwidth, limits the GPU path. Pages of ten batches of 40 tiles
+and 60 kB on `wan30` took 551 ms with one unacknowledged batch allowed, 219 ms
+with two and 166 ms with four: about 18, 46 and 60 batches a second. The
+capture worker's `BPANE_GPU_ACK_WINDOW` defaults to one and accepts at most
+two; on a remote link that bounds the update rate before bandwidth does. This
+benchmark acknowledges on arrival, without the viewer's drawing time, so the
+real bound is lower. A window sized to the path belongs to the worker and the
+viewer and was not changed here.
+
+**Batched writes: measured, not kept.** Handing a viewer's queued frames to
+QUIC in one call, without a copy and with one lock and wake-up per batch
+instead of per frame, changed nothing measurable: over 300 loopback pages the
+gateway used 5.1 ms of CPU per page before and 5.2 ms after, with the same page
+and probe times, and the netem profiles are bound by the emulated link. Most of
+the gateway's CPU per page here is QUIC packet work, not the per-frame
+hand-off. The same held on the host for GPU output (buffered reads from the
+capture worker's socket, buffered writes to the gateway's, without the extra
+forwarding task): a throwaway forwarding benchmark of 868 kB batches measured
+0.60 ms of host CPU per batch before and 0.60 to 0.77 ms after, and 0.75 to
+1.0 ms from the worker's write to the gateway-side decoder either way. Neither
+change is in the patch series. Both might matter on the Pi's slower cores,
+which was not measured.
+
+Not measured here: a real remote network, a real browser (its receive windows
+and acknowledgement timing are assumed), the Raspberry Pi's CPU, and decode
+and draw time, which the 20–65 ms acknowledgement round trip measured on a
+wired LAN includes. The transport-only acknowledgement in this benchmark took
+1.5–2 ms on loopback, so on hardware most of that round trip is likely the
+viewer and the device, not the link; that is an inference, not a measurement.
+On hardware, compare the same page with each setting off and on, over the
+remote path, and record the round trip, loss and bandwidth of that path.
 
 ## Historical Raspberry Pi evidence
 

@@ -286,6 +286,15 @@ operator credentials or live profiles. Fixed-fixture approval must never be reus
 for arbitrary user workflows. Raw reports and their isolated failure logs stay
 private; cleanup validates exact ownership and removes only test resources.
 
+The viewer-link settings (`BPANE_GATEWAY_QUIC_*`, see
+[CONFIGURATION.md](CONFIGURATION.md)) add no listener, port or credential. The
+optional urgent stream is a second stream inside an already authenticated viewer
+connection; it carries only the cursor and audio frames that viewer already
+receives on the main stream, after the same per-viewer policy checks. The link
+benchmark (`scripts/link-bench.sh`) runs in a disposable toolchain container
+with no network, all capabilities dropped except `NET_ADMIN` for `tc` on its own
+loopback, a read-only source mount and synthetic frames only.
+
 Optional `BPANE_MCP_TIMINGS=1` records only tool/phase names, monotonic durations,
 counts, result size and stable error code in the already bounded container log.
 It deliberately omits URLs, page text, accessible names, selectors and input

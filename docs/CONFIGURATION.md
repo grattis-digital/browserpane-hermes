@@ -297,6 +297,28 @@ the encoder's next keyframe (`BPANE_H264_GOP`, by default two seconds of
 frames) instead of showing corrupted frames. A larger keyframe interval
 lengthens that pause.
 
+## Viewer link (QUIC)
+
+Three gateway settings tune the link to the viewer, for remote viewers in
+particular. They are read from the browser container's environment, for example
+an `environment:` entry in a Compose override; nothing in the bundle sets them,
+and unset they keep the previous behaviour. All three are local, synthetic
+results so far; see "Viewer link under delay and loss" in
+[OPTIMIZATIONS.md](OPTIMIZATIONS.md) for what was and was not measured.
+
+| Variable | Values | Default | Effect |
+| --- | --- | --- | --- |
+| `BPANE_GATEWAY_QUIC_CONGESTION` | `cubic`, `bbr`, `new-reno` | `cubic` | Congestion controller for what the gateway sends. `bbr` is the transport library's experimental BBR: it does not halve its rate on each lost packet, which the benchmark shows matters on a lossy path. |
+| `BPANE_GATEWAY_QUIC_INITIAL_WINDOW` | 2400 to 4194304 bytes | the controller's (12000 for `cubic`/`new-reno`, 240000 for `bbr`) | How much the gateway may send before the first acknowledgements, which shapes the first page after a connect or reconnect on a long round trip. An invalid value stops the gateway at start. |
+| `BPANE_GATEWAY_QUIC_URGENT_STREAM` | `1`/`0` (also `true`/`false`, `on`/`off`) | `0` | Cursor and audio frames go on a second stream that QUIC sends before queued tile bytes, so they no longer wait behind a page's tiles or a lost tile packet. Only viewers that ask for it get one (the bundled viewer from patch `0046` on); others are unaffected. |
+
+The urgent stream changes ordering only between the pointer/audio frames and
+everything else; each keeps its own order. On a loss at the very start of a
+connection, a pointer shape sent on the urgent stream can arrive before the
+older shape the gateway replays to a joining viewer on the main stream, which
+then shows until the pointer shape next changes. If the stream cannot be
+opened within a second, that viewer keeps everything on the main stream.
+
 ## Troubleshooting
 
 | Symptom | Checks |

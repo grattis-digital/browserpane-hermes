@@ -42,6 +42,25 @@ CPU and GPU mode use this viewer; rebuild the images that carry its bundle.
   `scripts/check-webgl-pixels.ts` also checks exact pixels while atlas slots
   are reused within one batch.
 
+## Unreleased — viewer link under delay and loss
+
+Opt-in gateway settings for remote viewers, a viewer that can take cursor and
+audio frames on a stream of their own, and a benchmark to measure them. With
+nothing set, the link behaves as before. Evidence is a synthetic loopback
+benchmark under emulated delay, rate and loss in a container; nothing here was
+measured on a real remote network or on Raspberry Pi hardware. See
+"Viewer link under delay and loss" in `docs/OPTIMIZATIONS.md`.
+
+- Gateway: `BPANE_GATEWAY_QUIC_CONGESTION` (`cubic`, the default, `bbr` or
+  `new-reno`) and `BPANE_GATEWAY_QUIC_INITIAL_WINDOW` select the congestion
+  controller and initial window of the viewer link (patch `0045`).
+- Gateway and viewer: with `BPANE_GATEWAY_QUIC_URGENT_STREAM=1`, cursor and
+  audio frames travel on a second, higher-priority stream to viewers that ask
+  for one, so they no longer wait behind tile bytes; the bundled viewer asks
+  (patch `0046`). Rebuild the browser image for the gateway and the viewer.
+- Development: `scripts/link-bench.sh` runs the gateway's link benchmark under
+  `tc netem` profiles; the Linux test toolchain image now includes `iproute2`.
+
 ## Unreleased — GPU mode stability and performance lab
 
 Experimental work on the opt-in custom Xorg/Vulkan mode. The default CPU mode

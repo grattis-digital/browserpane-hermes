@@ -135,6 +135,11 @@ UDP connection. An HTTP reverse proxy or tunnel alone does not carry that stream
 Docker-published ports need Docker-aware firewall rules: UFW rules alone may not
 filter them as expected. See [security and firewall guidance](docs/SECURITY.md).
 
+A viewer on a link with delay and some loss can try the opt-in
+[viewer-link settings](docs/CONFIGURATION.md#viewer-link-quic): another
+congestion controller, and a separate stream that keeps the pointer and sound
+from waiting behind page updates. They are tested only on emulated links so far.
+
 **There is no viewer login or MCP authentication layer.** Anyone who can reach
 the viewer can control its logged-in browser. Keep it on a genuinely trusted
 network; never port-forward it to the Internet. MCP, browser debugging, and the
