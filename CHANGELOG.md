@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — remoting architecture study
+
+No runtime change.
+
+- `docs/BPH_00010_REMOTING_ARCHITECTURE_PLAN.md` compares both pipelines with
+  older remote-display systems from their specifications and source, measures
+  locally what a stock Chromium exposes over DevTools, and ranks directions
+  with their arithmetic, risks and smallest experiments.
+- `scripts/devtools-hint-probe.ts` is a finite diagnostic for a disposable
+  pipeline-probe container. It measures whether scroll hints pushed from an
+  isolated world arrive live and how they compare with `LayerTree` and tracing.
+  It prints counts and timings only. Its reductions are unit-tested.
+
 ## Unreleased — GPU mode stability and performance lab
 
 Experimental work on the opt-in custom Xorg/Vulkan mode. The default CPU mode
