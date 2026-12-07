@@ -6,9 +6,10 @@ import { ViewerInputProbe } from '../viewer-input-probe.ts';
 import { PilotTab } from './single-tab.ts';
 import { BatchCadence } from './batch-cadence.ts';
 import { HeavySummary, type HeavyDelivery, type HeavyProducer, type HeavyRates, type HeavyRaw } from './heavy-summary.ts';
+import type { Frame } from './frame-size.ts';
 
 type WorkloadRpc = { call(op: 'sample' | 'inspect' | 'pixels'): Promise<unknown> };
-type HeavyOwner = { readonly token: string; readonly tabState: unknown };
+type HeavyOwner = { readonly token: string; readonly tabState: unknown; readonly frame: Frame };
 // Filled in as the workload proceeds, so a failed workload keeps what it had recorded.
 export type HeavyPhase = { name: string; key: string; before?: FixtureState; after?: FixtureState; resources?: ResourceDelta;
   pipeline?: ReturnType<ViewerPipelineMetrics['observe']>; cadence?: unknown; producer?: HeavyProducer; producerRaw?: HeavyRaw; delivery?: HeavyDelivery;
@@ -44,13 +45,14 @@ export class HeavyWorkloads {
 
   static async run(page: Page, rpc: WorkloadRpc, owner: HeavyOwner, output: HeavyPhase[] = []): Promise<HeavyPhase[]> {
     const rect = await page.locator('#screen canvas').first().boundingBox();
-    assert(rect && Math.abs(rect.width - 1280) < .1 && Math.abs(rect.height - 720) < .1);
+    assert(rect && Math.abs(rect.width - owner.frame.width) < .1 && Math.abs(rect.height - owner.frame.height) < .1,
+      'The viewer does not show the frame at one CSS pixel per frame pixel');
     const geometry = RenderOracle.fixture(await rpc.call('inspect'));
     PilotTab.assertSame(owner.tabState, geometry.tabState);
     // The pointer rests over page content for every workload, so the static frame can be compared before and after.
     await page.mouse.move(rect.x + 600, rect.y + geometry.top + 300);
     await page.evaluate(ViewerInputProbe.flushHostInput);
-    let settled = (await RenderOracle.checkpoint(page, rpc)).sha256;
+    let settled = (await RenderOracle.checkpoint(page, rpc, owner.frame)).sha256;
     const changed: string[] = [];
     for (const { name, key } of HeavyWorkloads.WORKLOADS) {
       const phase: HeavyPhase = { name, key, scope: HeavyWorkloads.SCOPE };
@@ -89,7 +91,7 @@ export class HeavyWorkloads {
       phase.rates = HeavySummary.rates(producer, phase.pipeline);
       assert(after.scrollY === initial.scrollY && after.sequence === initial.sequence && after.trusted === initial.trusted,
         name + ' workload changed the static fixture state');
-      phase.oracle = await RenderOracle.checkpoint(page, rpc);
+      phase.oracle = await RenderOracle.checkpoint(page, rpc, owner.frame);
       // The settled frame must equal the one before this workload. Later workloads still run, so their records are kept.
       phase.staticFrameRestored = phase.oracle.sha256 === settled;
       if (!phase.staticFrameRestored) changed.push(name);

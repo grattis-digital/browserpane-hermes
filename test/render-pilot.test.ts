@@ -7,6 +7,7 @@ import { PassThrough } from 'node:stream';
 import { PixelWaiter, type PixelResult } from '../scripts/render-pilot/pixel-waiter.ts';
 import { RenderOracle } from '../scripts/render-pilot/oracle.ts';
 import { RenderRpc } from '../scripts/render-pilot/rpc.ts';
+import { FrameSize } from '../scripts/render-pilot/frame-size.ts';
 
 type Callback = () => void;
 type KeyInput = { key?: string; repeat?: boolean; isTrusted?: boolean };
@@ -149,6 +150,77 @@ test('RPC retains watchdog failure sent with the previous request ID', async () 
     child.stdout.write(JSON.stringify({ id: 0, error: 'watchdog root cause' }) + '\n');
     if (rejected) await rejected;
     await assert.rejects(rpc.call('sample'), /watchdog root cause/);
+    child.emit('close', 0, null);
+    await rpc.close();
+  }
+});
+
+test('frame size is one of two names, and absent means the 1280x720 default', () => {
+  assert.equal(FrameSize.from({}), FrameSize.DEFAULT);
+  assert.equal(FrameSize.from({ frameSize: '1280x720' }), FrameSize.DEFAULT);
+  assert.deepEqual(FrameSize.from({ frameSize: '1920x1080' }), { name: '1920x1080', width: 1920, height: 1080 });
+  for (const frameSize of ['1920×1080', '1920X1080', ' 1920x1080', '1024x768', '3840x2160', '', 'auto', 1920, null, true, ['1920x1080'], { width: 1920, height: 1080 }]) {
+    assert.throws(() => FrameSize.from({ frameSize }), /frameSize must be "1280x720" or "1920x1080"/, JSON.stringify(frameSize));
+  }
+});
+
+test('the larger frame is refused with the workloads and traces bound to 1280x720', () => {
+  for (const extra of [{ stockGpuWorkloads: true }, { stockGpuWorkloads: true, stockGpuTrace: true }, { nativeDamageTrace: true }]) {
+    assert.throws(() => FrameSize.from({ frameSize: '1920x1080', ...extra }),
+      new RegExp(`frameSize 1920x1080 cannot mix with ${Object.keys(extra).join(', ')} \\(1280x720 only\\)`));
+    assert.equal(FrameSize.from(extra), FrameSize.DEFAULT);
+    assert.equal(FrameSize.from({ frameSize: '1280x720', ...extra }), FrameSize.DEFAULT);
+  }
+  for (const extra of [{ heavyWorkloads: true }, { captureTimings: true }, { damageReadback: true, damageAnalysis: true }, { samplePauseMs: 300 },
+    { stockGpuWorkloads: false, stockGpuTrace: false, nativeDamageTrace: false }]) {
+    assert.equal(FrameSize.from({ frameSize: '1920x1080', ...extra }), FrameSize.LARGE);
+  }
+});
+
+test('the default frame keeps the earlier local viewport and resize sequence; both end on the configured size', () => {
+  assert.deepEqual(FrameSize.viewport(FrameSize.DEFAULT), { width: 1400, height: 900 });
+  assert.deepEqual(FrameSize.lifecycle(FrameSize.DEFAULT), [[1024, 768], [1920, 1080], [1280, 720]]);
+  assert.deepEqual(FrameSize.lifecycle(FrameSize.LARGE), [[1024, 768], [1280, 720], [1920, 1080]]);
+  for (const frame of [FrameSize.DEFAULT, FrameSize.LARGE]) {
+    // The viewer's header and status bar take up to 124 px above the canvas; less room would scale the canvas down.
+    const viewport = FrameSize.viewport(frame);
+    assert(viewport.width >= frame.width && viewport.height - 124 >= frame.height);
+  }
+});
+
+test('full-surface readback follows the frame size and returns rows top first on both backends', () => {
+  const width = 3, height = 2, top = [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255], bottom = [11, 12, 13, 255, 14, 15, 16, 255, 17, 18, 19, 255];
+  for (const backend of ['webgl2', 'canvas2d']) {
+    const calls: unknown[][] = [];
+    const context = { RGBA: 'rgba', UNSIGNED_BYTE: 'bytes',
+      // WebGL returns the bottom row first.
+      readPixels: (...args: unknown[]) => { calls.push(args.slice(0, 6)); (args[6] as Uint8Array).set([...bottom, ...top]); },
+      getImageData: (...args: unknown[]) => { calls.push(args); return { data: Uint8Array.from([...top, ...bottom]) }; } };
+    const canvas = { width, height, getContext: (kind: string) => { assert.equal(kind, backend === 'webgl2' ? 'webgl2' : '2d'); return context; } };
+    const sandbox = { window: { browserpaneSession: { getRenderDiagnostics: () => ({ backend }) } }, document: { querySelector: () => canvas },
+      Uint8Array, btoa, String, size: { width, height } };
+    const encoded: unknown = runInNewContext(`(${RenderOracle.pixels})(size)`, sandbox);
+    assert(typeof encoded === 'string');
+    assert.deepEqual([...Buffer.from(encoded, 'base64')], [...top, ...bottom], backend);
+    assert.deepEqual(calls, [backend === 'webgl2' ? [0, 0, width, height, 'rgba', 'bytes'] : [0, 0, width, height]]);
+    for (const size of [{ width: 2, height }, { width, height: 3 }, FrameSize.DEFAULT]) {
+      assert.throws(() => runInNewContext(`(${RenderOracle.pixels})(size)`, { ...sandbox, size }), /Oracle geometry/);
+    }
+  }
+});
+
+test('RPC accepts one 1920x1080 frame as a reply and still bounds a larger one', async () => {
+  const frame = 'A'.repeat(Math.ceil(1920 * 1080 * 4 / 3) * 4);
+  assert.equal(frame.length, 11059200);
+  for (const [result, failure] of [[frame, null], [frame + 'A'.repeat(2 * 1024 * 1024), /response bound/]] satisfies [string, RegExp | null][]) {
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough() });
+    const rpc = new RenderRpc(child);
+    child.stdout.write(JSON.stringify({ id: 0, result: { ready: true } }) + '\n');
+    await rpc.ready();
+    const reply = rpc.call('pixels'), line = JSON.stringify({ id: 1, result }) + '\n';
+    for (let offset = 0; offset < line.length; offset += 65536) child.stdout.write(line.slice(offset, offset + 65536));
+    if (failure) await assert.rejects(reply, failure);
+    else assert.equal(await reply, frame);
     child.emit('close', 0, null);
     await rpc.close();
   }

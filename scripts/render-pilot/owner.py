@@ -19,6 +19,7 @@ class RenderOwner:
         assert config["allowLan"] is True and config["mode"] in ("cpu", "gpu-tail")
         self.features = self.features_from(config)
         self.lab = self.lab_from(config)
+        self.frame = self.frame_from(config)
         self.custom_chromium = CustomChromium.parse(config)
         self.config, self.token = config, str(uuid.uuid4())
         self.stock_trace = StockTrace(self)
@@ -48,7 +49,8 @@ class RenderOwner:
                        "customChromium": self.custom_chromium,
                        "expected": self.expected, "originalServices": self.original,
                        "firewallBefore": self.firewall_before, "inputBefore": self.input_before,
-                       "network": None, "socketVolume": None, "firewallChain": self.firewall.chain, "cleaned": False}
+                       "network": None, "socketVolume": None, "firewallChain": self.firewall.chain, "cleaned": False,
+                       **self.frame_record()}
 
     @staticmethod
     def features_from(config):
@@ -60,6 +62,22 @@ class RenderOwner:
         assert not (features["heavyWorkloads"] and (features["nativeDamageTrace"] or features["stockGpuTrace"] or features["captureTimings"])), \
             "Heavy workloads cannot mix with tracing or capture timing logs"
         return features
+
+    # The remote frame the viewer selects and the pixel oracle captures in full.
+    FRAME_SIZES = {"1280x720": (1280, 720), "1920x1080": (1920, 1080)}
+
+    @classmethod
+    def frame_from(cls, config):
+        size, features = config.get("frameSize", "1280x720"), cls.features_from(config)
+        assert type(size) is str and size in cls.FRAME_SIZES, "frameSize must be 1280x720 or 1920x1080"
+        # Their workloads, traces and summaries assert 1280x720 geometry and are not generalised.
+        bound = [key for key in ("stockGpuWorkloads", "stockGpuTrace", "nativeDamageTrace") if features[key]]
+        assert size == "1280x720" or not bound, "frameSize " + size + " cannot mix with " + ", ".join(bound) + " (1280x720 only)"
+        return size
+
+    def frame_record(self):
+        # Named only when it is not the default, so a default run's records stay as they were.
+        return {} if self.frame == "1280x720" else {"frameSize": self.frame}
 
     # Rendering experiments for a matched A/B: none of these touches the sandbox, the
     # X11 backend, the GL backend or what the GPU readiness check requires.
@@ -277,7 +295,8 @@ class RenderOwner:
         return {"token": self.token, "mode": config["mode"], "images": self.images,
                 "features": self.features, "lab": self.lab,
                 "customChromium": custom,
-                "url": "https://" + config["hostIp"] + ":" + str(config["tcpPort"]) + "/browser/"}
+                "url": "https://" + config["hostIp"] + ":" + str(config["tcpPort"]) + "/browser/",
+                **self.frame_record()}
 
     def execute(self, *args, timeout=20):
         self.owned("browser")

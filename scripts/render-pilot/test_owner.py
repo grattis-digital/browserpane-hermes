@@ -1,8 +1,10 @@
 """Ownership regressions require neither Docker nor a Raspberry Pi."""
+import base64
 import copy
 import unittest
 from unittest.mock import Mock, patch
 from owner import RenderOwner
+from run import RenderServer
 
 
 class OwnerTests(unittest.TestCase):
@@ -156,6 +158,53 @@ class OwnerTests(unittest.TestCase):
                        {"mode": "gpu-tail", "ackWindow": None}):
             with self.subTest(config=config), self.assertRaises(AssertionError):
                 RenderOwner.lab_from(config)
+
+    def test_frame_size_is_one_of_two_names_and_recorded_only_when_not_the_default(self):
+        self.assertEqual(RenderOwner.frame_from({}), "1280x720")
+        self.assertEqual(RenderOwner.frame_from({"frameSize": "1280x720"}), "1280x720")
+        self.assertEqual(RenderOwner.frame_from({"frameSize": "1920x1080"}), "1920x1080")
+        for value in ("1920\u00d71080", "1920X1080", " 1920x1080", "1024x768", "3840x2160", "", "auto", 1920, None, True,
+                      ["1920x1080"], {"width": 1920, "height": 1080}):
+            with self.subTest(value=value), self.assertRaisesRegex(AssertionError, "frameSize must be 1280x720 or 1920x1080"):
+                RenderOwner.frame_from({"frameSize": value})
+        owner = RenderOwner.__new__(RenderOwner)
+        owner.frame = "1280x720"
+        self.assertEqual(owner.frame_record(), {})
+        owner.frame = "1920x1080"
+        self.assertEqual(owner.frame_record(), {"frameSize": "1920x1080"})
+
+    def test_larger_frame_rejects_the_workloads_and_traces_bound_to_the_default_size(self):
+        for extra in ({"stockGpuWorkloads": True}, {"stockGpuWorkloads": True, "stockGpuTrace": True}, {"nativeDamageTrace": True}):
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(AssertionError, "frameSize 1920x1080 cannot mix with " + ", ".join(extra) + r" \(1280x720 only\)"):
+                    RenderOwner.frame_from({"frameSize": "1920x1080", **extra})
+                self.assertEqual(RenderOwner.frame_from(extra), "1280x720")
+                self.assertEqual(RenderOwner.frame_from({"frameSize": "1280x720", **extra}), "1280x720")
+        for extra in ({"heavyWorkloads": True}, {"captureTimings": True}, {"damageReadback": True, "damageAnalysis": True},
+                      {"mode": "gpu-tail", "customChromium": {"sha256": "a" * 64}},
+                      {"stockGpuWorkloads": False, "stockGpuTrace": False, "nativeDamageTrace": False}):
+            with self.subTest(extra=extra):
+                self.assertEqual(RenderOwner.frame_from({"frameSize": "1920x1080", **extra}), "1920x1080")
+        # A malformed flag is still refused as a flag, whatever the frame size.
+        with self.assertRaisesRegex(AssertionError, "Experimental flags must be booleans"):
+            RenderOwner.frame_from({"frameSize": "1920x1080", "stockGpuWorkloads": 1})
+
+    def test_pixel_capture_grabs_exactly_the_owner_frame_and_takes_no_size_from_the_request(self):
+        for size, (width, height) in RenderOwner.FRAME_SIZES.items():
+            with self.subTest(size=size):
+                owner = Mock(frame=size, FRAME_SIZES=RenderOwner.FRAME_SIZES, containers={"browser": "a" * 64})
+                with patch("run.subprocess.run", return_value=Mock(stdout=bytes(width * height * 4))) as run:
+                    encoded = RenderServer.dispatch(owner, None, {"id": 1, "op": "pixels"})
+                command = run.call_args.args[0]
+                self.assertEqual(command[command.index("-video_size") + 1], size)
+                self.assertEqual(len(base64.b64decode(encoded)), width * height * 4)
+                owner.owned.assert_called_once_with("browser")
+                other = 1280 * 720 * 4 if size == "1920x1080" else 1920 * 1080 * 4
+                with patch("run.subprocess.run", return_value=Mock(stdout=bytes(other))), self.assertRaises(AssertionError):
+                    RenderServer.dispatch(owner, None, {"id": 2, "op": "pixels"})
+                with patch("run.subprocess.run") as run, self.assertRaises(AssertionError):
+                    RenderServer.dispatch(owner, None, {"id": 3, "op": "pixels", "frameSize": "1920x1080"})
+                run.assert_not_called()
 
 
 if __name__ == "__main__":

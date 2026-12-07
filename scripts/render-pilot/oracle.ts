@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import type { Page } from 'playwright-core';
 import type { ViewerPipelineSnapshot } from '../viewer-pipeline-metrics.ts';
+import { FrameSize } from './frame-size.ts';
 
 export type PixelPoint = { x: number; y: number; rgb: number[] };
 export type OracleMatch = { matched: boolean; sha256: string };
@@ -72,31 +73,31 @@ export class RenderOracle {
     return value as ResourceSample; // Every field ResourceSample names was checked above.
   }
 
-  static pixels = (): string => {
+  static pixels = ({ width, height }: { readonly width: number; readonly height: number }): string => {
     const session = window.browserpaneSession, canvas = document.querySelector<HTMLCanvasElement>('#screen canvas');
-    if (!session || canvas?.width !== 1280 || canvas.height !== 720) throw new Error('Oracle geometry');
+    if (!session || canvas?.width !== width || canvas.height !== height) throw new Error('Oracle geometry');
     let pixels: Uint8Array | Uint8ClampedArray;
     // The viewer reports which backend draws this canvas, so the matching context already exists.
     if (session.getRenderDiagnostics().backend === 'webgl2') {
-      const gl = canvas.getContext('webgl2')!, raw = new Uint8Array(1280 * 720 * 4);
-      gl.readPixels(0, 0, 1280, 720, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+      const gl = canvas.getContext('webgl2')!, raw = new Uint8Array(width * height * 4), row = width * 4;
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, raw);
       pixels = new Uint8Array(raw.length);
-      for (let y = 0; y < 720; y++) pixels.set(raw.subarray((719-y)*5120, (720-y)*5120), y*5120);
-    } else pixels = canvas.getContext('2d')!.getImageData(0, 0, 1280, 720).data;
+      for (let y = 0; y < height; y++) pixels.set(raw.subarray((height-1-y)*row, (height-y)*row), y*row);
+    } else pixels = canvas.getContext('2d')!.getImageData(0, 0, width, height).data;
     let binary = '';
     for (let i = 0; i < pixels.length; i += 32768) binary += String.fromCharCode(...pixels.subarray(i, i+32768));
     return btoa(binary);
   };
 
-  static async checkpoint(page: Page, rpc: PixelRpc): Promise<OracleMatch> {
+  static async checkpoint(page: Page, rpc: PixelRpc, frame = FrameSize.DEFAULT): Promise<OracleMatch> {
     // Expensive full-surface oracle is OUTSIDE latency/resource/wire intervals.
     // It observes; it never calls flush() or repairs the rendering under test.
     for (let attempt = 0; attempt < 4; attempt++) {
       await page.waitForTimeout(350);
       const before = Buffer.from(base64(await rpc.call('pixels')), 'base64');
-      const actual = Buffer.from(await page.evaluate(RenderOracle.pixels), 'base64');
+      const actual = Buffer.from(await page.evaluate(RenderOracle.pixels, { width: frame.width, height: frame.height }), 'base64');
       const after = Buffer.from(base64(await rpc.call('pixels')), 'base64');
-      assert.equal(actual.length, 1280 * 720 * 4);
+      assert.equal(actual.length, frame.width * frame.height * 4);
       if (!before.equals(after)) continue;
       if (actual.equals(after)) return { matched: true, sha256: createHash('sha256').update(actual).digest('hex') };
     }

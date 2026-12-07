@@ -128,6 +128,35 @@ follow each other within about 50 ms, which keeps a GPU with runtime power
 management awake; a pause longer than its autosuspend delay measures an input
 that arrives at a suspended device instead.
 
+`frameSize` (`"1280x720"` default, or `"1920x1080"`; any other value is
+rejected) is the remote frame the viewer selects, and the size of every
+full-surface comparison and of the latency observer's canvas. Set the same
+value in the local and the remote file. The owner validates its own copy,
+grabs exactly that size from X11 for the pixel oracle and never takes a size
+from a request; the run stops before the viewer starts if the two files
+differ, and a display that is smaller than the configured frame fails the
+grab. The local viewer window grows with the frame (2040 × 1260 for the larger
+one), because the viewer scales its canvas down when the window cannot hold
+the frame, and the workloads need one CSS pixel per frame pixel. In `gpu-tail`
+mode the closing resize check passes through 1024 × 768 and the other
+supported size and ends on the configured one. A size other than the default
+is recorded as `frameSize` in the report and in the owner record; with the
+default both stay exactly as they were. `1920x1080` is rejected together with
+`stockGpuWorkloads`, `stockGpuTrace` and `nativeDamageTrace`: their workloads,
+traces and summaries are written for 1280 × 720. It can be combined with
+`heavyWorkloads`, `captureTimings`, `damageReadback`, `damageAnalysis`,
+`samplePauseMs` and the rendering experiments above. Copy the changed
+`owner.py` and `run.py` into the owned `code/` directory; an older owner
+ignores the key, and the viewer side then stops the run.
+
+The larger frame is 2.25 times the pixels: one full-surface reply grows from
+about 4.9 MB to about 11 MB of text, so the comparisons outside the measured
+intervals take longer within the same owner deadlines, and memory use rises
+under the same container limits. Do not pool results of the two sizes. Of the
+heavy workloads, `canvas` and `repaint` fill the remote window and `scroll`
+flows to its width, while `layers` keeps its fixed layer sizes and positions
+and so covers a smaller share of the larger frame.
+
 `nativeDamageTrace` is a separate default-false boolean. It replaces the normal
 latency phases with six finite CDP inputs on the token-checked synthetic page,
 recording Chromium compositor/EGL events. Copy `diagnostic-cdp.ts`,

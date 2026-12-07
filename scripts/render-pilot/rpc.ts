@@ -69,7 +69,8 @@ export class RenderRpc {
   #receive(chunk: string): void {
     try {
       this.#buffer += chunk;
-      assert(this.#buffer.length <= 8 * 1024 * 1024, 'Pilot RPC response bound');
+      // The largest reply is one 1920x1080 RGBA frame as base64: 11,059,200 characters.
+      assert(this.#buffer.length <= 12 * 1024 * 1024, 'Pilot RPC response bound');
       let newline;
       while ((newline = this.#buffer.indexOf('\n')) !== -1) {
         const message: unknown = JSON.parse(this.#buffer.slice(0, newline));

@@ -58,11 +58,13 @@ class RenderServer:
             return result
         if op == "pixels":
             owner.owned("browser")
+            # The owner's validated frame size, never a number from the request: a smaller display fails the grab.
+            width, height = owner.FRAME_SIZES[owner.frame]
             output = subprocess.run(["docker", "exec", owner.containers["browser"], "ffmpeg",
                 "-hide_banner", "-loglevel", "error", "-f", "x11grab", "-draw_mouse", "0",
-                "-video_size", "1280x720", "-i", ":99+0,0", "-frames:v", "1", "-threads", "1",
+                "-video_size", owner.frame, "-i", ":99+0,0", "-frames:v", "1", "-threads", "1",
                 "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"], capture_output=True, timeout=15, check=True)
-            assert len(output.stdout) == 1280 * 720 * 4
+            assert len(output.stdout) == width * height * 4
             return base64.b64encode(output.stdout).decode()
         raise ValueError("Unsupported pilot operation")
 
