@@ -1,0 +1,977 @@
+diff --git a/code/apps/bpane-gateway/Cargo.toml b/code/apps/bpane-gateway/Cargo.toml
+--- a/code/apps/bpane-gateway/Cargo.toml
++++ b/code/apps/bpane-gateway/Cargo.toml
+@@ -22,7 +22,8 @@
+ thiserror.workspace = true
+ bb8 = "0.9"
+ bb8-postgres = "0.9"
+-wtransport = "0.7"
++# `quinn` exposes the QUIC transport settings of the viewer link.
++wtransport = { version = "0.7", features = ["quinn"] }
+ rustls = { version = "0.23", features = ["ring"] }
+ rcgen = "0.13"
+ hmac = "0.12"
+diff --git a/code/apps/bpane-gateway/src/app.rs b/code/apps/bpane-gateway/src/app.rs
+--- a/code/apps/bpane-gateway/src/app.rs
++++ b/code/apps/bpane-gateway/src/app.rs
+@@ -13,7 +13,7 @@
+ use crate::lifecycle::GatewayLifecycle;
+ use crate::metrics::GatewayMetrics;
+ use crate::readiness::GatewayReadiness;
+-use crate::transport::{TransportServer, TransportServerConfig};
++use crate::transport::{QuicLinkSettings, TransportServer, TransportServerConfig};
+ use crate::worker_runtime_control::WorkerRuntimeControl;
+ use crate::workspaces::WorkspaceFileStore;
+ 
+@@ -37,6 +37,7 @@
+ impl GatewayApp {
+     pub(crate) async fn build(config: Config) -> anyhow::Result<Self> {
+         validate_operational_timeouts(&config)?;
++        let quic_link = quic_link_settings(&config)?;
+         let browser_context_import = build_browser_context_import_service(&config)?;
+         let lifecycle = Arc::new(GatewayLifecycle::new());
+         let auth_services = AuthServices::build(&config).await?;
+@@ -111,6 +112,7 @@
+         let transport_server = TransportServer::new(TransportServerConfig {
+             bind_addr,
+             identity,
++            quic_link,
+             session_manager: session_manager.clone(),
+             auth_validator: auth_services.auth_validator.clone(),
+             connect_ticket_manager: auth_services.connect_ticket_manager.clone(),
+@@ -280,6 +282,17 @@
+     Ok(())
+ }
+ 
++fn quic_link_settings(config: &Config) -> anyhow::Result<QuicLinkSettings> {
++    let settings = QuicLinkSettings {
++        congestion: config.gateway.quic_congestion,
++        initial_window: config.gateway.quic_initial_window,
++    };
++    settings
++        .validate()
++        .map_err(|error| anyhow!("--quic-initial-window: {error}"))?;
++    Ok(settings)
++}
++
+ fn build_browser_context_import_service(
+     config: &Config,
+ ) -> anyhow::Result<BrowserContextImportService> {
+diff --git a/code/apps/bpane-gateway/src/app/tests.rs b/code/apps/bpane-gateway/src/app/tests.rs
+--- a/code/apps/bpane-gateway/src/app/tests.rs
++++ b/code/apps/bpane-gateway/src/app/tests.rs
+@@ -355,6 +355,37 @@
+ }
+ 
+ #[test]
++fn quic_link_defaults_to_the_library_and_bounds_the_initial_window() {
++    use crate::transport::{CongestionController, QuicLinkSettings};
++
++    let config = test_config();
++    assert_eq!(
++        super::quic_link_settings(&config).unwrap(),
++        QuicLinkSettings::default()
++    );
++    let config = Config::parse_from([
++        "bpane-gateway",
++        "--quic-congestion",
++        "bbr",
++        "--quic-initial-window",
++        "65536",
++    ]);
++    assert_eq!(
++        super::quic_link_settings(&config).unwrap(),
++        QuicLinkSettings {
++            congestion: CongestionController::Bbr,
++            initial_window: Some(65_536),
++        }
++    );
++    let config = Config::parse_from(["bpane-gateway", "--quic-initial-window", "1"]);
++    assert!(super::quic_link_settings(&config)
++        .unwrap_err()
++        .to_string()
++        .contains("--quic-initial-window"));
++    assert!(Config::try_parse_from(["bpane-gateway", "--quic-congestion", "vegas"]).is_err());
++}
++
++#[test]
+ fn browser_context_import_limits_are_validated_and_materialized() {
+     let mut config = test_config();
+     let service = super::build_browser_context_import_service(&config).unwrap();
+diff --git a/code/apps/bpane-gateway/src/config/gateway.rs b/code/apps/bpane-gateway/src/config/gateway.rs
+--- a/code/apps/bpane-gateway/src/config/gateway.rs
++++ b/code/apps/bpane-gateway/src/config/gateway.rs
+@@ -50,6 +50,25 @@
+     )]
+     pub protocol_legacy_compatibility: bool,
+ 
++    /// Congestion controller of the viewer link's sending side (QUIC).
++    /// `cubic` is the transport library's default; `bbr` is its experimental
++    /// BBR, which does not back off on random loss.
++    #[arg(
++        long = "quic-congestion",
++        env = "BPANE_GATEWAY_QUIC_CONGESTION",
++        value_enum,
++        default_value_t = crate::transport::CongestionController::Cubic
++    )]
++    pub quic_congestion: crate::transport::CongestionController,
++
++    /// Initial QUIC congestion window in bytes (2400 to 4194304). Unset keeps
++    /// the controller's default: 12000 for cubic and new-reno, 240000 for bbr.
++    #[arg(
++        long = "quic-initial-window",
++        env = "BPANE_GATEWAY_QUIC_INITIAL_WINDOW"
++    )]
++    pub quic_initial_window: Option<u64>,
++
+     /// Maximum number of non-owner browser viewers allowed in a shared session.
+     #[arg(long, default_value_t = 10)]
+     pub max_viewers: u32,
+diff --git a/code/apps/bpane-gateway/src/transport.rs b/code/apps/bpane-gateway/src/transport.rs
+--- a/code/apps/bpane-gateway/src/transport.rs
++++ b/code/apps/bpane-gateway/src/transport.rs
+@@ -5,7 +5,7 @@
+ 
+ use tokio::task::JoinSet;
+ use tracing::{error, info, warn};
+-use wtransport::{Endpoint, Identity, ServerConfig};
++use wtransport::{Endpoint, Identity};
+ 
+ mod admission;
+ mod bitrate;
+@@ -13,6 +13,9 @@
+ mod egress;
+ mod egress_lanes;
+ mod ingress;
++mod link;
++#[cfg(test)]
++mod link_bench;
+ mod negotiation;
+ mod policy;
+ mod request;
+@@ -24,6 +27,7 @@
+ const MAX_CONCURRENT_SESSIONS: u64 = 100;
+ 
+ use self::admission::{PendingAdmissions, ADMISSION_TIMEOUT, MAX_PENDING_ADMISSIONS};
++pub use self::link::{CongestionController, QuicLinkSettings};
+ use self::request::{
+     sanitized_request_path_for_log, validate_request_path, RequestValidationError,
+ };
+@@ -41,6 +45,7 @@
+ pub struct TransportServerConfig {
+     pub bind_addr: SocketAddr,
+     pub identity: Identity,
++    pub quic_link: QuicLinkSettings,
+     pub session_manager: Arc<SessionManager>,
+     pub auth_validator: Arc<AuthValidator>,
+     pub connect_ticket_manager: Arc<SessionConnectTicketManager>,
+@@ -60,6 +65,7 @@
+ pub struct TransportServer {
+     bind_addr: SocketAddr,
+     identity: Identity,
++    quic_link: QuicLinkSettings,
+     session_manager: Arc<SessionManager>,
+     auth_validator: Arc<AuthValidator>,
+     connect_ticket_manager: Arc<SessionConnectTicketManager>,
+@@ -81,6 +87,7 @@
+         Self {
+             bind_addr: config.bind_addr,
+             identity: config.identity,
++            quic_link: config.quic_link,
+             session_manager: config.session_manager,
+             auth_validator: config.auth_validator,
+             connect_ticket_manager: config.connect_ticket_manager,
+@@ -99,11 +106,8 @@
+     }
+ 
+     pub async fn run(self) -> anyhow::Result<()> {
+-        let config = ServerConfig::builder()
+-            .with_bind_address(self.bind_addr)
+-            .with_identity(self.identity)
+-            .keep_alive_interval(Some(Duration::from_secs(3)))
+-            .build();
++        self.quic_link.validate()?;
++        let config = self.quic_link.server_config(self.bind_addr, self.identity);
+ 
+         let endpoint = Endpoint::server(config)?;
+         info!("WebTransport gateway listening on {}", self.bind_addr);
+diff --git a/code/apps/bpane-gateway/src/transport/link.rs b/code/apps/bpane-gateway/src/transport/link.rs
+new file mode 100644
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/transport/link.rs
+@@ -0,0 +1,133 @@
++//! QUIC settings of the viewer link. Every default is the transport library's
++//! own, so a gateway started without these settings behaves as before.
++use std::sync::Arc;
++use std::time::Duration;
++
++use wtransport::quinn::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
++use wtransport::quinn::TransportConfig;
++use wtransport::{Identity, ServerConfig};
++
++/// Keep-alive that holds an idle viewer's connection and NAT binding open.
++const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(3);
++/// Ten packets of the smallest QUIC datagram, the library default for every
++/// controller but BBR, which would otherwise start at 200 packets.
++const MIN_INITIAL_WINDOW: u64 = 2 * 1200;
++/// An initial window beyond this is a burst no shared link absorbs.
++const MAX_INITIAL_WINDOW: u64 = 4 * 1024 * 1024;
++
++/// Congestion controller of the gateway's sending side.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
++pub enum CongestionController {
++    /// The library default: CUBIC, which backs off on every loss.
++    #[default]
++    Cubic,
++    /// The library's experimental BBR: paces at the measured bottleneck rate
++    /// and does not treat random loss as congestion.
++    Bbr,
++    /// NewReno, the conservative reference controller.
++    NewReno,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct QuicLinkSettings {
++    pub congestion: CongestionController,
++    /// Initial congestion window in bytes; `None` keeps the controller's default.
++    pub initial_window: Option<u64>,
++}
++
++impl QuicLinkSettings {
++    pub fn validate(&self) -> anyhow::Result<()> {
++        if let Some(window) = self.initial_window {
++            anyhow::ensure!(
++                (MIN_INITIAL_WINDOW..=MAX_INITIAL_WINDOW).contains(&window),
++                "QUIC initial window must be {MIN_INITIAL_WINDOW} to {MAX_INITIAL_WINDOW} bytes"
++            );
++        }
++        Ok(())
++    }
++
++    pub fn transport_config(&self) -> TransportConfig {
++        let mut transport = TransportConfig::default();
++        transport.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
++        match self.congestion {
++            // Without an explicit window CUBIC keeps the library's own factory.
++            CongestionController::Cubic => {
++                if let Some(window) = self.initial_window {
++                    let mut cubic = CubicConfig::default();
++                    cubic.initial_window(window);
++                    transport.congestion_controller_factory(Arc::new(cubic));
++                }
++            }
++            CongestionController::Bbr => {
++                let mut bbr = BbrConfig::default();
++                if let Some(window) = self.initial_window {
++                    bbr.initial_window(window);
++                }
++                transport.congestion_controller_factory(Arc::new(bbr));
++            }
++            CongestionController::NewReno => {
++                let mut reno = NewRenoConfig::default();
++                if let Some(window) = self.initial_window {
++                    reno.initial_window(window);
++                }
++                transport.congestion_controller_factory(Arc::new(reno));
++            }
++        }
++        transport
++    }
++
++    pub fn server_config(
++        &self,
++        bind_addr: std::net::SocketAddr,
++        identity: Identity,
++    ) -> ServerConfig {
++        self.server_config_with(bind_addr, identity, self.transport_config())
++    }
++
++    /// For benchmarks that change what the production link does not set.
++    pub(super) fn server_config_with(
++        &self,
++        bind_addr: std::net::SocketAddr,
++        identity: Identity,
++        transport: TransportConfig,
++    ) -> ServerConfig {
++        ServerConfig::builder()
++            .with_bind_address(bind_addr)
++            .with_custom_transport(identity, transport)
++            .build()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn defaults_are_the_library_defaults_with_the_existing_keep_alive() {
++        let settings = QuicLinkSettings::default();
++        settings.validate().unwrap();
++        let ours = format!("{:?}", settings.transport_config());
++        let mut library = TransportConfig::default();
++        library.keep_alive_interval(Some(Duration::from_secs(3)));
++        assert_eq!(ours, format!("{library:?}"));
++    }
++
++    #[test]
++    fn initial_window_is_bounded() {
++        for window in [0, MIN_INITIAL_WINDOW - 1, MAX_INITIAL_WINDOW + 1] {
++            let settings = QuicLinkSettings {
++                initial_window: Some(window),
++                ..Default::default()
++            };
++            assert!(settings.validate().is_err(), "{window}");
++        }
++        for window in [MIN_INITIAL_WINDOW, 64 * 1024, MAX_INITIAL_WINDOW] {
++            let settings = QuicLinkSettings {
++                congestion: CongestionController::Bbr,
++                initial_window: Some(window),
++            };
++            settings.validate().unwrap();
++            settings.transport_config();
++        }
++    }
++}
+diff --git a/code/apps/bpane-gateway/src/transport/link_bench.rs b/code/apps/bpane-gateway/src/transport/link_bench.rs
+new file mode 100644
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/transport/link_bench.rs
+@@ -0,0 +1,637 @@
++//! Viewer-link benchmark, ignored by default; the wrapper's
++//! `scripts/link-bench.sh` runs it under emulated delay, rate and loss.
++//!
++//! A synthetic host writes GPU-sized tile batches to a Unix socket one frame
++//! per write, as the host's IPC task does, and keeps at most `window`
++//! unacknowledged, as the capture worker does. Everything between that socket
++//! and QUIC is the real gateway: relay, hub pump and broadcast, egress
++//! dispatch and lanes, ingress and the configured QUIC link. A scripted viewer
++//! (the same QUIC library standing in for the browser, with Chromium-like
++//! receive windows) acknowledges each batch the moment its `BatchEnd` is
++//! parsed, so the measured round trip excludes all decode and draw time.
++//!
++//! A small cursor update is written while the first batch of every page show
++//! is being written, and once more while the link is idle; its one-way delay
++//! is how long a latency-sensitive message waits behind bulk tile data.
++use std::collections::{HashMap, VecDeque};
++use std::sync::{Arc, Mutex as StdMutex};
++use std::time::{Duration, Instant};
++
++use bpane_protocol::channel::ChannelId;
++use bpane_protocol::frame::{Frame, FrameDecoder};
++use bpane_protocol::{ControlMessage, CursorMessage, SessionFlags, TileMessage};
++use bytes::Bytes;
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::UnixListener;
++use tokio::sync::{mpsc, oneshot};
++use uuid::Uuid;
++use wtransport::quinn::TransportConfig;
++use wtransport::{ClientConfig, Endpoint, Identity};
++
++use super::bitrate::DatagramStats;
++use super::bootstrap::{send_initial_frames, InitialFramesContext};
++use super::egress::{spawn_agent_to_browser_task, EgressTaskContext};
++use super::ingress::{spawn_browser_to_agent_task, IngressTaskContext};
++use super::link::{CongestionController, QuicLinkSettings};
++use super::negotiation::{negotiate_connection, ProtocolNegotiationConfig};
++use super::policy::SessionTransportPolicy;
++use super::session::Session;
++use crate::metrics::GatewayMetrics;
++use crate::session_control::SessionStore;
++use crate::session_files::{SessionFileRecorder, SessionFileSource};
++use crate::session_hub::BrowserClientRole;
++use crate::session_registry::SessionRegistry;
++use crate::workspaces::WorkspaceFileStore;
++
++const EPOCH: u64 = 7;
++const MAX_QOI_PAYLOAD: usize = 16_384;
++
++#[derive(Clone, Debug)]
++struct Params {
++    label: String,
++    shows: usize,
++    batches: usize,
++    tiles: usize,
++    batch_bytes: usize,
++    window: usize,
++    gap: Duration,
++    probe_after_tiles: usize,
++    segmentation_offload: bool,
++    link: QuicLinkSettings,
++}
++
++fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
++    std::env::var(name)
++        .ok()
++        .and_then(|value| value.parse().ok())
++        .unwrap_or(default)
++}
++
++impl Params {
++    fn from_env() -> Self {
++        let congestion = match std::env::var("BPANE_LINK_BENCH_CONGESTION").as_deref() {
++            Ok("bbr") => CongestionController::Bbr,
++            Ok("new-reno") => CongestionController::NewReno,
++            _ => CongestionController::Cubic,
++        };
++        let initial_window = std::env::var("BPANE_LINK_BENCH_INITIAL_WINDOW")
++            .ok()
++            .and_then(|value| value.parse().ok());
++        let tiles = env_or("BPANE_LINK_BENCH_TILES", 510);
++        Self {
++            label: std::env::var("BPANE_LINK_BENCH_LABEL").unwrap_or_else(|_| "local".into()),
++            shows: env_or("BPANE_LINK_BENCH_SHOWS", 12),
++            batches: env_or("BPANE_LINK_BENCH_BATCHES", 3).max(1),
++            tiles,
++            // A 1920x1080 page show measured 2.4-2.6 MB in three batches.
++            batch_bytes: env_or("BPANE_LINK_BENCH_BATCH_BYTES", 850_000),
++            window: env_or("BPANE_LINK_BENCH_WINDOW", 2),
++            gap: Duration::from_millis(env_or("BPANE_LINK_BENCH_GAP_MS", 400)),
++            probe_after_tiles: env_or("BPANE_LINK_BENCH_PROBE_AFTER", tiles / 2),
++            segmentation_offload: env_or("BPANE_LINK_BENCH_GSO", 1u8) != 0,
++            link: QuicLinkSettings {
++                congestion,
++                initial_window,
++            },
++        }
++    }
++}
++
++/// Deterministic generator; the benchmark must send the same bytes every run.
++struct Lcg(u64);
++
++impl Lcg {
++    fn next_unit(&mut self) -> f64 {
++        self.0 = self
++            .0
++            .wrapping_mul(6_364_136_223_846_793_005)
++            .wrapping_add(1_442_695_040_888_963_407);
++        (self.0 >> 11) as f64 / (1u64 << 53) as f64
++    }
++}
++
++/// One encoded GPU tile batch of `tiles` tiles, about `bytes` long: 65 % QOI
++/// tiles of varied size, 25 % fills and 10 % cache hits, framed by
++/// `GpuBegin` and `BatchEnd` as the capture worker frames them.
++fn tile_batch(frame_seq: u32, tiles: usize, bytes: usize) -> Vec<Bytes> {
++    let mut rng = Lcg(u64::from(frame_seq) * 7_919 + 17);
++    let qoi_tiles = (0..tiles).filter(|tile| tile % 20 < 13).count().max(1);
++    let average = bytes / qoi_tiles;
++    let mut frames = vec![TileMessage::GpuBegin {
++        epoch: EPOCH,
++        frame_seq,
++    }
++    .to_frame()
++    .encode()];
++    for tile in 0..tiles {
++        let (col, row) = ((tile % 30) as u16, (tile / 30) as u16);
++        let message = match tile % 20 {
++            0..=12 => {
++                let size = (average as f64 * (0.25 + 1.5 * rng.next_unit())) as usize;
++                TileMessage::Qoi {
++                    col,
++                    row,
++                    hash: rng.0,
++                    data: vec![(tile & 0xff) as u8; size.clamp(16, MAX_QOI_PAYLOAD)],
++                }
++            }
++            13..=17 => TileMessage::Fill {
++                col,
++                row,
++                rgba: rng.0 as u32,
++            },
++            _ => TileMessage::CacheHit {
++                col,
++                row,
++                hash: rng.0,
++            },
++        };
++        frames.push(message.to_frame().encode());
++    }
++    frames.push(TileMessage::BatchEnd { frame_seq }.to_frame().encode());
++    frames
++}
++
++fn probe(id: u16) -> Bytes {
++    Frame::new(
++        ChannelId::Cursor,
++        CursorMessage::CursorMove { x: id, y: 0 }.encode(),
++    )
++    .encode()
++}
++
++#[derive(Default, Debug)]
++struct Record {
++    show_ms: Vec<f64>,
++    ack_from_begin_ms: Vec<f64>,
++    ack_from_end_ms: Vec<f64>,
++    busy_probe_sent: HashMap<u16, Instant>,
++    idle_probe_sent: HashMap<u16, Instant>,
++    probe_received: HashMap<u16, Instant>,
++}
++
++async fn synthetic_host(
++    listener: UnixListener,
++    params: Params,
++    viewer_ready: oneshot::Receiver<()>,
++    record: Arc<StdMutex<Record>>,
++) -> anyhow::Result<()> {
++    let (stream, _) = listener.accept().await?;
++    let (mut reader, mut writer) = stream.into_split();
++    let ready = ControlMessage::SessionReady {
++        version: 1,
++        flags: SessionFlags::empty(),
++    }
++    .to_frame()
++    .encode();
++    writer.write_all(&ready).await?;
++
++    let (ack_tx, mut acks) = mpsc::unbounded_channel::<(u32, Instant)>();
++    tokio::spawn(async move {
++        let mut decoder = FrameDecoder::new();
++        let mut buffer = vec![0u8; 64 * 1024];
++        loop {
++            let Ok(read) = reader.read(&mut buffer).await else {
++                return;
++            };
++            if read == 0 || decoder.push(&buffer[..read]).is_err() {
++                return;
++            }
++            while let Ok(Some(frame)) = decoder.next_frame() {
++                if let Ok(TileMessage::GpuAck { frame_seq, .. }) =
++                    TileMessage::decode(&frame.payload)
++                {
++                    let _ = ack_tx.send((frame_seq, Instant::now()));
++                }
++            }
++        }
++    });
++
++    viewer_ready.await?;
++    tokio::time::sleep(Duration::from_millis(300)).await;
++
++    let mut next_seq = 1u32;
++    let mut probe_id = 0u16;
++    for _ in 0..params.shows {
++        let batches: Vec<_> = (0..params.batches)
++            .map(|index| tile_batch(next_seq + index as u32, params.tiles, params.batch_bytes))
++            .collect();
++        let started = Instant::now();
++        let mut in_flight: VecDeque<(u32, Instant, Instant)> = VecDeque::new();
++        let mut last_ack = started;
++        let settle = |in_flight: &mut VecDeque<(u32, Instant, Instant)>,
++                      (seq, at): (u32, Instant)|
++         -> anyhow::Result<Instant> {
++            let (expected, begin, end) = in_flight
++                .pop_front()
++                .ok_or_else(|| anyhow::anyhow!("acknowledgement without a batch"))?;
++            anyhow::ensure!(seq == expected, "acknowledged {seq}, expected {expected}");
++            let mut record = record.lock().unwrap();
++            record.ack_from_begin_ms.push(ms(at - begin));
++            record.ack_from_end_ms.push(ms(at - end));
++            Ok(at)
++        };
++        for (index, batch) in batches.iter().enumerate() {
++            while in_flight.len() >= params.window {
++                let ack = acks
++                    .recv()
++                    .await
++                    .ok_or_else(|| anyhow::anyhow!("acks ended"))?;
++                last_ack = settle(&mut in_flight, ack)?;
++            }
++            let begin = Instant::now();
++            for (frame_index, frame) in batch.iter().enumerate() {
++                writer.write_all(frame).await?;
++                if index == 0 && frame_index == params.probe_after_tiles {
++                    probe_id += 1;
++                    record
++                        .lock()
++                        .unwrap()
++                        .busy_probe_sent
++                        .insert(probe_id, Instant::now());
++                    writer.write_all(&probe(probe_id)).await?;
++                }
++            }
++            in_flight.push_back((next_seq, begin, Instant::now()));
++            next_seq += 1;
++        }
++        while !in_flight.is_empty() {
++            let ack = acks
++                .recv()
++                .await
++                .ok_or_else(|| anyhow::anyhow!("acks ended"))?;
++            last_ack = settle(&mut in_flight, ack)?;
++        }
++        record.lock().unwrap().show_ms.push(ms(last_ack - started));
++        tokio::time::sleep(params.gap / 2).await;
++        probe_id += 1;
++        record
++            .lock()
++            .unwrap()
++            .idle_probe_sent
++            .insert(probe_id, Instant::now());
++        writer.write_all(&probe(probe_id)).await?;
++        tokio::time::sleep(params.gap / 2).await;
++    }
++    Ok(())
++}
++
++async fn scripted_viewer(
++    port: u16,
++    certificate: wtransport::tls::Sha256Digest,
++    segmentation_offload: bool,
++    ready: oneshot::Sender<()>,
++    record: Arc<StdMutex<Record>>,
++) -> anyhow::Result<()> {
++    let mut config = ClientConfig::builder()
++        .with_bind_default()
++        .with_server_certificate_hashes([certificate])
++        .build();
++    // Chromium's QUIC receive windows, not this library's 1.25 MB default.
++    let mut transport = TransportConfig::default();
++    transport
++        .stream_receive_window(wtransport::quinn::VarInt::from_u32(6 * 1024 * 1024))
++        .receive_window(wtransport::quinn::VarInt::from_u32(15 * 1024 * 1024))
++        .enable_segmentation_offload(segmentation_offload);
++    config
++        .quic_config_mut()
++        .transport_config(Arc::new(transport));
++    let endpoint = Endpoint::client(config)?;
++    let connection = endpoint
++        .connect(format!("https://127.0.0.1:{port}/bench"))
++        .await?;
++    let (mut send, mut recv) = connection.accept_bi().await?;
++    // The viewer's first frame is its resize request (legacy profile).
++    send.write_all(
++        &ControlMessage::ResolutionRequest {
++            width: 1920,
++            height: 1080,
++        }
++        .to_frame()
++        .encode(),
++    )
++    .await?;
++    let _ = ready.send(());
++    let mut decoder = FrameDecoder::new();
++    let mut buffer = vec![0u8; 128 * 1024];
++    let mut epoch = 0u64;
++    loop {
++        let Some(read) = recv.read(&mut buffer).await? else {
++            return Ok(());
++        };
++        decoder.push(&buffer[..read])?;
++        while let Some(frame) = decoder.next_frame()? {
++            match (frame.channel, frame.payload.first().copied()) {
++                (ChannelId::Tiles, Some(0x0D)) => {
++                    if let Ok(TileMessage::GpuBegin { epoch: begun, .. }) =
++                        TileMessage::decode(&frame.payload)
++                    {
++                        epoch = begun;
++                    }
++                }
++                (ChannelId::Tiles, Some(0x06)) => {
++                    let TileMessage::BatchEnd { frame_seq } = TileMessage::decode(&frame.payload)?
++                    else {
++                        continue;
++                    };
++                    let ack = TileMessage::GpuAck {
++                        epoch,
++                        frame_seq,
++                        rejected: false,
++                    };
++                    send.write_all(&ack.to_frame().encode()).await?;
++                }
++                (ChannelId::Cursor, Some(0x01)) => {
++                    if let Ok(CursorMessage::CursorMove { x, .. }) =
++                        CursorMessage::decode(&frame.payload)
++                    {
++                        record
++                            .lock()
++                            .unwrap()
++                            .probe_received
++                            .insert(x, Instant::now());
++                    }
++                }
++                _ => {}
++            }
++        }
++    }
++}
++
++fn ms(duration: Duration) -> f64 {
++    duration.as_secs_f64() * 1000.0
++}
++
++fn percentile(values: &[f64], quantile: f64) -> f64 {
++    if values.is_empty() {
++        return f64::NAN;
++    }
++    let mut sorted = values.to_vec();
++    sorted.sort_by(f64::total_cmp);
++    let index = ((sorted.len() - 1) as f64 * quantile).round() as usize;
++    sorted[index]
++}
++
++fn summary(values: &[f64]) -> String {
++    format!(
++        "{{\"n\":{},\"p50\":{:.1},\"p90\":{:.1},\"max\":{:.1}}}",
++        values.len(),
++        percentile(values, 0.5),
++        percentile(values, 0.9),
++        percentile(values, 1.0)
++    )
++}
++
++/// CPU seconds of the threads whose name starts with `prefix` (Linux only).
++fn thread_cpu_seconds(prefix: &str) -> Option<f64> {
++    let tasks = std::fs::read_dir("/proc/self/task").ok()?;
++    let ticks_per_second = 100.0; // USER_HZ on every supported Linux target
++    let mut total = 0u64;
++    for task in tasks.flatten() {
++        let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
++        if !comm.starts_with(prefix) {
++            continue;
++        }
++        let stat = std::fs::read_to_string(task.path().join("stat")).ok()?;
++        let fields: Vec<&str> = stat.rsplit(')').next()?.split_whitespace().collect();
++        total += fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
++    }
++    Some(total as f64 / ticks_per_second)
++}
++
++fn runtime(name: &str, workers: usize) -> tokio::runtime::Runtime {
++    tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(workers)
++        .thread_name(name)
++        .enable_all()
++        .build()
++        .unwrap()
++}
++
++#[test]
++#[ignore = "benchmark; run through scripts/link-bench.sh"]
++fn viewer_link_page_show_and_probe_latency() {
++    let params = Params::from_env();
++    params.link.validate().unwrap();
++    let directory = tempfile::tempdir().unwrap();
++    let socket = directory.path().join("host.sock");
++    let record = Arc::new(StdMutex::new(Record::default()));
++
++    // Three runtimes so that host, gateway and viewer threads can be told apart.
++    let host_runtime = runtime("bench-host", 1);
++    let gateway_runtime = runtime("bench-gw", 2);
++    let viewer_runtime = runtime("bench-viewer", 2);
++
++    let listener = host_runtime
++        .block_on(async { UnixListener::bind(&socket) })
++        .unwrap();
++    let (ready_tx, ready_rx) = oneshot::channel();
++    let host = host_runtime.spawn(synthetic_host(
++        listener,
++        params.clone(),
++        ready_rx,
++        record.clone(),
++    ));
++
++    let identity = Identity::self_signed(["localhost", "127.0.0.1"]).unwrap();
++    let certificate = identity.certificate_chain().as_slice()[0].hash();
++    let mut transport = params.link.transport_config();
++    transport.enable_segmentation_offload(params.segmentation_offload);
++    let server_config =
++        params
++            .link
++            .server_config_with("127.0.0.1:0".parse().unwrap(), identity, transport);
++    let endpoint = gateway_runtime
++        .block_on(async { Endpoint::server(server_config) })
++        .unwrap();
++    let port = endpoint.local_addr().unwrap().port();
++
++    let socket_path = socket.to_str().unwrap().to_string();
++    let workspace = directory.path().join("files");
++    let (connection_tx, connection_rx) = std::sync::mpsc::channel();
++    let gateway = gateway_runtime.spawn(async move {
++        let request = endpoint.accept().await.await?;
++        let connection = request.accept().await?;
++        let _ = connection_tx.send(connection.clone());
++        let metrics = GatewayMetrics::default();
++        let negotiated = negotiate_connection(
++            &connection,
++            &ProtocolNegotiationConfig {
++                timeout: Duration::from_secs(3),
++                legacy_compatibility: true,
++            },
++            &metrics,
++        )
++        .await?
++        .ok_or_else(|| anyhow::anyhow!("negotiation refused"))?;
++        let registry = Arc::new(SessionRegistry::new(10, false));
++        let session_id = Uuid::now_v7();
++        let (client, hub) = registry
++            .join_with_role(
++                session_id,
++                &socket_path,
++                BrowserClientRole::Interactive,
++                false,
++            )
++            .await?;
++        let policy = SessionTransportPolicy::default();
++        send_initial_frames(
++            &negotiated.send_stream,
++            &client.initial_frames,
++            InitialFramesContext {
++                joined_as_owner: client.is_owner,
++                initial_access_state: client.initial_access_state.clone(),
++                policy: policy.clone(),
++                protocol: negotiated.protocol.clone(),
++                session_id: 1,
++                client_id: client.client_id,
++            },
++        )
++        .await?;
++        let session = Arc::new(Session::new(1, Duration::from_secs(3600)));
++        let egress = spawn_agent_to_browser_task(
++            EgressTaskContext {
++                session: session.clone(),
++                hub: hub.clone(),
++                session_id: 1,
++                client_id: client.client_id,
++                send_stream: negotiated.send_stream.clone(),
++                connection: connection.clone(),
++                dgram_stats: Arc::new(DatagramStats::new()),
++                transport_policy: policy.clone(),
++                protocol: negotiated.protocol.clone(),
++            },
++            client.from_host,
++        );
++        let store = SessionStore::in_memory();
++        let ingress = spawn_browser_to_agent_task(IngressTaskContext {
++            session: session.clone(),
++            hub,
++            client_id: client.client_id,
++            recv_stream: negotiated.recv_stream,
++            initial_frames: negotiated.initial_client_frames,
++            initial_bytes: negotiated.initial_client_bytes,
++            to_host: client.to_host,
++            file_recorder: SessionFileRecorder::new(
++                session_id,
++                SessionFileSource::BrowserUpload,
++                store,
++                Arc::new(WorkspaceFileStore::local_fs(workspace)),
++            ),
++            transport_policy: policy,
++            protocol: negotiated.protocol,
++        });
++        let _ = tokio::join!(egress, ingress);
++        anyhow::Ok(())
++    });
++
++    let viewer = viewer_runtime.spawn(scripted_viewer(
++        port,
++        certificate,
++        params.segmentation_offload,
++        ready_tx,
++        record.clone(),
++    ));
++
++    let cpu_before: Vec<_> = ["bench-host", "bench-gw", "bench-viewer"]
++        .iter()
++        .map(|prefix| thread_cpu_seconds(prefix))
++        .collect();
++    let wall = Instant::now();
++    host_runtime
++        .block_on(async {
++            tokio::time::timeout(Duration::from_secs(600), host)
++                .await
++                .expect("benchmark finished in time")
++        })
++        .unwrap()
++        .unwrap();
++    let elapsed = wall.elapsed();
++    let cpu: Vec<String> = ["bench-host", "bench-gw", "bench-viewer"]
++        .iter()
++        .zip(cpu_before)
++        .map(
++            |(prefix, before)| match (thread_cpu_seconds(prefix), before) {
++                (Some(after), Some(before)) => format!("{:.3}", after - before),
++                _ => "null".into(),
++            },
++        )
++        .collect();
++    let connection = connection_rx.recv().unwrap();
++    let stats = connection.quic_connection().stats();
++    assert!(
++        !gateway.is_finished() && !viewer.is_finished(),
++        "link failed"
++    );
++
++    let record = record.lock().unwrap();
++    let delays = |sent: &HashMap<u16, Instant>| -> Vec<f64> {
++        sent.iter()
++            .filter_map(|(id, at)| record.probe_received.get(id).map(|got| ms(*got - *at)))
++            .collect()
++    };
++    let busy = delays(&record.busy_probe_sent);
++    let idle = delays(&record.idle_probe_sent);
++    assert_eq!(busy.len(), record.busy_probe_sent.len(), "busy probe lost");
++    let shows = params.shows as f64;
++    println!(
++        "LINK_BENCH {{\"label\":\"{}\",\"congestion\":\"{:?}\",\"initial_window\":{},\
++         \"tiles\":{},\"batch_bytes\":{},\"window\":{},\"shows\":{},\"batches\":{},\
++         \"show_ms\":{},\"ack_from_begin_ms\":{},\"ack_from_end_ms\":{},\
++         \"busy_probe_ms\":{},\"idle_probe_ms\":{},\
++         \"cpu_s_per_show\":{{\"host\":{},\"gateway\":{},\"viewer\":{}}},\"wall_s\":{:.2},\
++         \"udp_tx\":{{\"datagrams\":{},\"ios\":{},\"bytes\":{}}},\
++         \"path\":{{\"rtt_ms\":{:.1},\"cwnd\":{},\"lost_packets\":{},\"congestion_events\":{},\"mtu\":{}}}}}",
++        params.label,
++        params.link.congestion,
++        params
++            .link
++            .initial_window
++            .map_or("null".into(), |window| window.to_string()),
++        params.tiles,
++        params.batch_bytes,
++        params.window,
++        params.shows,
++        params.batches,
++        summary(&record.show_ms),
++        summary(&record.ack_from_begin_ms),
++        summary(&record.ack_from_end_ms),
++        summary(&busy),
++        summary(&idle),
++        per_show(&cpu[0], shows),
++        per_show(&cpu[1], shows),
++        per_show(&cpu[2], shows),
++        elapsed.as_secs_f64(),
++        stats.udp_tx.datagrams,
++        stats.udp_tx.ios,
++        stats.udp_tx.bytes,
++        ms(stats.path.rtt),
++        stats.path.cwnd,
++        stats.path.lost_packets,
++        stats.path.congestion_events,
++        stats.path.current_mtu,
++    );
++    drop(record);
++    gateway.abort();
++    viewer.abort();
++}
++
++fn per_show(seconds: &str, shows: f64) -> String {
++    seconds
++        .parse::<f64>()
++        .map_or("null".into(), |value| format!("{:.4}", value / shows))
++}
++
++#[test]
++fn synthetic_batches_have_the_recorded_shape() {
++    let batch = tile_batch(3, 510, 850_000);
++    assert_eq!(batch.len(), 512, "GpuBegin, 510 tiles, BatchEnd");
++    let bytes: usize = batch.iter().map(Bytes::len).sum();
++    assert!((700_000..1_000_000).contains(&bytes), "{bytes}");
++    assert_eq!(batch, tile_batch(3, 510, 850_000), "deterministic");
++    for frame in &batch {
++        let (frame, _) = Frame::decode(frame).unwrap();
++        assert!(frame.payload.len() <= 16_428, "fits the GPU tail bound");
++        TileMessage::decode(&frame.payload).unwrap();
++    }
++}

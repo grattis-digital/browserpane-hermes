@@ -71,6 +71,24 @@ an error, not a successful zero-test filter. Cache volumes named
 `browserpane-pipeline-cargo` and `browserpane-pipeline-target` are retained for
 subsequent builds; no user/production X11 socket or profile is used.
 
+`scripts/link-bench.sh` runs the gateway's ignored viewer-link benchmark in the
+same toolchain image and cache volumes: a synthetic host sends recorded-size GPU
+tile batches through the real gateway path to a scripted WebTransport viewer
+that acknowledges each batch, with a small cursor frame sent during the first
+batch of every page and another while idle. Each network profile (`lan`,
+`wan30`, `wan30-loss`, `wan30-slow`, `wan80-loss`; `BPANE_LINK_BENCH_PROFILES`)
+is applied with `tc netem` to the container's own loopback, once per congestion
+controller (`BPANE_LINK_BENCH_CONTROLLERS`). The container has no network and
+only `NET_ADMIN` added, which acts on its own namespace; the host kernel must
+provide the netem queueing discipline. `BPANE_LINK_BENCH_URGENT=1` tests the
+urgent stream, and `SHOWS`, `BATCHES`, `TILES`, `BATCH_BYTES`, `WINDOW`,
+`GAP_MS`, `PROBE_AFTER` and `INITIAL_WINDOW` (each prefixed
+`BPANE_LINK_BENCH_`) change the load. It prints one `LINK_BENCH` JSON line per
+run: page, acknowledgement and probe latencies, CPU per page and QUIC path
+statistics. Its viewer is not a browser (its receive windows, 6 MB per stream
+and 15 MB per connection, are an assumption about Chromium's), and the numbers
+describe loopback in a container, not a real network or device.
+
 ## Real rendering and persistent-runtime checks
 
 ```sh
