@@ -4,6 +4,7 @@
 use ash::vk;
 use bpane_gpu_clients::clock::now_ms;
 
+use super::history::ATLAS_WORDS;
 use super::{Previous, TAIL_OUTPUT_BYTES, Tail, TailPacket, TailParams};
 use crate::pipeline::{FrameImage, Pipeline, bytes_of, process_now};
 use crate::video::{VideoRect, rect_valid};
@@ -61,6 +62,9 @@ fn image_boundary(pipeline: &Pipeline, image: &FrameImage, release: bool) {
     }
 }
 
+/// Packet flag of a tail with a history (`remembers()` in `tail-common.glsl`).
+const HISTORY_FLAG: u32 = 32;
+
 /// Longest the producer of a leased frame is timed separately.
 const SOURCE_WAIT_MS: i32 = 250;
 
@@ -82,14 +86,14 @@ impl Tail {
                 .image_view(image.view)
                 .image_layout(vk::ImageLayout::GENERAL)]
         });
-        let buffers = [&self.state, &self.encoded, &self.output].map(|buffer| {
+        let buffers = [&self.state, &self.encoded, &self.output, &self.atlas].map(|buffer| {
             [vk::DescriptorBufferInfo {
                 buffer: buffer.handle,
                 offset: 0,
                 range: buffer.size,
             }]
         });
-        let writes: [vk::WriteDescriptorSet<'_>; 5] = std::array::from_fn(|index| {
+        let writes: [vk::WriteDescriptorSet<'_>; 6] = std::array::from_fn(|index| {
             let write = vk::WriteDescriptorSet::default()
                 .dst_set(self.set)
                 .dst_binding(index as u32);
@@ -171,17 +175,29 @@ impl Tail {
         self.pending_bank = 1 - self.bank;
         let none = VideoRect::default();
         self.pending_video = if flags & 16 != 0 { self.video } else { none };
+        // A refresh makes the receiver empty its tile cache, so it is where
+        // the history's account of that cache starts again.
+        let marks = self
+            .history
+            .as_mut()
+            .map(|ledger| ledger.begin(self.serial, !valid, now_ms()));
+        let history = if marks.is_some() { HISTORY_FLAG } else { 0 };
+        let marks = marks.unwrap_or_default();
         let mut params = TailParams {
             width: w,
             height: h,
             serial: self.serial,
-            flags: flags | if valid { 1 } else { 2 },
+            flags: flags | history | if valid { 1 } else { 2 },
             read_bank: self.bank,
             write_bank: self.pending_bank,
-            spare0: 0,
+            settled: marks.settled,
             spare1: 0,
             video: self.pending_video,
             previous_video: if valid { self.acked_video } else { none },
+            head: marks.head,
+            oldest: marks.oldest,
+            gesture: marks.gesture,
+            cells: if history != 0 { ATLAS_WORDS - 1 } else { 0 },
         };
         // Video pixels are not a lossless cache source. Do not translate them into
         // static content; motion reuse can resume after the repaired exit is ACKed.
@@ -193,8 +209,8 @@ impl Tail {
 
     /// Validates the final header and marks the packet pending.
     fn finish_packet(&mut self, pipeline: &Pipeline, (w, h): (u32, u32)) -> TailPacket {
-        let mut out = [0u32; 10];
-        out.copy_from_slice(self.output.words(0, 10));
+        let mut out = [0u32; 12];
+        out.copy_from_slice(self.output.words(0, 12));
         let sized = out[2] >= 10 && out[2] <= TAIL_OUTPUT_BYTES - 64;
         require!(out[0] == 0x4250_4754 && out[1] == 1 && sized && out[3] == self.serial);
         let counted = out[4..8]
@@ -202,6 +218,12 @@ impl Tail {
             .fold(0u32, |sum, count| sum.wrapping_add(*count));
         require!(out[9] == w.div_ceil(64) * h.div_ceil(64) && counted == out[9]);
         require!(pipeline.validation_errors() == 0);
+        // Tiles the packet copied into the history; none without one.
+        let retired = out[11];
+        require!(retired <= out[9] && (retired == 0 || self.history.is_some()));
+        if let Some(ledger) = &mut self.history {
+            ledger.encoded(self.serial, out[7], retired, out[8] != 0);
+        }
         self.pending = true;
         // The CPU obtains only a final size/header and an opaque encoded byte span.
         // No raw pixels, hashes, candidate list or encoder scratch are read back.
@@ -213,6 +235,7 @@ impl Tail {
             refs: out[6],
             qoi: out[7],
             scroll: out[8] as i32,
+            retired,
             ..TailPacket::default()
         }
     }

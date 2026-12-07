@@ -54,7 +54,7 @@ impl<'p> Session<'p> {
             frames,
             tails: Variant::ALL
                 .into_iter()
-                .map(|variant| Tail::open(pipeline, variant))
+                .map(|variant| Tail::open(pipeline, variant, false))
                 .collect(),
             client: TailClient::default(),
         }

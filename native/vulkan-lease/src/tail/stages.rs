@@ -208,7 +208,7 @@ pub fn tail_stages_main(pipeline: &Pipeline, validation: bool) -> i32 {
         source: Source { pipeline, display },
         tails: Variant::ALL
             .into_iter()
-            .map(|variant| Tail::open(pipeline, variant))
+            .map(|variant| Tail::open(pipeline, variant, false))
             .collect(),
     };
     // Every geometry is emitted before anything is timed: timing submits a

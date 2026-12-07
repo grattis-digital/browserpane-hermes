@@ -97,6 +97,24 @@ fn ack_window() -> usize {
     }
 }
 
+/// Whether a `BPANE_GPU_TILE_HISTORY` value turns the tile history on;
+/// `None` for anything but the two supported values. Unset is off.
+fn parse_tile_history(value: Option<&str>) -> Option<bool> {
+    match value {
+        None | Some("0") => Some(false),
+        Some("1") => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// The setting named by `BPANE_GPU_TILE_HISTORY`. Anything but `0` or `1` is
+/// a configuration error.
+fn tile_history() -> bool {
+    let value = std::env::var_os("BPANE_GPU_TILE_HISTORY");
+    let text = value.as_ref().map(|value| value.to_str().unwrap_or("?"));
+    require_some!(parse_tile_history(text))
+}
+
 /// The spacing a `BPANE_GPU_VIDEO_TILE_SPACING_MS` value names: a plain whole
 /// number of milliseconds from the ordinary spacing up to one second. Unset
 /// is the ordinary spacing, which changes nothing.
@@ -156,9 +174,9 @@ impl<'p> Live<'p> {
     fn open(pipeline: &'p Pipeline) -> Self {
         let video_enabled = video_enabled();
         let epoch = random_epoch();
-        let tail = Tail::open(pipeline, tail_variant());
+        let tail = Tail::open(pipeline, tail_variant(), tile_history());
         let flight = Flight::new(ack_window());
-        let stats = super::stats::LiveStats::new(flight.window());
+        let stats = super::stats::LiveStats::new(flight.window(), tail.remembers());
         let x = Arc::new(LeaseConnection::connect());
         let shared = Arc::new(VideoShared::default());
         let worker = if video_enabled {
@@ -314,6 +332,9 @@ pub fn live_main(pipeline: &mut Pipeline, heartbeat: Option<BorrowedFd<'_>>) -> 
             "GPU tail: acknowledgement window {} (lab setting)",
             live.flight.window()
         );
+    }
+    if live.tail.remembers() {
+        eprintln!("GPU tail: history of tiles that left the screen (lab setting)");
     }
     loop {
         // Progress, not pixel changes: static screens and parked ACKs are healthy.

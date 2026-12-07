@@ -18,6 +18,10 @@ void emit(uint at,uint value,uint bytes) {
 void main() {
     uint lane=gl_LocalInvocationIndex,tile=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
     uvec4 w=work[tile];
+    // Nothing reads the history or the atlas after classification, so the
+    // tile this packet retires is written here.
+    if ((w.x&RETIRED)!=0u) retain(tile,lane);
+    w.x&=255u;
     uint n=w.x==0u?0u:w.x==1u?14u:w.x==2u?18u:22u+min(w.w,MAX_QOI_BYTES);
     if (n>0u) {
         uint start=offsets[tile];

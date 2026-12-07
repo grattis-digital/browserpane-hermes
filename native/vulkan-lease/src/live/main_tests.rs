@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{
-    CAPTURE_SPACING_MS, IDLE_POLL_MS, SHARED_POLL_MS, capture_spacing_ms, parse_video_spacing,
-    poll_timeout_ms,
+    CAPTURE_SPACING_MS, IDLE_POLL_MS, SHARED_POLL_MS, capture_spacing_ms, parse_tile_history,
+    parse_video_spacing, poll_timeout_ms,
 };
 
 #[test]
@@ -57,4 +57,14 @@ fn only_a_steady_video_region_spaces_tile_captures_out() {
     // The default spacing is the ordinary one, so the setting is inert.
     let unset = parse_video_spacing(None).unwrap();
     assert_eq!(capture_spacing_ms(true, unset), CAPTURE_SPACING_MS);
+}
+
+#[test]
+fn the_tile_history_is_off_unless_it_is_switched_on() {
+    assert_eq!(parse_tile_history(None), Some(false));
+    assert_eq!(parse_tile_history(Some("0")), Some(false));
+    assert_eq!(parse_tile_history(Some("1")), Some(true));
+    for bad in ["", "2", "01", "true", "on", "1 ", " 1", "-1", "?"] {
+        assert_eq!(parse_tile_history(Some(bad)), None, "{bad:?}");
+    }
 }

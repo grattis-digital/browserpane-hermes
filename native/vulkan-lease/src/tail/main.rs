@@ -320,7 +320,7 @@ pub fn tail_main(
             .open(WIRE_PATH)
     });
     require!(!export_wire || wire.as_ref().is_some_and(Result::is_ok));
-    let mut tail = Tail::open(pipeline, variant);
+    let mut tail = Tail::open(pipeline, variant, false);
     let connection = (!pipeline.software).then(LeaseConnection::connect);
     let display = connection.as_ref().map(|connection| {
         let painter = require_some!(RootPainter::create(connection.xcb()));

@@ -4,8 +4,10 @@
 
 mod client;
 mod commands;
+mod history;
 mod main;
 mod qoi;
+mod recall;
 mod selftest;
 mod stages;
 mod transport;
@@ -14,6 +16,7 @@ mod window;
 
 use ash::vk;
 
+use self::history::Ledger;
 use crate::pipeline::{Buffer, CAPACITY, FrameImage, Pipeline, PushConstants};
 use crate::require;
 use crate::video::VideoRect;
@@ -21,14 +24,18 @@ use crate::video::VideoRect;
 pub use client::TailClient;
 pub use main::tail_main;
 pub use qoi::qoi_decode;
+pub use recall::tail_history_main;
 pub use selftest::{client_negative, decoder_tests};
 pub use stages::tail_stages_main;
 pub use transport::tail_transport;
 pub use variant::Variant;
 pub use window::tail_window_main;
 
-/// The `State` block of `tail-common.glsl`, in bytes.
-pub const TAIL_STATE_BYTES: u64 = 8325 * 4;
+/// The `State` block of `tail-common.glsl`, in bytes: its 13957 words and
+/// the four of each history entry, rounded up to sixteen bytes.
+pub const TAIL_STATE_BYTES: u64 = (13957 + 4 * history::SLOTS as u64).next_multiple_of(4) * 4;
+/// The atlas of a tail without a history: bound, never addressed.
+const ATLAS_UNUSED_BYTES: u64 = 4096;
 /// Words of one tile in the encoded buffer: the larger of the two layouts
 /// (`SLOT_WORDS` and `STAGE_WORDS` in `tail-common.glsl`).
 pub const TAIL_SLOT_WORDS: u32 = 4352;
@@ -46,16 +53,23 @@ pub(crate) struct TailParams {
     flags: u32,
     read_bank: u32,
     write_bank: u32,
-    spare0: u32,
+    /// The history's mark of the tokens old enough to keep; zero without one.
+    settled: u32,
     spare1: u32,
     video: VideoRect,
     previous_video: VideoRect,
+    /// The history's marks for this packet and the atlas size in words less
+    /// one; all zero without a history.
+    head: u32,
+    oldest: u32,
+    gesture: u32,
+    cells: u32,
 }
 
-// SAFETY: `repr(C)`, eight `u32` fields and two `VideoRect`s of four `u32` each.
+// SAFETY: `repr(C)`, twelve `u32` fields and two `VideoRect`s of four `u32` each.
 unsafe impl PushConstants for TailParams {}
 
-const _: () = assert!(size_of::<TailParams>() == 64);
+const _: () = assert!(size_of::<TailParams>() == 80);
 
 /// Sender state: programs, device buffers and the ACK-gated cache bank.
 pub struct Tail {
@@ -69,6 +83,10 @@ pub struct Tail {
     state: Buffer,
     encoded: Buffer,
     output: Buffer,
+    /// Pixels of the tiles the history holds; one unused page without one.
+    atlas: Buffer,
+    /// The history's bookkeeping, if this tail keeps one.
+    history: Option<Ledger>,
     serial: u32,
     acked: u32,
     bank: u32,
@@ -105,6 +123,8 @@ pub struct TailPacket {
     pub refs: u32,
     pub qoi: u32,
     pub scroll: i32,
+    /// Acknowledged tiles this packet copied into the history.
+    pub retired: u32,
     pub record_ms: f64,
     /// Part of `completion_ms` spent before the leased frame's producer was
     /// done; zero for a frame without a fence or with one already consumed.
@@ -115,9 +135,11 @@ pub struct TailPacket {
 
 impl Tail {
     /// Creates the programs of `variant` and the buffers on `pipeline`'s
-    /// device.
-    pub fn open(pipeline: &Pipeline, variant: Variant) -> Self {
-        let bindings: [vk::DescriptorSetLayoutBinding<'_>; 5] = std::array::from_fn(|index| {
+    /// device. With `history` the tail keeps the tiles that leave the screen
+    /// and references them when they return; without it a packet is what it
+    /// always was.
+    pub fn open(pipeline: &Pipeline, variant: Variant, history: bool) -> Self {
+        let bindings: [vk::DescriptorSetLayoutBinding<'_>; 6] = std::array::from_fn(|index| {
             let kind = if index < 2 {
                 vk::DescriptorType::STORAGE_IMAGE
             } else {
@@ -130,12 +152,18 @@ impl Tail {
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
         });
         let (descriptors, pool, set, layout) =
-            pipeline.descriptor_state(&bindings, &[2, 3], size_of::<TailParams>() as u32);
+            pipeline.descriptor_state(&bindings, &[2, 4], size_of::<TailParams>() as u32);
         let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let state = pipeline.buffer_create(TAIL_STATE_BYTES, storage, false);
         let encoded =
             pipeline.buffer_create(u64::from(CAPACITY * TAIL_SLOT_WORDS * 4), storage, false);
         let output = pipeline.buffer_create(u64::from(TAIL_OUTPUT_BYTES), storage, true);
+        let atlas_bytes = if history {
+            u64::from(history::ATLAS_WORDS) * 4
+        } else {
+            ATLAS_UNUSED_BYTES
+        };
+        let atlas = pipeline.buffer_create(atlas_bytes, storage, false);
         Self {
             descriptors,
             pool,
@@ -149,6 +177,8 @@ impl Tail {
             state,
             encoded,
             output,
+            atlas,
+            history: history.then(Ledger::new),
             serial: 0,
             acked: 0,
             bank: 0,
@@ -176,6 +206,7 @@ impl Tail {
         pipeline.buffer_destroy(&mut self.state);
         pipeline.buffer_destroy(&mut self.encoded);
         pipeline.buffer_destroy(&mut self.output);
+        pipeline.buffer_destroy(&mut self.atlas);
         // SAFETY: as above; the set is freed with its pool.
         unsafe {
             pipeline.device.destroy_pipeline_layout(self.layout, None);
@@ -196,6 +227,9 @@ impl Tail {
         self.valid = true;
         self.pending = false;
         self.acked_video = self.pending_video;
+        if let Some(ledger) = &mut self.history {
+            ledger.acknowledged(serial);
+        }
         true
     }
 
@@ -205,6 +239,11 @@ impl Tail {
         self.pending = false;
         if reset {
             self.valid = false;
+        }
+        // The history keeps what the packet retired: those tiles were
+        // acknowledged before it. After a reset the refresh empties it.
+        if let Some(ledger) = &mut self.history {
+            ledger.dropped();
         }
     }
 
@@ -217,6 +256,21 @@ impl Tail {
     /// The stage list this tail runs.
     pub fn variant(&self) -> Variant {
         self.variant
+    }
+
+    /// Whether this tail keeps a history of the tiles that left the screen.
+    pub fn remembers(&self) -> bool {
+        self.history.is_some()
+    }
+
+    /// Lets tokens expire after `reach` encoded tiles instead of the limit
+    /// the viewer's cache allows, and keeps the tiles whose tokens are
+    /// `settle_ms` old instead of the live worker's age, so that an evidence
+    /// run can reach the first and does not depend on a clock for the second.
+    /// Only before the first packet, and only on a tail with a history.
+    pub(crate) fn tune_history(&mut self, reach: u32, settle_ms: f64) {
+        require!(self.history.is_some() && self.serial == 0);
+        self.history = Some(Ledger::tuned(reach, settle_ms));
     }
 
     /// Serial of the newest encoded packet.

@@ -181,6 +181,24 @@ RUN timeout 600 ./vulkan-probe --software --validate --tail-window > /build/vulk
       && test "$(grep -o '"digest":"[0-9a-f]*"' "/build/vulkan-window-$variant.json")" = "$digests" || exit 1; \
       echo "tail variant $variant: window run identical to $default"; \
     done
+# The tile history (off unless BPANE_GPU_TILE_HISTORY=1): a frame that leaves
+# and returns, a scroll forward and back, a lost packet, a full atlas, expired
+# tokens and, with two packets in flight, a rejection, a reset, an out-of-order
+# acknowledgement and another frame size, beside a sender without a history
+# and against a receiver whose cache follows the viewer's, every pixel checked.
+# Every stage list must write the same bytes here as well.
+RUN timeout 600 ./vulkan-probe --software --validate --tail-history > /build/vulkan-history-software.json \
+    && digests=$(grep -o '"digest":"[0-9a-f]*"' /build/vulkan-history-software.json) \
+    && test "$(echo "$digests" | wc -l)" -eq 3 \
+    && variants=$(grep -o '{"name":"[a-z0-9]*","stages"' /build/vulkan-stages-software.json | cut -d'"' -f4) \
+    && default=$(echo $variants | cut -d' ' -f1) \
+    && for variant in $variants; do \
+      test "$variant" = "$default" && continue; \
+      timeout 600 ./vulkan-probe --software --validate --tail-history "--tail-variant=$variant" \
+           > "/build/vulkan-history-$variant.json" \
+      && test "$(grep -o '"digest":"[0-9a-f]*"' "/build/vulkan-history-$variant.json")" = "$digests" || exit 1; \
+      echo "tail variant $variant: history run identical to $default"; \
+    done
 
 FROM gpu-check AS vulkan-check
 USER root

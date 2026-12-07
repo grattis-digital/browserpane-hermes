@@ -189,6 +189,10 @@ impl Live<'_> {
         if let Some(overlapped) = self.stats.overlapped.as_mut() {
             *overlapped += u32::from(!self.flight.is_empty());
         }
+        if let Some((references, retired)) = self.stats.history.as_mut() {
+            *references = references.saturating_add(packet.refs);
+            *retired = retired.saturating_add(packet.retired);
+        }
         self.flight.push(Sent {
             serial: packet.serial,
             sent_at,

@@ -14,6 +14,7 @@ use std::io::Write;
 use bpane_gpu_clients::lease::LeaseConnection;
 use bpane_gpu_clients::painter::RootPainter;
 
+use super::history::REACH;
 use super::main::{DIMENSIONS, Display, Held, Source};
 use super::{Previous, TAIL_OUTPUT_BYTES, Tail, TailClient, TailPacket, Variant, tail_transport};
 use crate::live::flight::{BATCH_FRAMING, Flight, Sent, Verdict};
@@ -24,39 +25,39 @@ use crate::{require, require_some};
 const FLAGS: u32 = 16;
 
 /// One packet on its way to the receiver.
-struct Transit {
-    packet: TailPacket,
-    scenario: u32,
-    bytes: Vec<u8>,
+pub(super) struct Transit {
+    pub(super) packet: TailPacket,
+    pub(super) scenario: u32,
+    pub(super) bytes: Vec<u8>,
 }
 
 impl Transit {
     /// Whether the packet is a full refresh: it opens with the grid.
-    fn snapshot(&self) -> bool {
+    pub(super) fn snapshot(&self) -> bool {
         self.bytes.get(5) == Some(&1)
     }
 
-    fn serial(&self) -> u32 {
+    pub(super) fn serial(&self) -> u32 {
         self.packet.serial
     }
 }
 
 /// What the run counts and reports.
 #[derive(Clone, Copy, Default)]
-struct Counters {
-    sent: u32,
-    overlapped: u32,
-    unchanged: u32,
-    refreshes: u32,
-    applied: u32,
-    rejected: u32,
-    gaps: u32,
-    stale: u32,
-    digest: u64,
+pub(super) struct Counters {
+    pub(super) sent: u32,
+    pub(super) overlapped: u32,
+    pub(super) unchanged: u32,
+    pub(super) refreshes: u32,
+    pub(super) applied: u32,
+    pub(super) rejected: u32,
+    pub(super) gaps: u32,
+    pub(super) stale: u32,
+    pub(super) digest: u64,
 }
 
 /// FNV-1a over every byte written, continued across packets.
-fn digest(seed: u64, bytes: &[u8]) -> u64 {
+pub(super) fn digest(seed: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(seed, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
     })
@@ -64,24 +65,36 @@ fn digest(seed: u64, bytes: &[u8]) -> u64 {
 
 /// The sending side: the same use of [`Tail`] and [`Flight`] as the live
 /// worker's capture and command handling, without leases or a socket.
-struct Sender<'s, 'p> {
+pub(super) struct Sender<'s, 'p> {
     source: &'s Source<'p>,
-    tail: Tail,
-    flight: Flight,
+    pub(super) tail: Tail,
+    pub(super) flight: Flight,
     /// The image the next packet is encoded against.
     reference: Held,
     /// A written packet's image while it waits for its ACK (window of one).
     waiting: Held,
-    size: (u32, u32),
+    pub(super) size: (u32, u32),
     clock: f64,
-    counters: Counters,
+    pub(super) counters: Counters,
 }
 
 impl<'s, 'p> Sender<'s, 'p> {
-    fn open(source: &'s Source<'p>, variant: Variant, size: (u32, u32), window: usize) -> Self {
+    /// A sender with the acknowledgement window `window`, with or without
+    /// the history of tiles that left the screen.
+    pub(super) fn open(
+        source: &'s Source<'p>,
+        variant: Variant,
+        size: (u32, u32),
+        (window, history): (usize, bool),
+    ) -> Self {
+        let mut tail = Tail::open(source.pipeline, variant, history);
+        if history {
+            // The run has no clock: a tile counts as settled at once.
+            tail.tune_history(REACH, 0.0);
+        }
         Self {
             source,
-            tail: Tail::open(source.pipeline, variant),
+            tail,
             flight: Flight::new(window),
             reference: Held::default(),
             waiting: Held::default(),
@@ -95,7 +108,7 @@ impl<'s, 'p> Sender<'s, 'p> {
     }
 
     /// The live worker's capture gate.
-    fn may_send(&self) -> bool {
+    pub(super) fn may_send(&self) -> bool {
         let (w, h) = self.tail.size();
         let messages = w.div_ceil(64) * h.div_ceil(64) + BATCH_FRAMING;
         !self.tail.pending() && self.flight.room(messages, TAIL_OUTPUT_BYTES)
@@ -107,8 +120,25 @@ impl<'s, 'p> Sender<'s, 'p> {
         self.reference = current;
     }
 
+    /// Encodes `scenario` and loses the packet before it is written, as a
+    /// worker does whose receiver's stream fails: nothing is in flight and
+    /// the next packet is encoded against the same frame as this one.
+    pub(super) fn lose(&mut self, scenario: u32) -> TailPacket {
+        require!(self.may_send() && self.reference.image.is_held());
+        let (w, h) = self.size;
+        let mut current = self.source.acquire(w, h, scenario);
+        let previous = Previous::Image(&mut self.reference.image);
+        let pipeline = self.source.pipeline;
+        let packet = self
+            .tail
+            .encode(pipeline, previous, &mut current.image, (w, h), FLAGS);
+        self.tail.reject(false);
+        self.source.release(&mut current);
+        packet
+    }
+
     /// Encodes `scenario` and writes it; `None` if it changed nothing.
-    fn send(&mut self, scenario: u32) -> Option<Transit> {
+    pub(super) fn send(&mut self, scenario: u32) -> Option<Transit> {
         require!(self.may_send());
         let (w, h) = self.size;
         let mut current = self.source.acquire(w, h, scenario);
@@ -153,12 +183,12 @@ impl<'s, 'p> Sender<'s, 'p> {
     }
 
     /// Like [`Sender::send`] for a frame that must produce a packet.
-    fn must_send(&mut self, scenario: u32) -> Transit {
+    pub(super) fn must_send(&mut self, scenario: u32) -> Transit {
         require_some!(self.send(scenario))
     }
 
     /// The live worker's reset: the next packet is a full refresh.
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         if self.tail.pending() {
             self.tail.reject(true);
         } else {
@@ -174,7 +204,7 @@ impl<'s, 'p> Sender<'s, 'p> {
     }
 
     /// The live worker's handling of one acknowledgement command.
-    fn command(&mut self, serial: u32, rejected: bool) -> Verdict {
+    pub(super) fn command(&mut self, serial: u32, rejected: bool) -> Verdict {
         let verdict = self.flight.acknowledge(serial, rejected);
         match verdict {
             Verdict::Stale => self.counters.stale += 1,
@@ -199,13 +229,13 @@ impl<'s, 'p> Sender<'s, 'p> {
     }
 
     /// Requires that `transit` is acknowledged as applied, in order.
-    fn applied(&mut self, transit: &Transit) {
+    pub(super) fn applied(&mut self, transit: &Transit) {
         let verdict = self.command(transit.serial(), false);
         require!(matches!(verdict, Verdict::Applied(sent) if sent.serial == transit.serial()));
     }
 
     /// The end of a session, whatever is in flight.
-    fn close(mut self) -> Counters {
+    pub(super) fn close(mut self) -> Counters {
         self.reset();
         self.tail.close(self.source.pipeline);
         self.counters
@@ -215,15 +245,24 @@ impl<'s, 'p> Sender<'s, 'p> {
 /// The receiving side: packets are applied in arrival order, and after one
 /// that could not be applied nothing but a full refresh is.
 #[derive(Default)]
-struct Receiver {
-    client: TailClient,
+pub(super) struct Receiver {
+    pub(super) client: TailClient,
     awaiting_snapshot: bool,
 }
 
 impl Receiver {
+    /// A receiver whose tile cache keeps `capacity` tiles instead of the
+    /// viewer's number.
+    pub(super) fn with_cache(capacity: usize) -> Self {
+        Self {
+            client: TailClient::with_cache(capacity),
+            awaiting_snapshot: false,
+        }
+    }
+
     /// Applies `transit` and returns the acknowledgement the receiver sends:
     /// `Some(true)` is a rejection, `None` a packet it did not touch.
-    fn receive(&mut self, transit: &Transit) -> Option<bool> {
+    pub(super) fn receive(&mut self, transit: &Transit) -> Option<bool> {
         if self.awaiting_snapshot && !transit.snapshot() {
             return None;
         }
@@ -237,7 +276,7 @@ impl Receiver {
     }
 
     /// Requires that `transit` is applied and shows its scenario.
-    fn shows(&mut self, transit: &Transit) {
+    pub(super) fn shows(&mut self, transit: &Transit) {
         let answer = self.receive(transit);
         if answer != Some(false) {
             eprintln!(
@@ -252,7 +291,7 @@ impl Receiver {
 }
 
 /// Requires a full refresh that reuses nothing.
-fn require_refresh(transit: &Transit) {
+pub(super) fn require_refresh(transit: &Transit) {
     let packet = &transit.packet;
     require!(transit.snapshot());
     require!(packet.skipped == 0 && packet.refs == 0 && packet.scroll == 0);
@@ -260,7 +299,7 @@ fn require_refresh(transit: &Transit) {
 
 /// The whole protocol at one size; two full batches fit the queue at each.
 fn protocol(source: &Source<'_>, variant: Variant, size: (u32, u32)) -> Counters {
-    let mut tx = Sender::open(source, variant, size, 2);
+    let mut tx = Sender::open(source, variant, size, (2, false));
     let mut rx = Receiver::default();
 
     // Two in flight, confirmed in order. The second one references a tile
@@ -364,7 +403,7 @@ fn protocol(source: &Source<'_>, variant: Variant, size: (u32, u32)) -> Counters
 
     // A new session, whose serials start again for a receiver that starts
     // again: it disconnects with two packets in flight.
-    let mut tx = Sender::open(source, variant, size, 2);
+    let mut tx = Sender::open(source, variant, size, (2, false));
     let mut rx = Receiver::default();
     let cold = tx.must_send(0);
     let copy = tx.must_send(5);

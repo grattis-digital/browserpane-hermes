@@ -19,7 +19,7 @@ void put(uint value,uint bytes) {
 uvec3 texel(uvec2 q) { return uvec3(imageLoad(newFrame,ivec2(q)).rgb*255.0+0.5); }
 void main() {
     uint lane=gl_LocalInvocationIndex,tile=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
-    if (work[tile].x!=3u) return;
+    if ((work[tile].x&255u)!=3u) return;
     uvec2 start=gl_WorkGroupID.xy*64u,size=min(uvec2(64),uvec2(p.width,p.height)-start);
     uint n=size.x*size.y,begin=lane*16u,base=tile*STAGE_WORDS;
     slot=base+begin; word=0u; held=0u; count=0u;

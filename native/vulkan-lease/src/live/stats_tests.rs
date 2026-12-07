@@ -95,3 +95,26 @@ fn the_overlap_counter_is_reported_only_where_it_is_counted() {
             .ends_with(" ack=0/0.00/0.00/0|0|0|0|0|0|0")
     );
 }
+
+#[test]
+fn the_history_counters_are_reported_only_where_they_are_counted() {
+    let mut stats = LiveStats::new(2, true);
+    assert_eq!((stats.overlapped, stats.history), (Some(0), Some((0, 0))));
+    stats.sent = 3;
+    stats.history = Some((240, 17));
+    let line = stats.report(9.0);
+    assert!(line.ends_with(" overlapped=0 references=240 retired=17"));
+    // The next interval counts from zero and stays reported.
+    assert_eq!(stats.history, Some((0, 0)));
+    stats.sent = 1;
+    assert!(stats.report(10.0).ends_with(" references=0 retired=0"));
+    // Without a history the line is the one it has always been.
+    let mut plain = LiveStats::new(1, false);
+    assert_eq!((plain.overlapped, plain.history), (None, None));
+    plain.sent = 1;
+    assert!(
+        plain
+            .report(9.0)
+            .ends_with(" ack=0/0.00/0.00/0|0|0|0|0|0|0")
+    );
+}

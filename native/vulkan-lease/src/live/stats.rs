@@ -78,14 +78,19 @@ pub(crate) struct LiveStats {
     /// Packets written while an older one was unacknowledged. Counted and
     /// reported only with an acknowledgement window above one.
     pub(crate) overlapped: Option<u32>,
+    /// Tiles written as cache references and acknowledged tiles copied into
+    /// the history. Counted and reported only with the tile history.
+    pub(crate) history: Option<(u32, u32)>,
     reported_at: f64,
 }
 
 impl LiveStats {
-    /// Counters for a worker with the acknowledgement window `window`.
-    pub(crate) fn new(window: usize) -> Self {
+    /// Counters for a worker with the acknowledgement window `window`, with
+    /// or without the tile history.
+    pub(crate) fn new(window: usize, history: bool) -> Self {
         Self {
             overlapped: (window > 1).then_some(0),
+            history: history.then_some((0, 0)),
             ..Self::default()
         }
     }
@@ -118,9 +123,14 @@ impl LiveStats {
             // Writing to a String cannot fail.
             let _ = write!(line, " overlapped={overlapped}");
         }
+        if let Some((references, retired)) = self.history {
+            // Writing to a String cannot fail.
+            let _ = write!(line, " references={references} retired={retired}");
+        }
         *self = Self {
             reported_at: now,
             overlapped: self.overlapped.map(|_| 0),
+            history: self.history.map(|_| (0, 0)),
             ..Self::default()
         };
         line

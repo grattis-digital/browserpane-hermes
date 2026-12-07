@@ -27,6 +27,11 @@ const BLOCK_PITCH: u32 = 4099;
 /// Rows at the top of the tile-scroll fixtures that do not move, as a
 /// browser's own interface above a scrolled page does not.
 const STATIC_BAND: u32 = 120;
+/// The page fixtures: block frames that share no tile with one another or
+/// with the other fixtures, as different pages of a site do not.
+pub const PAGES: std::ops::RangeInclusive<u32> = 16..=31;
+/// Block rows between two page fixtures: more than any frame has.
+const PAGE_PITCH: u32 = 1024;
 
 fn in_patch(x: u32, y: u32) -> bool {
     (128..192).contains(&x) && (128..192).contains(&y)
@@ -70,6 +75,9 @@ pub fn fixture_color(x: u32, y: u32, width: u32, height: u32, scenario: u32) -> 
             (y + if y < STATIC_BAND { 0 } else { 64 }) >> 3,
             BLOCK_PITCH,
         ),
+        page if PAGES.contains(&page) => {
+            noise(x >> 5, (y >> 3) + PAGE_PITCH * (page - 15), BLOCK_PITCH)
+        }
         1 | 3..=7 => color,
         _ => require_never!("Unknown fixture"),
     }
@@ -124,9 +132,10 @@ pub fn fixture_x11(painter: &RootPainter<'_>, width: u32, height: u32, scenario:
                 painter.paint(noise(x >> 3, 0, width), x, 0, (width - x).min(8), height);
             }
         }
-        12 | 13 => {
+        12 | 13 | 16..=31 => {
             // Blocks of unrelated colours; 13 is 12 with everything below
-            // the static band moved up by exactly one tile.
+            // the static band moved up by exactly one tile, and 16 to 31
+            // are other pages of the same kind.
             for y in (0..height).step_by(8) {
                 for x in (0..width).step_by(32) {
                     let color = fixture_color(x, y, width, height, scenario);
