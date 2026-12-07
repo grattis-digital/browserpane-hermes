@@ -1,0 +1,73 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Synthetic front page</title>
+<style>
+body{margin:0;font:16px/1.5 sans-serif;color:#222;background:#f6f6f2}
+header{position:sticky;top:0;height:56px;background:#1d3557;color:#fff;display:flex;align-items:center;gap:24px;padding:0 24px;z-index:5}
+header nav a{color:#fff;text-decoration:none;margin-right:16px}
+.wrap{display:grid;grid-template-columns:1fr 300px;gap:24px;max-width:1240px;margin:0 auto;padding:16px}
+article h2{font:700 26px/1.2 serif;margin:20px 0 8px}
+article p{margin:0 0 12px}
+figure{margin:0 0 16px}
+figure img{width:100%;max-width:640px;height:auto;display:block;border-radius:4px}
+figcaption{font-size:13px;color:#555}
+aside{position:relative}
+aside .box{background:#fff;border:1px solid #ddd;border-radius:6px;padding:12px;margin-bottom:16px}
+aside li{margin:4px 0}
+#ticker{overflow:hidden;white-space:nowrap;background:#e63946;color:#fff;height:28px;line-height:28px}
+#ticker span{display:inline-block;animation:tick 12s linear infinite;will-change:transform}
+@keyframes tick{from{transform:translateX(100%)}to{transform:translateX(-100%)}}
+#spin{width:28px;height:28px;border:4px solid #fff;border-top-color:transparent;border-radius:50%;animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.paused #ticker span,.paused #spin{animation-play-state:paused}
+#scroller{height:220px;overflow:auto;border:1px solid #ccc;background:#fff}
+</style></head>
+<body>
+<header><strong>Daily Synthetic</strong><nav><a href="#">World</a><a href="#">Local</a><a href="#">Weather</a><a href="#">Markets</a></nav><div id="spin"></div></header>
+<div id="ticker"><span>Markets steady as harbour council approves new ferry timetable; library extends opening hours; northern quarter festival draws record crowds.</span></div>
+<div class="wrap"><article id="main"></article>
+<aside><div class="box"><canvas id="cv" width="300" height="170"></canvas></div><div class="box"><b>Most read</b><ol id="most"></ol></div><div class="box"><b>Nested list</b><div id="scroller"></div></div></aside></div>
+<script>
+(() => {
+  const V = ['harbour','morning','council','weather','market','bridge','garden','signal','festival','ferry','library','orchard','report','quarter','northern','quiet','record','season','window','street','and','the','of','after','near','with'];
+  let s = 12345; const rnd = () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296;
+  const words = n => Array.from({length:n}, () => V[Math.floor(rnd()*V.length)]).join(' ');
+  const W = 640, H = 400;
+  const paint = (seed, ctx) => {
+    const img = ctx.createImageData(W, H), px = img.data; let k = seed * 7919 + 101;
+    const r = () => (k = (k * 1664525 + 1013904223) >>> 0) / 4294967296;
+    const c = () => [r()*255, r()*255, r()*255];
+    const sky = c(), haze = c(), ground = c(), hz = Math.floor((.35 + r()*.35)*H);
+    const discs = Array.from({length:6}, () => ({x:r()*W, y:r()*H, R:(50+r()*150)**2, t:c(), w:.3+r()*.6}));
+    for (let y = 0, a = 0; y < H; y++) {
+      const up = y < hz, f = up ? sky : haze, t = up ? haze : ground, fall = up ? y/hz : (y-hz)/(H-hz);
+      for (let x = 0; x < W; x++, a += 4) {
+        let R = f[0]+(t[0]-f[0])*fall, G = f[1]+(t[1]-f[1])*fall, B = f[2]+(t[2]-f[2])*fall;
+        for (const d of discs) { const dx = x-d.x, dy = y-d.y, q = dx*dx+dy*dy; if (q >= d.R) continue; const m = d.w*(1-q/d.R); R += (d.t[0]-R)*m; G += (d.t[1]-G)*m; B += (d.t[2]-B)*m; }
+        const g = (r()-.5)*18; px[a]=R+g; px[a+1]=G+g; px[a+2]=B+g; px[a+3]=255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  };
+  const main = document.getElementById('main');
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const cx = cv.getContext('2d', {willReadFrequently: true});
+  const pics = [];
+  for (let i = 0; i < 12; i++) { paint(i, cx); pics.push(cv.toDataURL('image/jpeg', .82)); }
+  for (let i = 0; i < 12; i++) {
+    const h = document.createElement('h2'); h.textContent = words(6); main.append(h);
+    for (let p = 0; p < 3; p++) { const el = document.createElement('p'); el.textContent = words(60); main.append(el); }
+    const fig = document.createElement('figure'); const im = new Image(); im.src = pics[i]; im.width = W; im.height = H;
+    const cap = document.createElement('figcaption'); cap.textContent = words(10); fig.append(im, cap); main.append(fig);
+    for (let p = 0; p < 2; p++) { const el = document.createElement('p'); el.textContent = words(50); main.append(el); }
+  }
+  const most = document.getElementById('most');
+  for (let i = 0; i < 10; i++) { const li = document.createElement('li'); li.textContent = words(7); most.append(li); }
+  const sc = document.getElementById('scroller');
+  for (let i = 0; i < 60; i++) { const d = document.createElement('div'); d.textContent = (i+1) + '. ' + words(5); sc.append(d); }
+  const can = document.getElementById('cv'), g = can.getContext('2d'); let t0 = performance.now(), running = true;
+  const frame = (t) => { if (running) { const p = (t - t0) / 1000; g.fillStyle = '#123'; g.fillRect(0,0,300,170); for (let i = 0; i < 12; i++) { g.fillStyle = `hsl(${(i*30+p*90)%360},70%,55%)`; g.beginPath(); g.arc(150+Math.cos(p*1.3+i)*110, 85+Math.sin(p*1.7+i*.7)*60, 14, 0, 7); g.fill(); } } requestAnimationFrame(frame); };
+  requestAnimationFrame(frame);
+  window.__anim = (on) => { running = on; document.body.classList.toggle('paused', !on); return on; };
+  window.__ready = true;
+})();
+</script></body></html>
