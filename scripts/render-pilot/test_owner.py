@@ -63,7 +63,9 @@ class OwnerTests(unittest.TestCase):
     def test_advertised_refresh_is_bounded_and_needs_the_custom_display(self):
         self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail", "refreshHz": 30})["refreshHz"], 30)
         self.assertEqual(RenderOwner.lab_from({"mode": "cpu", "refreshHz": 60})["refreshHz"], 60)
+        self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail", "refreshHz": "auto"})["refreshHz"], "auto")
         for config in ({"mode": "cpu", "refreshHz": 30}, {"refreshHz": 30}, {"mode": "gpu-tail", "refreshHz": 9},
+                       {"mode": "cpu", "refreshHz": "auto"}, {"mode": "gpu-tail", "refreshHz": "Auto"},
                        {"mode": "gpu-tail", "refreshHz": 61}, {"mode": "gpu-tail", "refreshHz": "30"},
                        {"mode": "gpu-tail", "refreshHz": 30.0}, {"mode": "gpu-tail", "refreshHz": True}):
             with self.assertRaises(AssertionError, msg=config):

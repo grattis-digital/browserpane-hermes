@@ -107,9 +107,10 @@ default, 512 or 1024) replaces the low weight of both disposable containers;
 a higher weight takes CPU from the host's other services for the run.
 `niceLimit: true` gives the browser container `RLIMIT_NICE` 28, so Chromium's
 own request for a higher GPU-process priority can succeed without a capability.
-`refreshHz` (60 default, a whole rate from 10 to 60, `gpu-tail` only) sets
-`BPANE_GPU_REFRESH_HZ` on the display, which then advertises that refresh to
-Chromium; it needs a display image that knows the setting, see
+`refreshHz` (60 default, a whole rate from 10 to 60 or `"auto"`, `gpu-tail`
+only) sets `BPANE_GPU_REFRESH_HZ` on the display, which then advertises that
+refresh, or with `"auto"` one by frame size, to Chromium; it needs a display
+image that knows the setting, see
 [frame production](../../docs/GPU_LIVE_TEST.md#frame-production-and-the-advertised-refresh).
 `presentPacing` (`off` default, `vsync` or `paced`, `gpu-tail` only) selects an
 arm of the [present pacing](../../docs/GPU_LIVE_TEST.md#present-pacing-by-the-capture-worker) experiment: `vsync` only starts

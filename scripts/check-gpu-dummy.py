@@ -78,6 +78,34 @@ class DisplayCheck:
         assert self.current_mode() == expected
         assert "getimage=passed mit_shm=passed present=passed" in output, output
         assert "live_window_resize=passed overlap_scroll=passed rejected_resize_unchanged=passed" in output, output
+        return self.restart_clean(output)
+
+    def xrandr(self, *args):
+        return self.docker("exec", self.container, "xrandr", *args)
+
+    def verify_auto(self):
+        """`auto`: every mode is the driver's copy, at 60 Hz up to 1280x720 pixels and 30 Hz above."""
+        self.ready()
+        log = self.docker("exec", self.container, "cat", "/tmp/Xorg.log")
+        assert "BPANE_TEST_SOFTWARE_ONLY" in log and "BPANE_PRESENT_PACING" not in log
+        assert ("BPANE_GPU_REFRESH advertised_hz=auto full_rate_max_pixels=921600 large_mode_hz=30 "
+                "present_clock_hz=60") in log
+        assert self.current_mode() == ("1280x720", "60.00")
+        output = self.docker("exec", self.container, "timeout", "15", "bpane-display-probe", timeout=20)
+        assert "getimage=passed mit_shm=passed present=passed" in output, output
+        assert self.current_mode() == ("1280x720@60", "60.00")
+        # Client modes at 60 Hz, as a supervisor or viewer resize requests them.
+        for name, clock, width, height in (("bph-1920x1080", "124.416", 1920, 1080),
+                                           ("bph-1280x720", "55.296", 1280, 720)):
+            self.xrandr("--newmode", name, clock, *(str(width),) * 4, *(str(height),) * 4)
+            self.xrandr("--addmode", "DUMMY0", name)
+        self.xrandr("--output", "DUMMY0", "--mode", "bph-1920x1080")
+        assert self.current_mode() == ("1920x1080@30", "30.00")
+        self.xrandr("--output", "DUMMY0", "--mode", "bph-1280x720")
+        assert self.current_mode() == ("1280x720@60", "60.00")
+        return self.restart_clean(output)
+
+    def restart_clean(self, output):
         assert not self.owned()["State"]["OOMKilled"]
         self.docker("stop", "--time", "5", self.container)
         if self.owned()["State"]["ExitCode"] != 0:
@@ -113,6 +141,8 @@ def main():
             (args.gpu_image, (), DisplayCheck.reject),
             (software, ("BPANE_GPU_REFRESH_HZ=30",), lambda check: check.verify(refresh=30)),
             (software, ("BPANE_GPU_REFRESH_HZ=61",), lambda check: check.reject("BPANE_GPU_REFRESH_INVALID")),
+            (software, ("BPANE_GPU_REFRESH_HZ=auto",), DisplayCheck.verify_auto),
+            (software, ("BPANE_GPU_REFRESH_HZ=Auto",), lambda check: check.reject("BPANE_GPU_REFRESH_INVALID")),
             (software, (pacing + "1", "BPANE_GPU_PRESENT_HOLD_MS=250"), lambda check: check.verify(hold=250)),
             # Switched off, the hold time is not read at all.
             (software, (pacing + "0", "BPANE_GPU_PRESENT_HOLD_MS=junk"), DisplayCheck.verify),
@@ -126,7 +156,8 @@ def main():
         finally:
             check.close()
     print(json.dumps({"passed": True, "realXorgSoftwareFixture": True, "hardwareMissingFailsClosed": True,
-                      "advertisedRefreshOverride": True, "invalidRefreshFailsClosed": True,
+                      "advertisedRefreshOverride": True, "advertisedRefreshBySize": True,
+                      "invalidRefreshFailsClosed": True,
                       "presentPacingWithoutConsumer": True, "invalidPresentPacingFailsClosed": True,
                       "scope": "No DRM, Pi, browser profile or hardware performance qualification"}))
 

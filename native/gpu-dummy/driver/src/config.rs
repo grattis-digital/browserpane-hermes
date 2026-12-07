@@ -3,7 +3,9 @@
 //! software fixture or relax the V3D requirement.
 
 use bpane_gpu_dummy::pacing::{InvalidPacing, PacingConfig};
-use bpane_gpu_dummy::policy::{InvalidRefresh, LeaseLayout, lease_is_enabled, refresh_override};
+use bpane_gpu_dummy::policy::{
+    InvalidRefresh, LeaseLayout, Refresh, lease_is_enabled, refresh_override,
+};
 use std::os::unix::ffi::OsStrExt;
 
 /// `BPANE_GPU_LEASE=1` enables the frame-lease extension.
@@ -20,8 +22,9 @@ pub(crate) fn lease_layout() -> Option<LeaseLayout> {
 }
 
 /// `BPANE_GPU_REFRESH_HZ`: unset or `60` reports modes as requested; a whole
-/// rate from 10 to 59 is advertised instead. Anything else fails `PreInit`.
-pub(crate) fn refresh() -> Result<Option<u32>, InvalidRefresh> {
+/// rate from 10 to 59 is advertised instead; `auto` advertises 60 Hz up to
+/// 1280x720 pixels and 30 Hz above. Anything else fails `PreInit`.
+pub(crate) fn refresh() -> Result<Refresh, InvalidRefresh> {
     let value = std::env::var_os("BPANE_GPU_REFRESH_HZ");
     refresh_override(value.as_deref().map(OsStrExt::as_bytes))
 }

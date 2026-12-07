@@ -100,8 +100,8 @@ class RenderOwner:
         assert len({flag.split("=")[0] for flag in flags}) == len(flags), "Repeated Chromium flag"
         assert type(shares) is int and shares in (128, 512, 1024), "CPU shares must be 128, 512 or 1024"
         assert type(nice) is bool, "niceLimit must be a boolean"
-        # The custom display advertises this rate to Chromium; the CPU display has no such setting.
-        assert type(refresh) is int and 10 <= refresh <= 60, "refreshHz must be a whole rate from 10 to 60"
+        # The custom display advertises this rate to Chromium, or with "auto" one by the mode's size; the CPU display has no such setting.
+        assert refresh == "auto" or (type(refresh) is int and 10 <= refresh <= 60), "refreshHz must be auto or a whole rate from 10 to 60"
         assert refresh == 60 or config.get("mode") == "gpu-tail", "refreshHz needs the gpu-tail display"
         # "vsync" only keeps Chromium's swap interval; "paced" also lets the display hold frames for the worker.
         assert pacing in ("off", "vsync", "paced"), "presentPacing must be off, vsync or paced"

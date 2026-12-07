@@ -39,21 +39,58 @@ pub fn mode_is_supported(
         && (period * 59..=period * 61).contains(&u64::from(dot_clock))
 }
 
-/// `BPANE_GPU_REFRESH_HZ` is not a whole rate from 10 to 60.
+/// `BPANE_GPU_REFRESH_HZ` is neither `auto` nor a whole rate from 10 to 60.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidRefresh;
 
+/// With `auto`, the largest mode in pixels still advertised at 60 Hz.
+pub const AUTO_FULL_RATE_MAX_PIXELS: u32 = 1280 * 720;
+/// With `auto`, the rate advertised for every larger mode.
+pub const AUTO_LARGE_MODE_HZ: u32 = 30;
+
+/// Refresh the driver advertises, selected by `BPANE_GPU_REFRESH_HZ`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Refresh {
+    /// Unset or `60`: modes are reported exactly as requested.
+    #[default]
+    Native,
+    /// A whole rate from 10 to 59: every mode is reported retimed to it.
+    Fixed(u32),
+    /// `auto`: every mode is reported retimed, to 60 Hz up to
+    /// [`AUTO_FULL_RATE_MAX_PIXELS`] and to [`AUTO_LARGE_MODE_HZ`] above.
+    BySize,
+}
+
+impl Refresh {
+    /// The rate a mode of this active size is reported at, or `None` if it
+    /// is reported as requested.
+    ///
+    /// `auto` retimes a 60 Hz mode too: the driver's copy then replaces the
+    /// output's mode list, which is what tells clients to read the rate again.
+    pub fn for_size(self, width: u16, height: u16) -> Option<u32> {
+        match self {
+            Self::Native => None,
+            Self::Fixed(hz) => Some(hz),
+            Self::BySize if u32::from(width) * u32::from(height) > AUTO_FULL_RATE_MAX_PIXELS => {
+                Some(AUTO_LARGE_MODE_HZ)
+            }
+            Self::BySize => Some(NATIVE_REFRESH_HZ),
+        }
+    }
+}
+
 /// Advertised refresh selected by `BPANE_GPU_REFRESH_HZ`.
 ///
-/// Unset or `60` is `Ok(None)`: modes are reported exactly as requested. A
-/// whole rate from 10 to 59 is `Ok(Some(rate))`.
+/// Unset or `60` is [`Refresh::Native`], a whole rate from 10 to 59
+/// [`Refresh::Fixed`] and `auto` [`Refresh::BySize`].
 ///
 /// # Errors
 /// Any other spelling is rejected, not defaulted.
-pub fn refresh_override(value: Option<&[u8]>) -> Result<Option<u32>, InvalidRefresh> {
+pub fn refresh_override(value: Option<&[u8]>) -> Result<Refresh, InvalidRefresh> {
     // Exactly two decimal digits: no sign, space, leading zero or suffix.
     let rate = match value {
-        None => return Ok(None),
+        None => return Ok(Refresh::Native),
+        Some(b"auto") => return Ok(Refresh::BySize),
         Some([tens @ b'1'..=b'9', ones @ b'0'..=b'9']) => {
             u32::from(tens - b'0') * 10 + u32::from(ones - b'0')
         }
@@ -62,7 +99,11 @@ pub fn refresh_override(value: Option<&[u8]>) -> Result<Option<u32>, InvalidRefr
     if !(MIN_REFRESH_HZ..=NATIVE_REFRESH_HZ).contains(&rate) {
         return Err(InvalidRefresh);
     }
-    Ok((rate != NATIVE_REFRESH_HZ).then_some(rate))
+    Ok(if rate == NATIVE_REFRESH_HZ {
+        Refresh::Native
+    } else {
+        Refresh::Fixed(rate)
+    })
 }
 
 /// Dot clock at which a mode with these totals refreshes at exactly `hz`.

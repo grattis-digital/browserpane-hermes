@@ -46,7 +46,7 @@ unsafe fn mode_ok(screen: Screen, output: sys::RROutputPtr, mode: sys::RRModePtr
     // A client may also select the driver's own retimed copy of its mode.
     output == own_output
         && (mode_is_supported(width, height, h_total, v_total, info.dotClock, scan)
-            || refresh.is_some_and(|hz| {
+            || refresh.for_size(width, height).is_some_and(|hz| {
                 mode_is_retimed(width, height, h_total, v_total, info.dotClock, scan, hz)
             }))
 }
@@ -138,7 +138,7 @@ unsafe extern "C" fn crtc_set(
             {
                 return FALSE;
             }
-            if let Some(hz) = refresh {
+            if let Some(hz) = refresh.for_size(info.width, info.height) {
                 reported = advertise(own_output, mode, hz);
                 if reported.is_null() {
                     return FALSE;
@@ -259,7 +259,12 @@ pub(crate) fn init(screen: Screen, private: &ScreenPrivate) -> bool {
     if crtc.is_null() || output.is_null() {
         return false;
     }
-    let hz = private.state.borrow().refresh.unwrap_or(NATIVE_REFRESH_HZ);
+    let hz = private
+        .state
+        .borrow()
+        .refresh
+        .for_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        .unwrap_or(NATIVE_REFRESH_HZ);
     let mut crtcs = [crtc];
     // SAFETY: both objects were just created for this screen; RandR copies the
     // one-element CRTC array.

@@ -224,6 +224,18 @@ reported rate; see the
 [lab plan](BPH_00009_GPU_LAB_PLAN.md#second-round-pacing-and-a-leaner-compare)
 for what that did to the worker and to latency.
 
+`BPANE_GPU_REFRESH_HZ=auto` chooses the rate by frame size instead: modes up
+to 1280×720 pixels are reported at 60 Hz and larger ones at 30 Hz, each as the
+driver's copy (`1280x720@60`, `1920x1080@30`). A copy is reported at 60 Hz
+too because replacing the output's mode list is what makes Chromium read the
+rate again after a resize: it caches the interval until RandR sends an output
+change. The 921,600-pixel threshold and the 30 Hz come from the one pair of
+measurements in [idle work under pacing](#idle-work-under-pacing), not from a
+model of the worker; the rate does not follow the worker's measured pass time.
+Evidence: the rule is unit-tested, and the software fixture checks in a real
+Xorg that a client's 60 Hz 1920×1080 mode is reported as `1920x1080@30` and a
+return to 1280×720 as `1280x720@60`. Not run on V3D hardware.
+
 ## Present pacing by the capture worker
 
 `BPANE_GPU_PRESENT_PACING=1` is a second opt-in lab setting, off by default. It
@@ -323,7 +335,8 @@ paced delivery rates and input latency at 30 Hz matched those at 60 Hz in one
 run; 20 Hz cost input latency. At 1280×720 the step was about a fifth slower
 paced. The mechanism is not established. Until it is, pair pacing with a
 30 Hz refresh at frame sizes where the worker stays well below 60 batches per
-second, and treat pacing as unsuitable for a default.
+second (`BPANE_GPU_REFRESH_HZ=auto` does that by frame size), and treat
+pacing as unsuitable for a default.
 
 ## Keeping the GPU awake between inputs
 

@@ -25,6 +25,13 @@ is unchanged.
   GPU browser image carries the checker, so rebuild the base, GPU and decode
   browser images together. Checked with unit tests and, with synthetic kernel
   counters, in containers without a GPU; not run on V3D hardware.
+- Display: `BPANE_GPU_REFRESH_HZ=auto` (opt-in; the default is still 60)
+  advertises 60 Hz for modes up to 1280×720 pixels and 30 Hz for larger ones,
+  and follows the mode across resizes. It applies the one measured mitigation
+  for idle work starving under pacing at 1920×1080 without a fixed 30 Hz at
+  every size. The render pilot accepts it as `refreshHz: "auto"`. Checked with
+  unit tests and in a real Xorg on the software fixture; not run on V3D
+  hardware. Rebuild the display image to use it.
 - Vulkan worker: a frame equal to the acknowledged one is no longer sent as an
   empty batch that the next change had to wait behind; the worker logs
   per-interval timing spans; shader loops whose length comes from GPU memory

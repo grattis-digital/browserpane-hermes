@@ -35,7 +35,8 @@ discovery, paired builds, enablement, validation, video options and rollback.
   [software fallback](GPU_LIVE_TEST.md#software-fallback-of-the-browser).
 - `BPANE_GPU_REFRESH_HZ` (display service, default `60`) is a lab setting: a
   whole rate from 10 to 59 that the display advertises to Chromium instead of
-  60. See [frame production](GPU_LIVE_TEST.md#frame-production-and-the-advertised-refresh).
+  60, or `auto`: 60 Hz for modes up to 1280×720 pixels and 30 Hz for larger
+  ones. See [frame production](GPU_LIVE_TEST.md#frame-production-and-the-advertised-refresh).
 - `BPANE_GPU_PRESENT_PACING` (both services, default `0`) is a lab setting:
   `1` starts Chromium without `--disable-gpu-vsync` and lets the capture worker
   pace present completion on the display, each frame waiting at most

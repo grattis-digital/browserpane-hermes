@@ -72,8 +72,11 @@ repeat the [hardware qualification](#isolated-raspberry-pi-qualification) first.
   `60` changes nothing, any other value fails `PreInit` with
   `BPANE_GPU_REFRESH_INVALID`) the default mode advertises that rate, and each
   accepted mode is reported as a driver-owned copy named `WIDTHxHEIGHT@RATE`
-  with the same timings and a dot clock for exactly that rate. Clients still
-  request 59–61 Hz modes; the Present clock stays at 60 Hz. See
+  with the same timings and a dot clock for exactly that rate. With `auto` that
+  rate is 60 Hz for modes up to 1280×720 pixels and 30 Hz for larger ones, and
+  every accepted mode is reported as such a copy, also at 60 Hz, so that the
+  output's mode list changes on each switch. Clients still request 59–61 Hz
+  modes; the Present clock stays at 60 Hz. See
   [frame production](../../docs/GPU_LIVE_TEST.md#frame-production-and-the-advertised-refresh).
 - `driver/src/present.rs`: real copy-present via Xorg, bounded timer delivery and
   GPU submission. No fictitious pageflip, scanout-completion or explicit-fence claim.

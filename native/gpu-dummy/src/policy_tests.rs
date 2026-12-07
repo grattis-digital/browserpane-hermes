@@ -1,6 +1,7 @@
 use crate::policy::{
-    InvalidRefresh, LeaseLayout, lease_is_enabled, mode_is_retimed, mode_is_supported,
-    refresh_override, renderer_is_v3d, retimed_dot_clock, screen_size_is_supported,
+    AUTO_FULL_RATE_MAX_PIXELS, InvalidRefresh, LeaseLayout, Refresh, lease_is_enabled,
+    mode_is_retimed, mode_is_supported, refresh_override, renderer_is_v3d, retimed_dot_clock,
+    screen_size_is_supported,
 };
 
 #[test]
@@ -124,13 +125,19 @@ fn lease_switches_reject_everything_but_exact_values() {
 
 #[test]
 fn refresh_override_is_off_by_default_and_rejects_other_spellings() {
-    assert_eq!(refresh_override(None), Ok(None));
-    assert_eq!(refresh_override(Some(b"60")), Ok(None));
-    assert_eq!(refresh_override(Some(b"10")), Ok(Some(10)));
-    assert_eq!(refresh_override(Some(b"30")), Ok(Some(30)));
-    assert_eq!(refresh_override(Some(b"59")), Ok(Some(59)));
+    assert_eq!(refresh_override(None), Ok(Refresh::Native));
+    assert_eq!(refresh_override(Some(b"60")), Ok(Refresh::Native));
+    assert_eq!(refresh_override(Some(b"10")), Ok(Refresh::Fixed(10)));
+    assert_eq!(refresh_override(Some(b"30")), Ok(Refresh::Fixed(30)));
+    assert_eq!(refresh_override(Some(b"59")), Ok(Refresh::Fixed(59)));
+    assert_eq!(refresh_override(Some(b"auto")), Ok(Refresh::BySize));
     for value in [
         &b""[..],
+        b"Auto",
+        b"AUTO",
+        b"auto ",
+        b"auto\0",
+        b"aut",
         b"0",
         b"9",
         b"09",
@@ -147,6 +154,29 @@ fn refresh_override_is_off_by_default_and_rejects_other_spellings() {
     ] {
         assert_eq!(refresh_override(Some(value)), Err(InvalidRefresh));
     }
+}
+
+#[test]
+fn auto_refresh_halves_the_rate_of_modes_larger_than_720p() {
+    assert_eq!(Refresh::Native.for_size(1920, 1080), None);
+    assert_eq!(Refresh::Fixed(45).for_size(640, 480), Some(45));
+    assert_eq!(Refresh::Fixed(45).for_size(1920, 1080), Some(45));
+    // Every size gets the driver's copy, also at 60 Hz.
+    assert_eq!(Refresh::BySize.for_size(32, 32), Some(60));
+    assert_eq!(Refresh::BySize.for_size(1280, 720), Some(60));
+    assert_eq!(Refresh::BySize.for_size(720, 1280), Some(60));
+    assert_eq!(Refresh::BySize.for_size(1281, 720), Some(30));
+    assert_eq!(Refresh::BySize.for_size(1365, 767), Some(30));
+    assert_eq!(Refresh::BySize.for_size(1920, 1080), Some(30));
+    assert_eq!(Refresh::BySize.for_size(8192, 8192), Some(30));
+    assert_eq!(AUTO_FULL_RATE_MAX_PIXELS, 921_600);
+    // Each rate is one the retimed-mode policy accepts for a real mode.
+    for (w, h) in [(1280, 720), (1920, 1080)] {
+        let hz = Refresh::BySize.for_size(w, h).unwrap();
+        let clock = retimed_dot_clock(w, h, hz).unwrap();
+        assert!(mode_is_retimed(w, h, w, h, clock, false, hz));
+    }
+    assert_eq!(Refresh::default(), Refresh::Native);
 }
 
 #[test]

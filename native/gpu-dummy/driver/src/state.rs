@@ -5,6 +5,7 @@ use crate::lease::CaptureCell;
 use crate::{dri3, present, sys};
 use bpane_gpu_dummy::clock::PresentClock;
 use bpane_gpu_dummy::pacing::Pacer;
+use bpane_gpu_dummy::policy::Refresh;
 use core::cell::{RefCell, UnsafeCell};
 use core::ffi::c_void;
 use core::ptr::{NonNull, null, null_mut};
@@ -45,8 +46,9 @@ pub(crate) struct ScreenState {
     pub(crate) clock: PresentClock,
     /// Paces Present deliveries by the lease consumer; usually `None`.
     pub(crate) pacer: Option<Pacer>,
-    /// Refresh advertised instead of each requested mode's own; usually `None`.
-    pub(crate) refresh: Option<u32>,
+    /// Refresh advertised instead of each requested mode's own; usually
+    /// `Refresh::Native`, which advertises the requested one.
+    pub(crate) refresh: Refresh,
     /// Present timer; freed by `CloseScreen` before this state is released.
     pub(crate) timer: sys::OsTimerPtr,
     pub(crate) crtc: sys::RRCrtcPtr,
@@ -98,11 +100,7 @@ impl ScreenPrivate {
 }
 
 /// Allocates the private and returns the pointer for `driverPrivate`.
-pub(crate) fn install(
-    clock: PresentClock,
-    pacer: Option<Pacer>,
-    refresh: Option<u32>,
-) -> *mut c_void {
+pub(crate) fn install(clock: PresentClock, pacer: Option<Pacer>, refresh: Refresh) -> *mut c_void {
     let state = ScreenState {
         render: None,
         capture: null(),
