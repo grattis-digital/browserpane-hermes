@@ -63,13 +63,20 @@ measured on a real remote network or on Raspberry Pi hardware. See
 
 ## Unreleased — browser start-up and page loading
 
-Configuration, packaging and start-up of the browser itself.
+Configuration, packaging and start-up of the browser itself. Every setting
+examined, the local measurements and the comparisons that need a Raspberry Pi
+are in `docs/BROWSER_TUNING.md`.
 
 - Image: the system font cache is rebuilt after all packages are installed. One
   font directory changed after its package wrote the cache, so every new
   container scanned it again at its first font lookup (45 ms against 4 ms in a
-  local arm64 container; more on a Pi's processor and SD card). The build fails
-  if any font directory still needs a cache write.
+  local arm64 container; not measured on a Pi). The build fails if any font
+  directory still needs a cache write.
+- Finding, not changed: while the compact MCP engine is attached, Chromium
+  treats every tab as visible (Playwright's focus emulation), so background tabs
+  run timers and animations at full rate and the upstream throttling flags have
+  no effect. Locally three animated background tabs cost about four times the
+  CPU they cost hidden.
 - Compact MCP: the first attach to Chromium may take 60 seconds instead of 10.
   Playwright waits for every open page, and a restarted browser restores and
   loads its tabs at the same time; a slower attach ended the container, which

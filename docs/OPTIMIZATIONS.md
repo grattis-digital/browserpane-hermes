@@ -9,6 +9,9 @@ The current [whole-pipeline optimization plan](RENDER_PIPELINE_PLAN.md) prioriti
 sharp low-latency updates, damage/cache/scroll reuse, minimal wire bytes and Pi
 resource use. Its real-viewer counter instrumentation separates cold/warm/recovery
 work; the experimental GPU driver's full-frame probe is not the application baseline.
+[BROWSER_TUNING.md](BROWSER_TUNING.md) covers the browser itself: every Chromium
+flag and container setting examined for start-up, page loading and video, with
+local evidence and the comparisons that need a Raspberry Pi.
 
 ## What changed
 

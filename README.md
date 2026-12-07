@@ -363,7 +363,9 @@ See [video setup, device identity and acceptance checks](docs/GPU_LIVE_TEST.md#o
 **Source playback decoding is separate.** GPU compositing does not mean that
 Chromium decodes YouTube's AV1 stream in hardware. The additional experimental
 `Dockerfile.gpu-decode` / `compose.gpu-decode.yaml` option uses pinned Pi
-Chromium, a selected V4L2 decoder device and h264ify. Follow the
+Chromium, a selected V4L2 decoder device and h264ify. The pinned build is
+Raspberry Pi's rebuild of the base image's Chromium release, so the profile
+moves between the images without a downgrade. Follow the
 [decoder build/configuration and player-level checks](docs/GPU_VIDEO_DECODE.md).
 Do not enable Pi 4 codec overrides on hardware without the matching codec nodes.
 
@@ -430,6 +432,7 @@ repair, client texture reuse, bounded video delivery, recovery and exact display
 geometry changes. Host, gateway and viewer changes must travel together.
 
 Read the [optimization evidence and limits](docs/OPTIMIZATIONS.md),
+[browser flags and settings examined](docs/BROWSER_TUNING.md),
 [ordered backport guide](docs/BACKPORTING.md) and
 [GPU ownership/protocol guide](docs/GPU_LIVE_TEST.md).
 Synthetic component timings, host processing time and actual input-to-photon
