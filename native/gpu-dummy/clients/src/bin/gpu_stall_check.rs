@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use bpane_gpu_clients::gpu_stats::{MAX_STATS_BYTES, QueueSample, parse, stalled_queues};
+use bpane_gpu_clients::gpu_stats::{
+    MAX_STATS_BYTES, QueueSample, device_numbers, parse, stalled_queues,
+};
 
 const EXIT_STALLED: u8 = 3;
 const EXIT_USAGE: u8 = 64;
@@ -49,7 +51,7 @@ fn stats_path(device: &Path) -> Result<PathBuf, String> {
     if !metadata.file_type().is_char_device() {
         return Err("device:not a character device".to_owned());
     }
-    let (major, minor) = (libc::major(metadata.rdev()), libc::minor(metadata.rdev()));
+    let (major, minor) = device_numbers(metadata.rdev());
     Ok(PathBuf::from(format!(
         "/sys/dev/char/{major}:{minor}/device/gpu_stats"
     )))

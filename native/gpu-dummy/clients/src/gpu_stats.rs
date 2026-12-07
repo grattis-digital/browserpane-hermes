@@ -52,6 +52,17 @@ impl fmt::Display for StatsError {
     }
 }
 
+/// Major and minor number of a Linux device number as `stat` reports it in
+/// `st_rdev`: twelve low major bits above eight low minor bits, the remaining
+/// minor bits above those and the remaining major bits from bit 32. This is
+/// the kernel's user-space encoding, the one `major(3)` and `minor(3)` decode.
+/// Only the standard library is used, so the check also builds without Cargo.
+pub fn device_numbers(rdev: u64) -> (u64, u64) {
+    let major = ((rdev >> 32) & 0xffff_f000) | ((rdev >> 8) & 0xfff);
+    let minor = ((rdev >> 12) & 0xffff_ff00) | (rdev & 0xff);
+    (major, minor)
+}
+
 /// Parses the complete attribute text. Unknown queue names are kept: newer
 /// kernels add queues, and the verdict does not depend on a fixed set.
 pub fn parse(text: &str) -> Result<Vec<QueueSample>, StatsError> {

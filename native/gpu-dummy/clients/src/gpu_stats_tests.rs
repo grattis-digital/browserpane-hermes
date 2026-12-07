@@ -3,7 +3,7 @@
 //! binner and render queues had stopped completing jobs, and against healthy
 //! and incomplete observations.
 
-use super::{MAX_STATS_BYTES, QueueSample, StatsError, parse, stalled_queues};
+use super::{MAX_STATS_BYTES, QueueSample, StatsError, device_numbers, parse, stalled_queues};
 
 /// Two readings 1.032 s apart from a device in that state: `bin` and `render`
 /// keep their job counts while their busy time follows the clock exactly.
@@ -38,6 +38,23 @@ fn series(count: u64, step_ns: u64, at: impl Fn(u64, u64) -> QueueSample) -> Vec
     (0..count)
         .map(|index| vec![at(index, 1_000 + index * step_ns)])
         .collect()
+}
+
+#[test]
+fn device_numbers_follow_the_kernel_encoding() {
+    // DRM render nodes are character devices 226:128 and up.
+    assert_eq!(device_numbers((226 << 8) | 128), (226, 128));
+    assert_eq!(device_numbers((226 << 8) | 129), (226, 129));
+    assert_eq!(device_numbers((1 << 8) | 3), (1, 3));
+    assert_eq!(device_numbers(0), (0, 0));
+    // Minor numbers above 255 continue at bit 20, major numbers above 4095 at bit 32.
+    assert_eq!(device_numbers((81 << 8) | (1 << 20) | 11), (81, 256 + 11));
+    assert_eq!(device_numbers((1 << 44) | (511 << 8) | 7), (4096 + 511, 7));
+    assert_eq!(
+        device_numbers(u64::MAX),
+        (0xffff_ffff, 0xffff_ffff),
+        "32 bits each"
+    );
 }
 
 #[test]
