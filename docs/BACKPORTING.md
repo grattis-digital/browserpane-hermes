@@ -18,6 +18,18 @@ changes either needs `VIEWER_CACHE_ENTRIES` in
 `native/vulkan-lease/src/tail/history.rs` and the reasoning beside it to
 follow.
 
+Patch `0042-viewer-qoi-word-decoder.patch` is frontend-only and changes no
+wire format, setting or decoded pixel. `decodeQoi` writes each pixel as one
+little-endian 32-bit word, tests opcodes in range order, writes a run with a
+plain loop and updates the colour index once per run instead of once per
+pixel. The byte-at-a-time decoder stays as `decodeQoiBytewise`: it is the
+fallback where words are not little-endian and the reference of a
+differential test over encoded images of every chunk mix, truncated and
+corrupted streams and arbitrary chunk sequences, which must accept, reject and
+decode exactly alike. The once-per-run index write keeps a leading run's slot
+(53, opaque black) as the reference does; the test fails without it. Backport
+`qoi-word-decoder.test.ts` with it.
+
 Patch `0041-selectable-dummy-display-number.patch` changes only
 `deploy/start-host.sh`: the display number, fixed at 99, is taken from
 `BPANE_X11_DISPLAY` (0 to 999, default 99, anything else exits with status 64),
@@ -252,6 +264,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0040 gateway queue for two GPU tile batches | Gateway `session_hub.rs`, `transport/egress_lanes.rs` | A viewer's reliable queue and the hub's fan-out hold 2048 messages instead of 512 and 1024; the byte budget is unchanged |
 | 0039 viewer GPU acknowledgement per batch | Client `render/gpu-frame-ack.ts`, `tile-compositor.ts` | Each GPU batch in flight is acknowledged by its own completion; a snapshot retires older ones |
 | 0041 selectable dummy display number | `deploy/start-host.sh` | `BPANE_X11_DISPLAY` names the display the start script uses and, for the `dummy` backend, owns; 99 without it |
+| 0042 viewer QOI word decoder | Client `qoi.ts` | Same pixels and accepted inputs, a 32-bit word per pixel and one index write per run |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback
