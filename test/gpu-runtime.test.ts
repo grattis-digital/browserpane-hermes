@@ -147,6 +147,28 @@ test('the acknowledgement window is a display-only lab setting that defaults to 
   const owner = readFileSync('scripts/render-pilot/owner.py', 'utf8');
   assert.equal(owner.match(/BPANE_GPU_ACK_WINDOW/g)?.length, 1);
 });
+test('the tile history is a display-only lab setting that is off by default', () => {
+  const [browser, display] = readFileSync('compose.gpu.yaml', 'utf8').split('\n  gpu-display:\n');
+  assert(browser !== undefined && display !== undefined, 'Expected a gpu-display service in the GPU layer');
+  assert.match(display, /BPANE_GPU_TILE_HISTORY: \$\{BPANE_GPU_TILE_HISTORY:-0\}/);
+  assert.doesNotMatch(browser, /BPANE_GPU_TILE_HISTORY/);
+  assert.doesNotMatch(readFileSync('compose.yaml', 'utf8'), /BPANE_GPU_TILE_HISTORY/);
+  // The worker reads it, treats an unset value as off, and accepts exactly 0 and 1.
+  const worker = readFileSync('native/vulkan-lease/src/live/main.rs', 'utf8');
+  assert.match(worker, /var_os\("BPANE_GPU_TILE_HISTORY"\)/);
+  assert.match(worker, /match value \{\n\s+None \| Some\("0"\) => Some\(false\),\n\s+Some\("1"\) => Some\(true\),\n\s+Some\(_\) => None,\n\s+\}/);
+  // Without it the programs take the paths they always took and no atlas is allocated.
+  const tail = readFileSync('native/vulkan-lease/src/tail/mod.rs', 'utf8');
+  assert.match(tail, /history: history\.then\(Ledger::new\)/);
+  assert.match(readFileSync('native/vulkan-lease/shaders/tail-common.glsl', 'utf8'), /bool remembers\(\) \{ return \(p\.flags&32u\)!=0u; \}/);
+  // The sender's account of the viewer's cache names the viewer's own limit.
+  const history = readFileSync('native/vulkan-lease/src/tail/history.rs', 'utf8');
+  assert.match(history, /const VIEWER_CACHE_ENTRIES: u32 = 8192;/);
+  assert.match(history, /assert!\(2 \* REACH \+ CAPACITY < VIEWER_CACHE_ENTRIES\)/);
+  // The pilot passes it to the display container only.
+  const owner = readFileSync('scripts/render-pilot/owner.py', 'utf8');
+  assert.equal(owner.match(/BPANE_GPU_TILE_HISTORY/g)?.length, 1);
+});
 test('hardware readiness rejects silent fallback, lost sandbox and GPU crashes', () => {
   const good = { auxAttributes: { glRenderer: 'ANGLE (Broadcom, V3D 4.2)', sandboxed: true, processCrashCount: 0 },
     featureStatus: { gpu_compositing: 'enabled', rasterization: 'enabled_force' } };

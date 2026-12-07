@@ -53,6 +53,10 @@ services:
       # Lab setting: milliseconds between tile captures while a hardware video
       # region is steady (16-1000). 16 changes nothing.
       BPANE_GPU_VIDEO_TILE_SPACING_MS: ${BPANE_GPU_VIDEO_TILE_SPACING_MS:-16}
+      # Lab setting: 1 lets the capture worker keep the tiles that leave the
+      # screen and send them as cache references when they return. 0 changes
+      # nothing.
+      BPANE_GPU_TILE_HISTORY: ${BPANE_GPU_TILE_HISTORY:-0}
     restart: unless-stopped
     network_mode: none
     ipc: shareable

@@ -94,6 +94,7 @@ class RenderOwner:
         variant = config.get("tailVariant", "lean")
         warm = config.get("keepWarmMs", 0)
         window = config.get("ackWindow", 1)
+        history = config.get("tileHistory", False)
         assert type(flags) is list and len(flags) <= 8 and all(type(flag) is str for flag in flags), "Chromium flags must be a short list"
         assert all(any(re.fullmatch(pattern, flag) for pattern in cls.LAB_FLAGS) for flag in flags), "Unqualified Chromium flag"
         assert len({flag.split("=")[0] for flag in flags}) == len(flags), "Repeated Chromium flag"
@@ -116,9 +117,12 @@ class RenderOwner:
         # Tile batches the worker may have unacknowledged; 2 lets it encode and send ahead of one ACK.
         assert type(window) is int and window in (1, 2), "ackWindow must be 1 or 2"
         assert window == 1 or config.get("mode") == "gpu-tail", "ackWindow needs the gpu-tail display"
+        # Whether the worker keeps the tiles that leave the screen, to send them as cache references later.
+        assert type(history) is bool, "tileHistory must be a boolean"
+        assert not history or config.get("mode") == "gpu-tail", "tileHistory needs the gpu-tail display"
         return {"chromiumFlags": flags, "cpuShares": shares, "niceLimit": nice, "refreshHz": refresh,
                 "presentPacing": pacing, "presentHoldMs": hold, "tailVariant": variant, "keepWarmMs": warm,
-                "ackWindow": window}
+                "ackWindow": window, "tileHistory": history}
 
     @staticmethod
     def docker(*args, timeout=20):
@@ -258,7 +262,8 @@ class RenderOwner:
                 "-e", "BPANE_GPU_PRESENT_HOLD_MS=" + str(self.lab["presentHoldMs"]),
                 "-e", "BPANE_GPU_TAIL_VARIANT=" + self.lab["tailVariant"],
                 "-e", "BPANE_GPU_KEEP_WARM_MS=" + str(self.lab["keepWarmMs"]),
-                "-e", "BPANE_GPU_ACK_WINDOW=" + str(self.lab["ackWindow"])])
+                "-e", "BPANE_GPU_ACK_WINDOW=" + str(self.lab["ackWindow"]),
+                "-e", "BPANE_GPU_TILE_HISTORY=" + str(int(self.lab["tileHistory"]))])
             self.ready("display")
             extra = [*self.gpu(), "--ipc=container:" + self.containers["display"], "--mount", "type=volume,src=" + self.volume + ",dst=/tmp/.X11-unix"]
         else:

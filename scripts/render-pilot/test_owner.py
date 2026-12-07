@@ -39,11 +39,11 @@ class OwnerTests(unittest.TestCase):
     def test_rendering_experiments_accept_only_qualified_flags_and_resources(self):
         self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60,
                                                     "presentPacing": "off", "presentHoldMs": 100, "tailVariant": "lean",
-                                                    "keepWarmMs": 0, "ackWindow": 1})
+                                                    "keepWarmMs": 0, "ackWindow": 1, "tileHistory": False})
         chosen = {"chromiumFlags": ["--gpu-rasterization-msaa-sample-count=0", "--num-raster-threads=3",
                                     "--default-tile-width=512", "--default-tile-height=512", "--enable-zero-copy"],
                   "cpuShares": 1024, "niceLimit": True, "refreshHz": 60, "presentPacing": "off", "presentHoldMs": 100,
-                  "tailVariant": "lean", "keepWarmMs": 0, "ackWindow": 1}
+                  "tailVariant": "lean", "keepWarmMs": 0, "ackWindow": 1, "tileHistory": False}
         self.assertEqual(RenderOwner.lab_from(chosen), chosen)
         caches = ["--gpu-program-cache-size-kb=32768", "--gpu-disk-cache-size-kb=65536"]
         self.assertEqual(RenderOwner.lab_from({"chromiumFlags": caches})["chromiumFlags"], caches)
@@ -162,6 +162,17 @@ class OwnerTests(unittest.TestCase):
                        {"mode": "gpu-tail", "ackWindow": 3}, {"mode": "gpu-tail", "ackWindow": "2"},
                        {"mode": "gpu-tail", "ackWindow": 2.0}, {"mode": "gpu-tail", "ackWindow": True},
                        {"mode": "gpu-tail", "ackWindow": None}):
+            with self.subTest(config=config), self.assertRaises(AssertionError):
+                RenderOwner.lab_from(config)
+
+    def test_tile_history_is_a_switch_of_the_gpu_display(self):
+        for history in (False, True):
+            self.assertIs(RenderOwner.lab_from({"mode": "gpu-tail", "tileHistory": history})["tileHistory"], history)
+        self.assertIs(RenderOwner.lab_from({"mode": "cpu", "tileHistory": False})["tileHistory"], False)
+        self.assertIs(RenderOwner.lab_from({"mode": "gpu-tail"})["tileHistory"], False)
+        for config in ({"mode": "cpu", "tileHistory": True}, {"tileHistory": True}, {"mode": "gpu-tail", "tileHistory": 1},
+                       {"mode": "gpu-tail", "tileHistory": 0}, {"mode": "gpu-tail", "tileHistory": "1"},
+                       {"mode": "gpu-tail", "tileHistory": "true"}, {"mode": "gpu-tail", "tileHistory": None}):
             with self.subTest(config=config), self.assertRaises(AssertionError):
                 RenderOwner.lab_from(config)
 

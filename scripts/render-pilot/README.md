@@ -122,6 +122,12 @@ previous one is unacknowledged, see
 [the acknowledgement window](../../docs/GPU_LIVE_TEST.md#acknowledgement-window).
 Both images must be built from a tree that has the setting; the browser image
 carries the viewer that acknowledges each batch separately.
+`tileHistory` (`false` default, or `true`, `gpu-tail` only) sets
+`BPANE_GPU_TILE_HISTORY` on the display: the worker then keeps the tiles that
+leave the screen and sends them as cache references when they return, see
+[the tile history](../../docs/GPU_CACHE_ENCODING.md#tile-history). It needs a
+display image built from a tree that has the setting; the browser image is
+unaffected.
 Change one setting per pair of runs and keep images and workload identical.
 
 `samplePauseMs` (local config only, 0 default, at most 2000) adds idle time
