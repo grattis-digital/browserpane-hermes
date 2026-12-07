@@ -108,9 +108,10 @@ is unchanged.
   less than 250 ms and the strips of a running scroll are not kept. Wire
   format, gateway and viewer are unchanged; with the default the worker emits
   the same bytes as before. The test peer's cache now follows the viewer's
-  order and size. Unit tests and a software evidence run (`--tail-history`);
-  not run on V3D, and its GPU cost there is not measured. See
-  `docs/GPU_CACHE_ENCODING.md`.
+  order and size. Unit tests and a software evidence run (`--tail-history`).
+  On one Pi 4, one pair of runs per size: about 1 ms more per encode pass,
+  a returning page at a quarter to nine tenths fewer bytes, no change in the
+  time to show it on a wired network. See `docs/GPU_CACHE_ENCODING.md`.
 - Optional `vulkan-v3dv-statistics` build target: the instruction and thread
   counts Mesa's V3D compiler reports for the tail programs, on Mesa's no-op
   DRM shim. Compile statistics without hardware, not timings.

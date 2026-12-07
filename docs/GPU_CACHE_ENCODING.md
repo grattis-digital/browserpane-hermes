@@ -259,8 +259,9 @@ What any of this costs in milliseconds on V3D is not known.
 
 ### Evidence
 
-Software only. **Nothing of the history has run on V3D hardware**, and no
-performance is claimed for it.
+Software, plus one pair of hardware runs per frame size that is described in
+[the live notes](GPU_LIVE_TEST.md#tile-history). No general performance is
+claimed for it.
 
 - Unit tests: the ledger's marks; the reference rule against a model of the
   viewer's cache, including the sequence the bound is counted from, which

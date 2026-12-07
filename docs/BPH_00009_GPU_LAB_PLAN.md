@@ -342,8 +342,12 @@ the page around the player. Chromium decodes the stream in software.
 7. **A history for the GPU cache.** Content that left the last acknowledged
    frame is encoded and sent again: 1.2 to 2.6 MB for a returning page where
    CPU mode sends under 0.1 MB, and the scroll back that is 10 ms slower than
-   CPU mode. Keep evicted tiles referenceable for as long as the viewer holds
-   them, and make the lookup independent of insertion order while there.
+   CPU mode. Done as the opt-in
+   [tile history](GPU_LIVE_TEST.md#tile-history): about 1 ms per encode pass,
+   a quarter to nine tenths fewer bytes for a returning page in one pair of
+   runs per size, no faster on a wired network. Open: a slow link, where the
+   bytes should count; tiles on screen for less than 250 ms; scroll back at
+   offsets off the tile grid.
 8. **First show of a page.** About 0.2 s later than CPU mode on a repeat and
    0.8 s later the first time in a fresh browser, although the page finishes
    as early. Separate picture upload and first-use program compilation inside

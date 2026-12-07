@@ -151,9 +151,28 @@ acknowledgement window of two.
 With the setting on, the worker logs
 `GPU tail: history of tiles that left the screen (lab setting)` at start and
 appends `references=` and `retired=` to the `GPU tail stats:` line: the tiles
-written as cache references and the tiles copied into the atlas. Evidence is
-software only (unit tests and the `--tail-history` run of the Docker build);
-it has not run on V3D. For a first hardware pair, keep images and workload
+written as cache references and the tiles copied into the atlas. The software
+evidence is the unit tests and the `--tail-history` run of the Docker build.
+
+On one Raspberry Pi 4, one matched pair of pilot runs per frame size (paced,
+window of two, `dense`, keep-warm; 30 Hz advertised at the larger size), the
+worker's mean encode span over a whole run was 23.8 ms with the history
+against 22.6 ms without at 1280×720 and 50.7 against 49.7 ms at 1920×1080.
+The four heavy workloads delivered 0 to 9 percent fewer batches per second
+with it in seven of eight cells, which one pair cannot separate from run to
+run variation. A 384-element page with 12 pictures that returns after its
+removal cost 1017 KiB instead of 1329 KiB at 1280×720 and 190 to 1182 KiB
+instead of 2431 to 2604 KiB at 1920×1080; the fixture removes the page as
+soon as the viewer shows it, so much of it is younger than the 250 ms a tile
+must have been on screen to be kept. The time from key to readable pixels did
+not change on a wired network (539 to 582 ms against 546 to 594 ms, and 721
+to 876 ms against 753 to 920 ms): the bytes are not what a page show waits
+for there. 16,598 and 28,957 tiles went out as references in the two runs
+and every frame check of the pilot passed. Resets are not compared: two of
+the four closing lines were cut by another log line (the other two read 3
+with the history at 1920×1080 and 5 without it at 1280×720).
+
+For further hardware pairs, keep images and workload
 identical, change only this setting, and read the bytes and encoded tiles of a
 workload that shows the same content again, the `encode` span of workloads
 that do not (typing, a small animation, steady scrolling), the first frame of
