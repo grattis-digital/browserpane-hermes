@@ -25,3 +25,4 @@ native/gpu-dummy/clients/target/
 native/vulkan-lease/target/
 native/gpu-compact/target/
 native/chromium-damage/xdamage-observer/target/
+scripts/tile-codec-lab/target/
