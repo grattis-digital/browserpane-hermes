@@ -187,9 +187,11 @@ class OwnerTests(unittest.TestCase):
     def test_tile_codec_and_groups_are_named_choices(self):
         self.assertEqual(RenderOwner.lab_from({"mode": "cpu", "tileCodec": "qoi", "tileGroup": True})["tileCodec"], "qoi")
         self.assertIs(RenderOwner.lab_from({"mode": "gpu-tail", "tileGroup": True})["tileGroup"], True)
+        self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail", "tileGroup": "all"})["tileGroup"], "all")
         self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail"})["tileCodec"], "zstd")
         for config in ({"mode": "gpu-tail", "tileCodec": "qoi"}, {"mode": "cpu", "tileCodec": "png"}, {"mode": "cpu", "tileCodec": None},
-                       {"mode": "cpu", "tileGroup": "zstd"}, {"mode": "cpu", "tileGroup": 1}):
+                       {"mode": "cpu", "tileGroup": "zstd"}, {"mode": "cpu", "tileGroup": 1},
+                       {"mode": "cpu", "tileGroup": "zstd-all"}, {"mode": "cpu", "tileGroup": "ALL"}):
             with self.subTest(config=config), self.assertRaises(AssertionError):
                 RenderOwner.lab_from(config)
 

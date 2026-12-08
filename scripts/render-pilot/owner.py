@@ -125,7 +125,8 @@ class RenderOwner:
         # The CPU host's tile codec; the GPU worker always writes QOI. Groups compress a batch's tiles together in either mode.
         assert codec in ("zstd", "qoi"), "tileCodec must be zstd or qoi"
         assert codec == "zstd" or config.get("mode") == "cpu", "tileCodec needs the cpu mode"
-        assert type(group) is bool, "tileGroup must be a boolean"
+        # true is `zstd` (the GPU worker's dense tiles stay outside groups), "all" is `zstd-all`.
+        assert type(group) is bool or group == "all", "tileGroup must be a boolean or all"
         # The gateway's link settings towards the viewer, in either mode.
         assert congestion in ("cubic", "bbr", "new-reno"), "linkCongestion must be cubic, bbr or new-reno"
         assert type(urgent) is bool, "linkUrgentStream must be a boolean"
@@ -296,7 +297,8 @@ class RenderOwner:
             "-e", "BPANE_GPU_PRESENT_PACING=" + str(int(self.lab["presentPacing"] != "off")),
             # A measurement must fail on a stalled GPU device, never continue in software rendering.
             "-e", "BPANE_GPU_STALL_FALLBACK=0",
-            "-e", "BPANE_TILE_CODEC=" + self.lab["tileCodec"], "-e", "BPANE_TILE_GROUP=" + ("zstd" if self.lab["tileGroup"] else "off"),
+            "-e", "BPANE_TILE_CODEC=" + self.lab["tileCodec"],
+            "-e", "BPANE_TILE_GROUP=" + {False: "off", True: "zstd", "all": "zstd-all"}[self.lab["tileGroup"]],
             "-e", "BPANE_GATEWAY_QUIC_CONGESTION=" + self.lab["linkCongestion"],
             "-e", "BPANE_GATEWAY_QUIC_URGENT_STREAM=" + str(int(self.lab["linkUrgentStream"])),
             "-e", "BPANE_RENDER_PILOT=" + self.token, "-e", "BPANE_PIPELINE_TEST=1",

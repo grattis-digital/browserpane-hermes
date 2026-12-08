@@ -131,9 +131,12 @@ Both images must be built from a tree that has the setting; the browser image
 carries the viewer that acknowledges each batch separately.
 `tileCodec` (`"zstd"` default, the bundle's setting, or `"qoi"`, `cpu` mode
 only) sets `BPANE_TILE_CODEC` on the browser, and `tileGroup` (`false`
-default, or `true`, either mode) sets `BPANE_TILE_GROUP` to `zstd` or `off`,
-see [tile encoding](../../docs/CONFIGURATION.md#tile-encoding). Groups need a
-browser image built from a tree with the setting, whose viewer offers them.
+default, `true` or `"all"`, either mode) sets `BPANE_TILE_GROUP` to `off`,
+`zstd` or `zstd-all`, see
+[tile encoding](../../docs/CONFIGURATION.md#tile-encoding). Groups need a
+browser image built from a tree with the setting, whose viewer offers them;
+`"all"` needs one that knows `zstd-all` (it otherwise warns and sends no
+groups).
 `linkCongestion` (`"cubic"` default, `"bbr"` or `"new-reno"`) and
 `linkUrgentStream` (`false` default, or `true`) set
 `BPANE_GATEWAY_QUIC_CONGESTION` and `BPANE_GATEWAY_QUIC_URGENT_STREAM` on the

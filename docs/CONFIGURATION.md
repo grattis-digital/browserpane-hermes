@@ -329,7 +329,8 @@ pixels, `qoi` (the default when unset) uses QOI. GPU mode always sends the
 Vulkan worker's QOI and ignores it.
 
 `BPANE_TILE_GROUP=zstd` (off by default; unset, empty or `off` keeps it off,
-anything else is ignored with a warning) makes the host send the tile
+`zstd-all` is described below, anything else is ignored with a warning)
+makes the host send the tile
 commands of each batch in compressed groups. Every tile stays the same bytes
 and pixels; the viewer offers groups when it connects and the gateway expands
 them for any viewer that did not. Add it to `runtime/host-runtime.env` and
@@ -339,12 +340,22 @@ pair it with `BPANE_TILE_CODEC=qoi`: over zstd tiles it gains almost nothing.
 On the screenshots of the offline study (means per content class), groups
 made full frames of new content 0.33 to 0.84 of the CPU host's QOI bytes in
 CPU mode, and in GPU mode 0.30 to 0.83 of them instead of 1.12 to 1.77, on
-all but a street map. They cost host CPU (one to two milliseconds per
-1920×1080 frame on average and up to seven on a laptop core, assumed four to
-eight times that on a Pi 4) and viewer time to expand. Whether that pays
-depends on whether the link or the devices limit a session: try it on the
-link you use. See [tile encoding](TILE_ENCODING.md) for the numbers, what was
-measured and what a hardware run should compare.
+all but a street map, when every tile is grouped. They cost host CPU (one to
+two milliseconds per 1920×1080 frame on average and up to seven on a laptop
+core, assumed four to eight times that on a Pi 4) and viewer time to expand.
+Whether that pays depends on whether the link or the devices limit a
+session: try it on the link you use. See [tile encoding](TILE_ENCODING.md)
+for the numbers, what was measured and what a hardware run should compare.
+
+In GPU mode `zstd` sends dense tiles (QOI images of 1.5 bytes a pixel or
+more: photographs, maps) as they are, between the groups, as soon as they
+arrive; text and code are grouped as before. `BPANE_TILE_GROUP=zstd-all`
+groups dense tiles too, as the first version of the setting did: fewer bytes
+on photo pages (about 0.74 instead of 0.90 of the worker's plain QOI in the
+study) for four to five times the host's and the viewer's time on them, which
+on a wired LAN cost update rate on a photo gallery. Consider it only on a
+link slower than about 100 Mbit/s, and measure. In CPU mode `zstd` and
+`zstd-all` are the same.
 
 ## Troubleshooting
 

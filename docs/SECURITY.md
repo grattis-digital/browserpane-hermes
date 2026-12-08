@@ -504,8 +504,8 @@ display or profile. GPU fault isolation and production recovery remain unproven.
 
 ## Compressed tile groups
 
-`BPANE_TILE_GROUP=zstd` (off by default) adds no listener, credential, file or
-privilege. The viewer's offer, `tile_group=zstd` on its connect URL, is not a
+`BPANE_TILE_GROUP=zstd` or `zstd-all` (off by default) adds no listener,
+credential, file or privilege. The viewer's offer, `tile_group=zstd` on its connect URL, is not a
 credential and grants nothing. Groups come
 from the trusted host and are decompressed by the gateway, for viewers that
 did not offer them, and by the viewer. Both bound what one group may cost: at

@@ -145,6 +145,19 @@ alone, so the QOI and Zstd tiles of a group are queued for decoding ahead like
 any other; the expansion itself (fzstd) runs then, not in the decode-ahead
 tasks. `0044` draws the same commands and needs nothing.
 
+Patch `0049-tile-groups-leave-dense-tiles-out.patch` is made on top of `0048`
+and changes only the host. `BPANE_TILE_GROUP` becomes a three-way setting
+(`off`, `zstd`, `zstd-all`; anything else stays off with a warning). With
+`zstd` the GPU tail sends a QOI tile whose image takes 1.5 bytes a pixel or
+more as it is, and forwards each run of draw commands as soon as a command
+that is not part of it arrives instead of holding the whole packet to its
+batch end; `zstd-all` keeps the grouping of `0048`. The CPU host groups every
+run with either value. The protocol, the gateway and the viewer are those of
+`0048`, which already accept groups between plain commands; the patch adds a
+gateway test and a viewer pixel test for that layout. A tree with `0048` but
+not `0049` reads `zstd-all` as an invalid value and sends no groups. The
+threshold and its measurements are in [TILE_ENCODING.md](TILE_ENCODING.md).
+
 Patch `0041-selectable-dummy-display-number.patch` changes only
 `deploy/start-host.sh`: the display number, fixed at 99, is taken from
 `BPANE_X11_DISPLAY` (0 to 999, default 99, anything else exits with status 64),
@@ -394,6 +407,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0045 gateway QUIC link settings and benchmark | Gateway `Cargo.toml`, `app.rs`, `config/gateway.rs`, `transport.rs`, `transport/{link,link_bench}.rs` | Opt-in congestion controller and initial window for the viewer link; ignored loopback benchmark |
 | 0046 urgent stream for cursor and audio | Gateway `config/gateway.rs`, `transport.rs`, `transport/{egress,egress_lanes,request,session_task,link,link_bench}.rs`; client `session-transport-runtime.ts`, `session-stream-reader-runtime.ts`, `session-runtime-factory.ts` | Opt-in prioritised stream so pointer and sound frames do not wait behind tile bytes or tile losses |
 | 0048 opt-in compressed tile groups | Protocol `types.rs`, `frame/{tile,tile_group}.rs`, `frame/tile/decode.rs`; host `tiles/group.rs`, `tile_loop/{mod,emit}.rs`, `gpu_tail.rs`, `config/`; gateway `transport/{tile_group,egress,negotiation,request,session_task,link_bench}.rs`; client `render/tile-group.ts`, `session-frame-router-runtime.ts`, `session-transport-runtime.ts` | `BPANE_TILE_GROUP=zstd` groups each batch's draw commands into zstd frames; viewers offer them, the gateway expands them for any viewer that did not |
+| 0049 tile groups leave dense tiles out | Host `tiles/group.rs`, `gpu_tail.rs`, `config/`, `tile_loop/mod.rs`; tests in gateway `transport/tile_group_tests.rs` and client `tile-group.test.ts` | In GPU mode `zstd` sends QOI tiles of 1.5 bytes a pixel or more as they are and forwards each run as soon as a command ends it; `zstd-all` groups every tile as `0048` did |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback

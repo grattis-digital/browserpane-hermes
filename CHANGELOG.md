@@ -35,6 +35,26 @@ Rebuild the browser image; the GPU and decode images derive from it.
   have not answered; neither line names a page. See "First attach" in
   `docs/BROWSER_TUNING.md`.
 
+## Unreleased — tile groups leave photographs out in GPU mode
+
+- Tiles (patch `0049`, host only): with `BPANE_TILE_GROUP=zstd` the GPU tail
+  sends QOI tiles of 1.5 bytes a pixel or more (photographs, maps) as they
+  are and forwards each run of draw commands as soon as it ends, instead of
+  holding the whole packet. On the offline study's 1920×1080 photo pages the
+  viewer's expansion fell to a fifth and the bytes rose from 0.74 to 0.90 of
+  plain QOI; text and code kept their savings (0.26 and 0.17). The new value
+  `BPANE_TILE_GROUP=zstd-all` groups every tile as before. CPU mode is
+  unchanged with either value. The browser image (host) must be rebuilt;
+  the gateway and viewer of `0048` already accept this layout. Not yet
+  measured on hardware; see `docs/TILE_ENCODING.md`.
+- The audit of groups in GPU mode found no way for them to leave the viewer
+  without output; the GPU tail now forwards every command that ends a run at
+  once, with a test for each case. It notes a separate behaviour of the GPU
+  worker: after a five-second acknowledgement timeout it parks until a
+  refresh request and ignores a late acknowledgement.
+- `scripts/render-pilot`: `tileGroup` also takes `"all"` (`zstd-all`).
+  `scripts/tile-codec-lab` gains `groups` and `group-cost.ts`.
+
 ## Unreleased — first hardware comparison of the performance hunt
 
 No runtime change; `scripts/render-pilot` gains `tileCodec` and `tileGroup`.
