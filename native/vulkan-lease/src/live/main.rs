@@ -10,6 +10,7 @@ use bpane_gpu_clients::xcb_damage::{DamageWatch, poll_event_code, queued_event_c
 
 use super::flight::Flight;
 use super::io::{errno, live_read};
+use super::park::{Event, Outage};
 use super::video::{HINT_LIFETIME_MS, video_start};
 use super::warm::Warm;
 use super::watch::pulse;
@@ -23,8 +24,6 @@ use crate::{require, require_some};
 const CAPTURE_SPACING_MS: f64 = 16.0;
 /// Longest spacing between tile captures while a video region is steady.
 const VIDEO_SPACING_MAX_MS: u32 = 1000;
-/// A packet unacknowledged for this long parks the sender.
-const ACK_TIMEOUT_MS: f64 = 5000.0;
 /// Sleep while the video worker may read the shared X connection.
 const SHARED_POLL_MS: i32 = 4;
 /// Sleep with nothing to do: only a descriptor or this timeout wakes the loop.
@@ -197,7 +196,7 @@ impl<'p> Live<'p> {
             epoch,
             dirty: true,
             dirty_at: now_ms(),
-            parked: false,
+            outage: Outage::default(),
             captured_at: 0.0,
             frames: 0,
             unchanged: 0,
@@ -250,6 +249,29 @@ impl<'p> Live<'p> {
         any
     }
 
+    /// Parks the sender when its oldest packet waited too long, and resumes
+    /// it when the retry delay has passed; see [`super::park`].
+    fn outage_turn(&mut self, now: f64) {
+        match self.outage.check(self.flight.oldest_sent_at(), now) {
+            Some(Event::Parked { delay_ms, timeouts }) => {
+                // What the receiver holds is unknown from here: drop it all,
+                // return the leases, and resume with a full refresh.
+                self.reset();
+                eprintln!(
+                    "GPU tail: ACK timeout; parked, full refresh in {delay_ms:.0} ms unless the receiver answers first (timeout {timeouts} of this outage)"
+                );
+            }
+            Some(Event::Retry { retries }) => {
+                self.mark_dirty();
+                eprintln!("GPU tail: no answer while parked; full refresh (retry {retries})");
+            }
+            None => {}
+        }
+        if self.outage.parked() {
+            require!(!self.current.image.is_held() && !self.acknowledged.image.is_held());
+        }
+    }
+
     /// One loop iteration; `false` when the receiver closed the stream.
     fn turn(&mut self) -> bool {
         self.drain_events();
@@ -271,14 +293,8 @@ impl<'p> Live<'p> {
         if self.stats.due(now) {
             eprintln!("{}", self.stats.report(now));
         }
-        let oldest = self.flight.oldest_sent_at();
-        if oldest.is_some_and(|sent_at| now - sent_at > ACK_TIMEOUT_MS) {
-            // No receiver: release leases and park until an explicit join/reset.
-            self.reset();
-            self.parked = true;
-            eprintln!("GPU tail: ACK timeout; parked until refresh");
-        }
-        let idle = !self.parked && self.may_capture() && self.dirty;
+        self.outage_turn(now);
+        let idle = self.outage.may_send(self.flight.is_empty()) && self.may_capture() && self.dirty;
         let video_steady = self.active_video.w != 0
             && !video.failed
             && now - self.video_hint_at <= HINT_LIFETIME_MS;
@@ -337,7 +353,7 @@ pub fn live_main(pipeline: &mut Pipeline, heartbeat: Option<BorrowedFd<'_>>) -> 
         eprintln!("GPU tail: history of tiles that left the screen (lab setting)");
     }
     loop {
-        // Progress, not pixel changes: static screens and parked ACKs are healthy.
+        // Progress, not pixel changes: static screens and a parked sender are healthy.
         require!(pulse(heartbeat, &mut last_pulse));
         if !live.turn() {
             break;
@@ -357,14 +373,15 @@ pub fn live_main(pipeline: &mut Pipeline, heartbeat: Option<BorrowedFd<'_>>) -> 
         frames,
         unchanged,
         resets,
+        outage,
         ..
     } = live;
     tail.close(pipeline);
     damage.destroy(x.xcb());
     drop(x);
     eprintln!(
-        "GPU tail stopped: frames={frames} unchanged={unchanged} resets={resets} videoFrames={} videoBytes={} warmJobs={}",
-        video.frames, video.bytes, warm.jobs
+        "GPU tail stopped: frames={frames} unchanged={unchanged} resets={resets} timeouts={} retries={} videoFrames={} videoBytes={} warmJobs={}",
+        outage.total_timeouts, outage.total_retries, video.frames, video.bytes, warm.jobs
     );
     0
 }

@@ -26,7 +26,8 @@ impl Live<'_> {
         }
     }
 
-    /// Drops all sender state so the next capture is a full refresh.
+    /// Drops all sender state so the next capture is a full refresh. Whether
+    /// the sender is parked is the caller's decision.
     pub(super) fn reset(&mut self) {
         self.video_stop();
         if self.tail.pending() {
@@ -42,7 +43,6 @@ impl Live<'_> {
         self.release(&mut current);
         self.release(&mut acknowledged);
         self.mark_dirty();
-        self.parked = false;
         self.resets += 1;
     }
 
@@ -59,6 +59,9 @@ impl Live<'_> {
                 return false;
             }
             self.reset();
+            if self.outage.resume() {
+                eprintln!("GPU tail: refresh requested while parked; full refresh now");
+            }
             return true;
         }
         if command[0] != COMMAND_ACK || command[14] > 1 {
@@ -69,7 +72,17 @@ impl Live<'_> {
             return true; // stale ACK cannot advance ownership
         }
         match self.flight.acknowledge(serial, command[14] != 0) {
-            Verdict::Stale => {} // nor can one for a packet no longer in flight
+            // Nor can one for a packet no longer in flight. But one that
+            // arrives while parked shows that the receiver is there: the
+            // refresh that follows depends on nothing sent before.
+            Verdict::Stale => {
+                if self.outage.resume() {
+                    self.mark_dirty();
+                    eprintln!(
+                        "GPU tail: acknowledgement of {serial} after its timeout; full refresh now"
+                    );
+                }
+            }
             Verdict::Rejected => self.reset(),
             Verdict::Gap => {
                 // An in-order receiver confirms the older packet first. This
@@ -80,7 +93,13 @@ impl Live<'_> {
                 eprintln!("GPU tail: acknowledgement out of order; window 1 until restart");
             }
             Verdict::Applied(sent) => {
-                self.stats.ack.add(now_ms() - sent.sent_at);
+                let now = now_ms();
+                self.stats.ack.add(now - sent.sent_at);
+                if let Some((outage_ms, timeouts)) = self.outage.confirmed(now) {
+                    eprintln!(
+                        "GPU tail: acknowledged again {outage_ms:.0} ms after the first timeout ({timeouts} timeouts)"
+                    );
+                }
                 // A packet that waited for this is still pending; one that
                 // was chained became the reference when it was written.
                 if self.tail.pending() && serial == self.tail.serial() {

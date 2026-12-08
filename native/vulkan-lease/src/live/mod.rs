@@ -7,6 +7,7 @@ pub(crate) mod flight;
 mod io;
 mod listener;
 mod main;
+mod park;
 mod state;
 mod stats;
 mod video;
@@ -99,7 +100,8 @@ pub(crate) struct Live<'p> {
     dirty: bool,
     /// When the oldest change not yet captured was noticed.
     dirty_at: f64,
-    parked: bool,
+    /// Whether, and since when, acknowledgements stopped arriving.
+    outage: park::Outage,
     captured_at: f64,
     frames: u32,
     unchanged: u32,

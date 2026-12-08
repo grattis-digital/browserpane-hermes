@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+
+use super::super::io::read_command;
+use super::super::park::{ACK_TIMEOUT_MS, Event, Outage, RETRY_FIRST_MS};
 use super::{
     CAPTURE_SPACING_MS, IDLE_POLL_MS, SHARED_POLL_MS, capture_spacing_ms, parse_tile_history,
     parse_video_spacing, poll_timeout_ms,
@@ -9,6 +14,23 @@ use super::{
 fn an_idle_loop_without_video_sleeps_its_full_interval() {
     assert_eq!(poll_timeout_ms(None, false), IDLE_POLL_MS);
     assert_eq!(IDLE_POLL_MS, 50);
+}
+
+#[test]
+fn a_parked_loop_still_sees_a_receiver_that_closes() {
+    let mut outage = Outage::default();
+    assert!(matches!(
+        outage.check(Some(0.0), ACK_TIMEOUT_MS + 1.0),
+        Some(Event::Parked { .. })
+    ));
+    // Parked, nothing is due, so the loop sleeps as an idle one does, on
+    // stdin among others and far shorter than any retry delay; every turn
+    // reads stdin before anything else. A close ends the worker as before.
+    assert!(!outage.may_send(true));
+    assert!(f64::from(poll_timeout_ms(None, false)) < RETRY_FIRST_MS / 10.0);
+    let (worker, receiver) = UnixStream::pair().expect("socket pair");
+    drop(receiver);
+    assert_eq!(read_command(worker.as_raw_fd(), 1000.0), Ok(None));
 }
 
 #[test]

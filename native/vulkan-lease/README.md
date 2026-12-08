@@ -110,6 +110,15 @@ not read for five seconds, a malformed command and every internal failure still
 exit with status 1. Output uses `send`, so `--serve` needs a stream socket as
 stdout.
 
+A packet unacknowledged for five seconds resets the sender, returns its
+leases and parks it (`src/live/park.rs`). Unlike the C worker, which stayed
+parked until a refresh request, it resumes by itself: at once when an
+acknowledgement arrives after all or a refresh is requested, otherwise after
+2 s, doubling per further timeout to at most 30 s. Each resumption sends one
+full refresh and nothing else until that is acknowledged; it is logged, and
+the closing line counts `timeouts=` and `retries=`. See the
+[acknowledgement timeout](../../docs/GPU_LIVE_TEST.md#acknowledgement-timeout).
+
 The `vulkan-client-build` stage runs `cargo fmt --check`, clippy with warnings
 as errors and the unit tests, then `vulkan-build` compiles GLSL into SPIR-V, validates
 SPIR-V, and runs the complete owned-image fixture matrix on software Vulkan with
