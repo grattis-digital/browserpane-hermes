@@ -171,13 +171,14 @@ class OwnerTests(unittest.TestCase):
             with self.subTest(config=config), self.assertRaises(AssertionError):
                 RenderOwner.lab_from(config)
 
-    def test_ack_window_is_one_or_two_batches_of_the_gpu_display(self):
-        for window in (1, 2):
+    def test_ack_window_is_one_to_four_batches_of_the_gpu_display(self):
+        for window in (1, 2, 3, 4):
             self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail", "ackWindow": window})["ackWindow"], window)
         self.assertEqual(RenderOwner.lab_from({"mode": "cpu", "ackWindow": 1})["ackWindow"], 1)
         self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail"})["ackWindow"], 1)
-        for config in ({"mode": "cpu", "ackWindow": 2}, {"ackWindow": 2}, {"mode": "gpu-tail", "ackWindow": 0},
-                       {"mode": "gpu-tail", "ackWindow": 3}, {"mode": "gpu-tail", "ackWindow": "2"},
+        for config in ({"mode": "cpu", "ackWindow": 2}, {"mode": "cpu", "ackWindow": 4}, {"ackWindow": 2},
+                       {"mode": "gpu-tail", "ackWindow": 0}, {"mode": "gpu-tail", "ackWindow": 5},
+                       {"mode": "gpu-tail", "ackWindow": "auto"}, {"mode": "gpu-tail", "ackWindow": "2"},
                        {"mode": "gpu-tail", "ackWindow": 2.0}, {"mode": "gpu-tail", "ackWindow": True},
                        {"mode": "gpu-tail", "ackWindow": None}):
             with self.subTest(config=config), self.assertRaises(AssertionError):

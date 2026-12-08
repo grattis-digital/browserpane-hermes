@@ -123,9 +123,9 @@ Chromium without `--disable-gpu-vsync`, `paced` also sets
 `keepWarmMs` (0 default, at most 60000, `gpu-tail` only) sets
 `BPANE_GPU_KEEP_WARM_MS` on the display; see
 [keeping the GPU awake](../../docs/GPU_LIVE_TEST.md#keeping-the-gpu-awake-between-inputs).
-`ackWindow` (1 default, or 2, `gpu-tail` only) sets `BPANE_GPU_ACK_WINDOW` on
-the display: with 2 the worker may encode and send one tile batch while the
-previous one is unacknowledged, see
+`ackWindow` (1 default, or 2 to 4, `gpu-tail` only) sets `BPANE_GPU_ACK_WINDOW`
+on the display: with 2 the worker may encode and send one tile batch while the
+previous one is unacknowledged, with 3 or 4 two or three, see
 [the acknowledgement window](../../docs/GPU_LIVE_TEST.md#acknowledgement-window).
 Both images must be built from a tree that has the setting; the browser image
 carries the viewer that acknowledges each batch separately.

@@ -116,8 +116,8 @@ class RenderOwner:
         # How long the worker keeps the GPU from suspending after a capture.
         assert type(warm) is int and 0 <= warm <= 60000, "keepWarmMs must be a whole number from 0 to 60000"
         assert warm == 0 or config.get("mode") == "gpu-tail", "keepWarmMs needs the gpu-tail display"
-        # Tile batches the worker may have unacknowledged; 2 lets it encode and send ahead of one ACK.
-        assert type(window) is int and window in (1, 2), "ackWindow must be 1 or 2"
+        # Tile batches the worker may have unacknowledged; 2 to 4 let it encode and send ahead of that many ACKs less one.
+        assert type(window) is int and window in (1, 2, 3, 4), "ackWindow must be 1, 2, 3 or 4"
         assert window == 1 or config.get("mode") == "gpu-tail", "ackWindow needs the gpu-tail display"
         # Whether the worker keeps the tiles that leave the screen, to send them as cache references later.
         assert type(history) is bool, "tileHistory must be a boolean"
