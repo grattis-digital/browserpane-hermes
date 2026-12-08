@@ -232,6 +232,9 @@ node scripts/render-pilot/benchmark.ts /PRIVATE/config.json /PRIVATE/new-report.
 Reports are created exclusively, not overwritten. They contain host addresses,
 ownership metadata and synthetic browser diagnostics: keep them out of Git/CI.
 The Pi also retains private owner/failure records and imported test images.
+`errors` holds the viewer page's uncaught errors and fails the run;
+`viewerConsole` holds up to fifty of its console warnings and errors (a
+failed stream read, a renderer fallback) and is recorded without a verdict.
 Do not publish raw records as benchmark artifacts.
 
 For stock-Chromium investigation, `stockGpuWorkloads: true` appends finite real

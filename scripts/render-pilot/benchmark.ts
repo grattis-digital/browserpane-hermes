@@ -29,7 +29,7 @@ type Phase = TracedPhase & { name: string; warmup: InputSample[]; samples: Input
   latency?: { n: number; p50: number | null | undefined; p95: number | null | undefined; max: number | null | undefined } };
 type Report = { date: string; phases: Phase[]; passed: boolean; scope: string; accounting: string;
   owner?: unknown; samplePauseMs?: number; frameSize?: string; diagnosticOnly?: boolean; tabState?: unknown; remoteGpu?: Fields; remoteGpuAfter?: Fields;
-  viewerVersion?: string; errors?: string[]; downloads?: string[]; geometry?: FixtureState; viewerRenderer?: unknown;
+  viewerVersion?: string; errors?: string[]; viewerConsole?: string[]; downloads?: string[]; geometry?: FixtureState; viewerRenderer?: unknown;
   coldOracle?: OracleMatch; controlRoundTripBefore?: RoundTrip; controlRoundTripAfter?: RoundTrip; stockWorkloads?: StockPhase[]; heavyWorkloads?: HeavyPhase[]; pageWorkloads?: PageReport;
   idle?: { resources: ResourceDelta; pipeline: PipelineObservation }; nativeDamageTrace?: Fields; nativeDamageOracle?: OracleMatch;
   gpuLifecycle?: { width: number; height: number }[]; gpuResizeOracle?: OracleMatch; gpuReconnectOracle?: OracleMatch;
@@ -92,6 +92,12 @@ try {
   assert.equal(context.pages().length, 1, 'Viewer must retain one local tab');
   const errors: string[] = [], downloads: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
+  // The viewer's own warnings and errors (a failed stream read, a renderer fallback): recorded, bounded, never a verdict.
+  const viewerConsole: string[] = [];
+  page.on('console', entry => {
+    if (viewerConsole.length < 50 && ['error', 'warning'].includes(entry.type())) viewerConsole.push(entry.text().slice(0, 300));
+  });
+  report.viewerConsole = viewerConsole;
   page.on('download', download => {
     downloads.push(download.suggestedFilename());
     void download.cancel().catch((error: unknown) => errors.push('Download cancellation failed: ' + message(error)));
