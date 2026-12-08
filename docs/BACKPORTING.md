@@ -72,6 +72,36 @@ pixels, and fails with the slot-reuse flushes removed. Backport the three
 `render/webgl-tile-atlas*.ts` files, the exported shader helpers of
 `render/webgl-tile-program.ts` and `webgl-tile-atlas.test.ts` together.
 
+Patch `0052-urgent-stream-falls-back-to-the-main-stream.patch` follows `0046`
+and changes the gateway and the viewer, but no frame format, setting or
+listener. With `0046` the urgent stream's writer ran in the same `select!` as
+the viewer's dispatch and main lane, so when it ended (the stream could not be
+written, because the viewer stopped, reset or dropped it, or the connection
+broke) the viewer's whole egress ended, the session task closed the
+connection and the viewer reconnected, with nothing logged at `warn`; an
+urgent queue left full by a viewer that did not read the stream closed the
+connection the same way. Now the writer never ends egress: on any of these,
+or if the stream cannot be opened within a second, it logs one warning with
+the reason, resets the stream and stops, and `EgressLanes::urgent` sends that
+frame and every later cursor or audio frame on the main lane. A full urgent
+queue drops its lane and signals its stuck writer through a oneshot channel;
+the frames still queued there are dropped, not reordered behind newer ones. A
+frame that finds the main lane full as well still fails the viewer closed.
+The stream is now opened beside dispatch instead of before it, so no output
+waits for it. In the viewer, `SessionStreamReaderRuntime.readStream` returns
+`'ended'` or `'failed'` and cancels a stream it stops reading before its end
+(after a read error, a frame it cannot parse or a handler that throws, or
+because the session disconnected), so that the gateway gets STOP_SENDING
+instead of writing into a stream nobody reads; `BpaneSession` tears down and
+reconnects when its main stream fails, where it used to stay connected without
+a picture, and a failed urgent stream leaves the session as it is. Either
+half works without the other: against a gateway without it, a cancelled urgent
+stream ends the connection as before and the viewer reconnects. Backport
+`egress_urgent_tests.rs` (a real loopback QUIC connection to a synthetic host:
+the viewer reads, stops, drops or never reads the urgent stream), the new
+cases in `egress_lanes_tests.rs`, `session-stream-reader-runtime.test.ts` and
+`session.test.ts` with it.
+
 Patch `0046-urgent-stream-for-cursor-and-audio.patch` changes the gateway and
 the viewer together but no frame format. The gateway sent every reliable frame
 on the one bidirectional stream, so a cursor or audio frame waited behind all
@@ -408,6 +438,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0046 urgent stream for cursor and audio | Gateway `config/gateway.rs`, `transport.rs`, `transport/{egress,egress_lanes,request,session_task,link,link_bench}.rs`; client `session-transport-runtime.ts`, `session-stream-reader-runtime.ts`, `session-runtime-factory.ts` | Opt-in prioritised stream so pointer and sound frames do not wait behind tile bytes or tile losses |
 | 0048 opt-in compressed tile groups | Protocol `types.rs`, `frame/{tile,tile_group}.rs`, `frame/tile/decode.rs`; host `tiles/group.rs`, `tile_loop/{mod,emit}.rs`, `gpu_tail.rs`, `config/`; gateway `transport/{tile_group,egress,negotiation,request,session_task,link_bench}.rs`; client `render/tile-group.ts`, `session-frame-router-runtime.ts`, `session-transport-runtime.ts` | `BPANE_TILE_GROUP=zstd` groups each batch's draw commands into zstd frames; viewers offer them, the gateway expands them for any viewer that did not |
 | 0049 tile groups leave dense tiles out | Host `tiles/group.rs`, `gpu_tail.rs`, `config/`, `tile_loop/mod.rs`; tests in gateway `transport/tile_group_tests.rs` and client `tile-group.test.ts` | In GPU mode `zstd` sends QOI tiles of 1.5 bytes a pixel or more as they are and forwards each run as soon as a command ends it; `zstd-all` groups every tile as `0048` did |
+| 0052 urgent stream falls back to the main stream | Gateway `transport/{egress,egress_lanes}.rs`; client `session-stream-reader-runtime.ts`, `session-runtime-factory.ts`, `session/bpane-session.ts` | A failed, stopped, unread or unopenable urgent stream logs one warning and its frames take the main stream; the viewer cancels streams it stops reading and reconnects when its main stream fails |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback

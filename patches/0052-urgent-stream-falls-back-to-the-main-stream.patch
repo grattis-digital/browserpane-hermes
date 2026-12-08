@@ -1,0 +1,934 @@
+diff --git a/code/apps/bpane-gateway/src/transport/egress.rs b/code/apps/bpane-gateway/src/transport/egress.rs
+--- a/code/apps/bpane-gateway/src/transport/egress.rs
++++ b/code/apps/bpane-gateway/src/transport/egress.rs
+@@ -10,7 +10,7 @@
+ use wtransport::{Connection, SendStream};
+ 
+ use super::bitrate::DatagramStats;
+-use super::egress_lanes::{EgressLanes, ReliableLane, WireFrame};
++use super::egress_lanes::{EgressLanes, ReliableLane, UrgentLane, WireFrame};
+ use super::negotiation::ConnectionProtocol;
+ use super::policy::{
+     adapt_frame_for_client_with_protocol, client_can_receive_frame, SessionTransportPolicy,
+@@ -50,17 +50,15 @@
+     let session = ctx.session.clone();
+     tokio::spawn(until_deactivated(session, async move {
+         let (mut lanes, reliable, video) = EgressLanes::new();
+-        let urgent = match ctx.urgent_stream {
+-            true => open_urgent_stream(&ctx.connection).await,
+-            false => None,
+-        };
+-        let urgent = urgent.map(|stream| (stream, lanes.urgent_lane()));
++        // Urgent frames queue while their stream opens; nothing waits for it.
++        let urgent = ctx.urgent_stream.then(|| lanes.urgent_lane());
+         let context = &ctx;
+         // Structured concurrency: returning/cancelling drops all four futures,
+         // their queued bytes and any pending write. No detached send task.
+         tokio::select! {
+             result = dispatch(&ctx, from_host, lanes) => result,
+-            _ = run_urgent(urgent) => None,
++            // Never completes: a failed urgent stream only moves its frames.
++            _ = run_urgent(&ctx, urgent) => None,
+             _ = reliable.run(|wire| async move {
+                 let started = Instant::now();
+                 let mut stream = context.send_stream.lock().await;
+@@ -78,43 +76,71 @@
+ }
+ 
+ async fn open_urgent_stream(connection: &Connection) -> Option<SendStream> {
+-    // A viewer that asked grants the stream at once; never hold egress for it.
+-    let opened = tokio::time::timeout(URGENT_STREAM_OPEN_TIMEOUT, async {
++    // A viewer that asked grants the stream at once.
++    let stream = tokio::time::timeout(URGENT_STREAM_OPEN_TIMEOUT, async {
+         connection.open_uni().await.ok()?.await.ok()
+     })
+     .await
+     .ok()
+-    .flatten();
+-    match opened {
+-        Some(stream) => {
+-            stream.set_priority(URGENT_STREAM_PRIORITY);
+-            Some(stream)
+-        }
+-        None => {
+-            // Cursor and audio frames then share the main stream, as before.
+-            warn!("urgent stream could not be opened; using the main stream");
+-            None
++    .flatten()?;
++    stream.set_priority(URGENT_STREAM_PRIORITY);
++    Some(stream)
++}
++
++/// Writes the urgent lane to a stream of its own for as long as that works.
++/// When the stream cannot be opened, a write fails (the viewer stopped or
++/// reset the stream, dropped it unread, or the connection broke) or the viewer
++/// leaves the lane a full queue behind, this logs one warning, resets the
++/// stream and stops for good; [`EgressLanes::urgent`] then puts cursor and
++/// audio frames on the main lane. It never returns, so it never ends the
++/// viewer's egress: the `select!` it runs in is decided by the other lanes.
++async fn run_urgent(ctx: &EgressTaskContext, urgent: Option<UrgentLane>) {
++    if let Some(UrgentLane { lane, abandoned }) = urgent {
++        let stream = Mutex::new(None);
++        let reason = tokio::select! {
++            reason = write_urgent(&ctx.connection, &stream, lane) => reason,
++            _ = abandoned => URGENT_FELL_BEHIND,
++        };
++        if let Some(mut stream) = stream.into_inner() {
++            // What the viewer has not read is stale; it must not arrive after
++            // the newer frames that now take the main stream.
++            let _ = stream.reset(wtransport::VarInt::from_u32(0));
+         }
++        warn!(
++            ctx.session_id,
++            ctx.client_id,
++            reason,
++            "urgent stream given up; cursor and audio continue on the main stream"
++        );
+     }
++    std::future::pending().await
+ }
+ 
+-/// Writes the urgent lane to its own stream; pends forever without one, so
+-/// that the `select!` it runs in is decided by the other lanes.
+-async fn run_urgent(urgent: Option<(SendStream, ReliableLane)>) {
+-    let Some((stream, lane)) = urgent else {
+-        return std::future::pending().await;
++const URGENT_FELL_BEHIND: &str = "the viewer fell a full queue behind";
++
++async fn write_urgent(
++    connection: &Connection,
++    slot: &Mutex<Option<SendStream>>,
++    lane: ReliableLane,
++) -> &'static str {
++    let Some(stream) = open_urgent_stream(connection).await else {
++        return "it could not be opened";
+     };
+-    // Only this task writes the stream; the lock lets each write own it.
+-    let stream = Arc::new(Mutex::new(stream));
+-    let _ = lane
+-        .run(|wire| {
+-            let stream = stream.clone();
+-            async move {
+-                let mut stream = stream.lock().await;
+-                wire.write_to(&mut *stream).await.map_err(|_| ())
+-            }
++    *slot.lock().await = Some(stream);
++    let written = lane
++        .run(|wire| async move {
++            let mut stream = slot.lock().await;
++            let stream = stream.as_mut().ok_or(())?;
++            wire.write_to(stream)
++                .await
++                .map_err(|error| debug!(%error, "urgent stream write failed"))
+         })
+         .await;
++    match written {
++        Err(()) => "a write failed",
++        // Its queue closes only when dispatch has dropped the lane as full.
++        Ok(()) => URGENT_FELL_BEHIND,
++    }
+ }
+ 
+ /// Ends `egress` with the session. On an idle page no host frame arrives to
+@@ -273,6 +299,10 @@
+ }
+ 
+ #[cfg(test)]
++#[path = "egress_urgent_tests.rs"]
++mod urgent_tests;
++
++#[cfg(test)]
+ mod tests {
+     use std::sync::Arc;
+ 
+diff --git a/code/apps/bpane-gateway/src/transport/egress_lanes.rs b/code/apps/bpane-gateway/src/transport/egress_lanes.rs
+--- a/code/apps/bpane-gateway/src/transport/egress_lanes.rs
++++ b/code/apps/bpane-gateway/src/transport/egress_lanes.rs
+@@ -2,11 +2,14 @@
+ //! All reliable bytes retain order; video waits for its preceding codec/IDR
+ //! writes, not unrelated tiles. Overflow fails the viewer closed, never drops
+ //! a dependent tile or a random H.264 delta and continues with corrupt history.
++//! The optional urgent lane carries only frames nothing depends on; when it
++//! overflows or its writer fails, those frames move to the main lane instead.
+ use bpane_protocol::frame::Frame;
+ use bytes::Bytes;
+ use std::{future::Future, sync::Arc};
+ use tokio::io::{AsyncWrite, AsyncWriteExt};
+-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
++use tokio::sync::mpsc::error::TrySendError;
++use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
+ 
+ const BYTE_LIMIT: usize = 16 * 1024 * 1024 + 5; // one maximum legal wire frame
+ // A GPU tile batch is at most 515 messages (510 tiles at 1920x1080 and its
+@@ -77,7 +80,7 @@
+ pub(super) struct EgressLanes {
+     reliable: mpsc::Sender<Packet>,
+     video: mpsc::Sender<Packet>,
+-    urgent: Option<mpsc::Sender<Packet>>,
++    urgent: Option<UrgentSender>,
+     budget: Arc<Semaphore>,
+     barrier: u64,
+     video_sequence: u64,
+@@ -87,8 +90,28 @@
+     input: mpsc::Receiver<Packet>,
+     completed: watch::Sender<u64>,
+     video_sent: watch::Receiver<u64>,
++    /// Stop at once, without the queued frames, when the queue is closed: an
++    /// abandoned urgent lane must not deliver frames older than the ones the
++    /// main lane has taken over. The main lane drains its queue.
++    discard_when_closed: bool,
+ }
+ 
++/// The queue side of an urgent lane. Dropping it closes the queue and
++/// resolves [`UrgentLane::abandoned`].
++struct UrgentSender {
++    packets: mpsc::Sender<Packet>,
++    _abandon: oneshot::Sender<()>,
++}
++
++/// The writer side of an urgent lane: its frames, and a signal that resolves
++/// once [`EgressLanes`] has stopped queuing on it (it fell a full queue
++/// behind, or egress ended), so that a writer stuck on a stream the viewer
++/// does not read can give up instead of holding its frames.
++pub(super) struct UrgentLane {
++    pub lane: ReliableLane,
++    pub abandoned: oneshot::Receiver<()>,
++}
++
+ pub(super) struct VideoLane {
+     input: mpsc::Receiver<Packet>,
+     completed: watch::Receiver<u64>,
+@@ -114,6 +137,7 @@
+                 input: reliable_rx,
+                 completed,
+                 video_sent,
++                discard_when_closed: false,
+             },
+             VideoLane {
+                 input: video_rx,
+@@ -158,26 +182,44 @@
+     /// A second reliable lane, for a stream of its own, that takes the frames
+     /// given to [`Self::urgent`]. It shares the byte budget; its frames keep
+     /// their order among themselves but not relative to the main lane.
+-    pub fn urgent_lane(&mut self) -> ReliableLane {
+-        let (urgent, input) = mpsc::channel(URGENT_PACKETS);
+-        self.urgent = Some(urgent);
++    pub fn urgent_lane(&mut self) -> UrgentLane {
++        let (packets, input) = mpsc::channel(URGENT_PACKETS);
++        let (abandon, abandoned) = oneshot::channel();
++        self.urgent = Some(UrgentSender {
++            packets,
++            _abandon: abandon,
++        });
+         let (completed, _) = watch::channel(0);
+         let (_, video_sent) = watch::channel(0);
+-        ReliableLane {
+-            input,
+-            completed,
+-            video_sent,
++        UrgentLane {
++            lane: ReliableLane {
++                input,
++                completed,
++                video_sent,
++                discard_when_closed: true,
++            },
++            abandoned,
+         }
+     }
+ 
+     /// Queues a frame that depends on nothing in the main lane (cursor,
+     /// audio) on the urgent lane, or on the main lane when there is none.
++    /// An urgent lane that no longer takes frames, because its writer gave up
++    /// or has fallen a full queue behind, is dropped for good: this frame and
++    /// every later one go on the main lane, so the viewer keeps receiving
++    /// them. Frames still queued on the dropped lane are lost.
+     pub fn urgent(&mut self, wire: impl Into<WireFrame>) -> Result<(), ()> {
+-        let Some(urgent) = &self.urgent else {
+-            return self.reliable(wire, false);
+-        };
+-        let packet = self.packet(wire.into(), 0)?;
+-        urgent.try_send(packet).map_err(|_| ())
++        let mut packet = self.packet(wire.into(), 0)?;
++        if let Some(urgent) = &self.urgent {
++            match urgent.packets.try_send(packet) {
++                Ok(()) => return Ok(()),
++                Err(TrySendError::Full(back) | TrySendError::Closed(back)) => {
++                    packet = back;
++                    self.urgent = None;
++                }
++            }
++        }
++        self.reliable.try_send(packet).map_err(|_| ())
+     }
+ 
+     pub fn datagram(&mut self, bytes: Bytes) -> Result<(), ()> {
+@@ -197,6 +239,9 @@
+         W: Future<Output = Result<(), ()>>,
+     {
+         while let Some(packet) = self.input.recv().await {
++            if self.discard_when_closed && self.input.is_closed() {
++                return Ok(());
++            }
+             // Codec transitions must not jump ahead of already queued older
+             // deltas. Tiles remain independent; only video keys wait here.
+             if packet.barrier != 0 {
+diff --git a/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs b/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs
+--- a/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs
++++ b/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs
+@@ -263,7 +263,7 @@
+ 
+     let (sent, received) = oneshot::channel();
+     let mut sent = Some(sent);
+-    let fast = tokio::spawn(urgent.run(move |wire| {
++    let fast = tokio::spawn(urgent.lane.run(move |wire| {
+         sent.take().unwrap().send(wire_bytes(&wire)).unwrap();
+         async { Ok(()) }
+     }));
+@@ -282,5 +282,93 @@
+         main_lane.push(bytes);
+     }
+     assert_eq!(main_lane, [b"tile".to_vec(), b"cursor".to_vec()]);
++    assert_eq!(budget.available_permits(), BYTE_LIMIT);
++}
++
++/// Everything the main lane delivers once the lanes are dropped.
++async fn main_lane_frames(lanes: EgressLanes, reliable: ReliableLane) -> Vec<Vec<u8>> {
++    drop(lanes);
++    let mut delivered = Vec::new();
++    reliable
++        .run(|wire| {
++            delivered.push(wire_bytes(&wire));
++            async { Ok(()) }
++        })
++        .await
++        .unwrap();
++    delivered
++}
++
++#[tokio::test]
++async fn urgent_frames_move_to_the_main_lane_for_good_when_the_urgent_writer_ends() {
++    let (mut lanes, reliable, _video) = EgressLanes::new();
++    let urgent = lanes.urgent_lane();
++    lanes.urgent(Bytes::from_static(b"lost")).unwrap();
++    lanes.reliable(Bytes::from_static(b"tile"), false).unwrap();
++    // The writer failed (stream stopped or reset by the viewer, or broken):
++    // its lane and the frame still queued on it are gone.
++    drop(urgent);
++    lanes.urgent(Bytes::from_static(b"cursor")).unwrap();
++    lanes
++        .reliable(Bytes::from_static(b"tile 2"), false)
++        .unwrap();
++    lanes.urgent(Bytes::from_static(b"audio")).unwrap();
++    let budget = lanes.budget.clone();
++    assert_eq!(
++        main_lane_frames(lanes, reliable).await,
++        [&b"tile"[..], b"cursor", b"tile 2", b"audio"]
++    );
++    assert_eq!(budget.available_permits(), BYTE_LIMIT);
++}
++
++#[tokio::test]
++async fn a_full_urgent_lane_is_abandoned_and_its_frames_move_to_the_main_lane() {
++    let (mut lanes, reliable, _video) = EgressLanes::new();
++    let UrgentLane { lane, abandoned } = lanes.urgent_lane();
++    // A viewer that does not read the urgent stream: its writer is stuck and
++    // the queue fills up. This must not close the viewer.
++    for _ in 0..URGENT_PACKETS {
++        lanes.urgent(Bytes::from_static(b"queued")).unwrap();
++    }
++    let budget = lanes.budget.clone();
++    assert_eq!(budget.available_permits(), BYTE_LIMIT - 6 * URGENT_PACKETS);
++    lanes.urgent(Bytes::from_static(b"cursor")).unwrap();
++    tokio::time::timeout(std::time::Duration::from_secs(1), abandoned)
++        .await
++        .expect("the stuck writer is told to give up")
++        .unwrap_err();
++    lanes.urgent(Bytes::from_static(b"audio")).unwrap();
++    // Once unstuck, the writer delivers none of the frames the main lane has
++    // overtaken.
++    let mut stale = Vec::new();
++    lane.run(|wire| {
++        stale.push(wire_bytes(&wire));
++        async { Ok(()) }
++    })
++    .await
++    .unwrap();
++    assert!(stale.is_empty(), "{} stale frames delivered", stale.len());
++    assert_eq!(
++        budget.available_permits(),
++        BYTE_LIMIT - b"cursor".len() - b"audio".len(),
++        "the abandoned queue's bytes are released"
++    );
++    assert_eq!(
++        main_lane_frames(lanes, reliable).await,
++        [&b"cursor"[..], b"audio"]
++    );
+     assert_eq!(budget.available_permits(), BYTE_LIMIT);
+ }
++
++#[tokio::test]
++async fn an_urgent_frame_that_finds_both_lanes_full_still_fails_the_viewer_closed() {
++    let (mut lanes, _reliable, _video) = EgressLanes::new();
++    let _urgent = lanes.urgent_lane();
++    for _ in 0..URGENT_PACKETS {
++        lanes.urgent(Bytes::from_static(b"u")).unwrap();
++    }
++    for _ in 0..RELIABLE_PACKETS {
++        lanes.reliable(Bytes::from_static(b"r"), false).unwrap();
++    }
++    assert!(lanes.urgent(Bytes::from_static(b"cursor")).is_err());
++}
+diff --git a/code/apps/bpane-gateway/src/transport/egress_urgent_tests.rs b/code/apps/bpane-gateway/src/transport/egress_urgent_tests.rs
+new file mode 100644
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/transport/egress_urgent_tests.rs
+@@ -0,0 +1,263 @@
++//! The urgent stream over a real loopback QUIC connection: whatever the viewer
++//! does with it, cursor and audio frames keep arriving and the viewer's
++//! egress keeps running.
++use std::sync::Arc;
++use std::time::Duration;
++
++use bpane_protocol::channel::ChannelId;
++use bpane_protocol::frame::{Frame, FrameDecoder};
++use bpane_protocol::{ControlMessage, CursorMessage, SessionFlags};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::UnixListener;
++use tokio::sync::{mpsc, Mutex};
++use tokio::task::JoinHandle;
++use wtransport::quinn::TransportConfig;
++use wtransport::{ClientConfig, Connection, Endpoint, Identity, RecvStream, VarInt};
++
++use super::super::bitrate::DatagramStats;
++use super::super::link::QuicLinkSettings;
++use super::super::negotiation::ConnectionProtocol;
++use super::super::policy::SessionTransportPolicy;
++use super::super::session::Session;
++use super::{spawn_agent_to_browser_task, EgressTaskContext};
++use crate::session_hub::SessionHub;
++
++const WAIT: Duration = Duration::from_secs(10);
++
++/// One viewer of a synthetic host, with the gateway's egress task running.
++struct Harness {
++    /// Encoded frames for the host to send.
++    host: mpsc::UnboundedSender<Vec<u8>>,
++    viewer: Connection,
++    /// Cursor ids the viewer read on the main stream.
++    main_cursors: mpsc::UnboundedReceiver<u16>,
++    session: Arc<Session>,
++    egress: JoinHandle<Option<bpane_protocol::frame::ProtocolFailure>>,
++    _keep: (
++        tempfile::TempDir,
++        Endpoint<wtransport::endpoint::endpoint_side::Server>,
++        Arc<SessionHub>,
++    ),
++}
++
++fn cursor(id: u16) -> Vec<u8> {
++    Frame::new(
++        ChannelId::Cursor,
++        CursorMessage::CursorMove { x: id, y: 0 }.encode(),
++    )
++    .encode()
++    .to_vec()
++}
++
++fn cursor_ids(decoder: &mut FrameDecoder, bytes: &[u8]) -> Vec<u16> {
++    decoder.push(bytes).unwrap();
++    let mut ids = Vec::new();
++    while let Some(frame) = decoder.next_frame().unwrap() {
++        if frame.channel == ChannelId::Cursor {
++            if let Ok(CursorMessage::CursorMove { x, .. }) = CursorMessage::decode(&frame.payload) {
++                ids.push(x);
++            }
++        }
++    }
++    ids
++}
++
++async fn synthetic_host(listener: UnixListener, mut frames: mpsc::UnboundedReceiver<Vec<u8>>) {
++    let (stream, _) = listener.accept().await.unwrap();
++    let (mut reader, mut writer) = stream.into_split();
++    tokio::spawn(async move {
++        let mut sink = vec![0u8; 16 * 1024];
++        while matches!(reader.read(&mut sink).await, Ok(read) if read > 0) {}
++    });
++    let ready = ControlMessage::SessionReady {
++        version: 1,
++        flags: SessionFlags::empty(),
++    };
++    writer.write_all(&ready.to_frame().encode()).await.unwrap();
++    while let Some(frame) = frames.recv().await {
++        if writer.write_all(&frame).await.is_err() {
++            return;
++        }
++    }
++}
++
++/// `stream_window`: the viewer's per-stream receive window, to make a stream
++/// it does not read block the gateway's writes quickly.
++async fn harness(stream_window: Option<u32>) -> Harness {
++    let directory = tempfile::tempdir().unwrap();
++    let socket = directory.path().join("host.sock");
++    let (host, frames) = mpsc::unbounded_channel();
++    tokio::spawn(synthetic_host(UnixListener::bind(&socket).unwrap(), frames));
++    let hub = Arc::new(
++        SessionHub::new(socket.to_str().unwrap(), 4, false)
++            .await
++            .unwrap(),
++    );
++    let client = hub.subscribe().await.unwrap();
++
++    let identity = Identity::self_signed(["localhost", "127.0.0.1"]).unwrap();
++    let certificate = identity.certificate_chain().as_slice()[0].hash();
++    let server = Endpoint::server(
++        QuicLinkSettings::default().server_config("127.0.0.1:0".parse().unwrap(), identity),
++    )
++    .unwrap();
++    let port = server.local_addr().unwrap().port();
++    let mut config = ClientConfig::builder()
++        .with_bind_default()
++        .with_server_certificate_hashes([certificate])
++        .build();
++    if let Some(window) = stream_window {
++        let mut transport = TransportConfig::default();
++        transport.stream_receive_window(window.into());
++        config
++            .quic_config_mut()
++            .transport_config(Arc::new(transport));
++    }
++    let viewer_endpoint = Endpoint::client(config).unwrap();
++    let (viewer, gateway) = tokio::join!(
++        async {
++            viewer_endpoint
++                .connect(format!("https://127.0.0.1:{port}/"))
++                .await
++                .unwrap()
++        },
++        async { server.accept().await.await.unwrap().accept().await.unwrap() },
++    );
++
++    let (main, _) = gateway.open_bi().await.unwrap().await.unwrap();
++    let session = Arc::new(Session::new(1, Duration::from_secs(3600)));
++    let egress = spawn_agent_to_browser_task(
++        EgressTaskContext {
++            session: session.clone(),
++            hub: hub.clone(),
++            session_id: 1,
++            client_id: client.client_id,
++            send_stream: Arc::new(Mutex::new(main)),
++            connection: gateway,
++            dgram_stats: Arc::new(DatagramStats::new()),
++            transport_policy: SessionTransportPolicy::default(),
++            protocol: ConnectionProtocol::Legacy,
++            urgent_stream: true,
++            tile_groups: false,
++        },
++        client.from_host,
++    );
++
++    let (cursors, main_cursors) = mpsc::unbounded_channel();
++    let main_viewer = viewer.clone();
++    tokio::spawn(async move {
++        let (_, mut main) = main_viewer.accept_bi().await.unwrap();
++        let mut decoder = FrameDecoder::new();
++        let mut buffer = vec![0u8; 16 * 1024];
++        while let Ok(Some(read)) = main.read(&mut buffer).await {
++            for id in cursor_ids(&mut decoder, &buffer[..read]) {
++                let _ = cursors.send(id);
++            }
++        }
++    });
++    Harness {
++        host,
++        viewer,
++        main_cursors,
++        session,
++        egress,
++        _keep: (directory, server, hub),
++    }
++}
++
++impl Harness {
++    /// Has the host send cursor moves, from `first` on, until the viewer reads
++    /// one on the main stream; returns that id.
++    async fn cursor_on_main_stream(&mut self, first: u16, burst: u16) -> u16 {
++        let mut next = first;
++        tokio::time::timeout(WAIT, async {
++            loop {
++                for _ in 0..burst {
++                    let _ = self.host.send(cursor(next));
++                    next += 1;
++                }
++                tokio::select! {
++                    id = self.main_cursors.recv() => {
++                        return id.expect("the main stream ended: the gateway stopped serving this viewer");
++                    }
++                    _ = tokio::time::sleep(Duration::from_millis(5)) => {}
++                }
++            }
++        })
++        .await
++        .expect("cursor frames reach the viewer on the main stream")
++    }
++
++    fn assert_viewer_still_served(&self) {
++        assert!(self.session.is_active(), "the session was not closed");
++        assert!(!self.egress.is_finished(), "egress still runs");
++    }
++}
++
++async fn read_cursor(urgent: &mut RecvStream, decoder: &mut FrameDecoder) -> Vec<u16> {
++    let mut buffer = vec![0u8; 1024];
++    let read = urgent.read(&mut buffer).await.unwrap().unwrap();
++    cursor_ids(decoder, &buffer[..read])
++}
++
++#[tokio::test]
++async fn cursor_frames_use_the_urgent_stream_while_the_viewer_reads_it() {
++    let mut harness = harness(None).await;
++    let mut urgent = harness.viewer.accept_uni().await.unwrap();
++    harness.host.send(cursor(1)).unwrap();
++    let mut decoder = FrameDecoder::new();
++    let ids = tokio::time::timeout(WAIT, read_cursor(&mut urgent, &mut decoder))
++        .await
++        .unwrap();
++    assert_eq!(ids, [1]);
++    assert!(harness.main_cursors.try_recv().is_err());
++    harness.assert_viewer_still_served();
++}
++
++#[tokio::test]
++async fn a_viewer_that_stops_the_urgent_stream_mid_session_gets_cursor_frames_on_the_main_stream() {
++    let mut harness = harness(None).await;
++    let mut urgent = harness.viewer.accept_uni().await.unwrap();
++    harness.host.send(cursor(1)).unwrap();
++    let mut decoder = FrameDecoder::new();
++    let ids = tokio::time::timeout(WAIT, read_cursor(&mut urgent, &mut decoder))
++        .await
++        .unwrap();
++    assert_eq!(ids, [1]);
++    // STOP_SENDING: the gateway's next urgent write fails.
++    urgent.stop(VarInt::from_u32(7));
++    harness.cursor_on_main_stream(2, 1).await;
++    harness.assert_viewer_still_served();
++}
++
++#[tokio::test]
++async fn a_viewer_that_drops_the_urgent_stream_unread_gets_cursor_frames_on_the_main_stream() {
++    let mut harness = harness(None).await;
++    // As a page whose stream object is collected without being read.
++    drop(harness.viewer.accept_uni().await.unwrap());
++    harness.cursor_on_main_stream(1, 1).await;
++    harness.assert_viewer_still_served();
++}
++
++#[tokio::test]
++async fn a_viewer_that_never_reads_the_urgent_stream_gets_cursor_frames_on_the_main_stream() {
++    let mut harness = harness(Some(1000)).await;
++    // Accepted and kept, but never read: the stream's credit runs out, the
++    // gateway's writes block and the urgent queue fills up.
++    let mut urgent = harness.viewer.accept_uni().await.unwrap();
++    harness.cursor_on_main_stream(1, 20).await;
++    harness.assert_viewer_still_served();
++    // The stuck writer gave up and reset the stream rather than leave it open.
++    let reset = tokio::time::timeout(WAIT, async {
++        let mut buffer = vec![0u8; 64 * 1024];
++        loop {
++            match urgent.read(&mut buffer).await {
++                Ok(Some(_)) => continue,
++                other => return other,
++            }
++        }
++    })
++    .await
++    .expect("the urgent stream ends");
++    assert!(reset.is_err(), "{reset:?}");
++}
+diff --git a/code/web/bpane-client/js/__tests__/session-stream-reader-runtime.test.ts b/code/web/bpane-client/js/__tests__/session-stream-reader-runtime.test.ts
+--- a/code/web/bpane-client/js/__tests__/session-stream-reader-runtime.test.ts
++++ b/code/web/bpane-client/js/__tests__/session-stream-reader-runtime.test.ts
+@@ -21,6 +21,14 @@
+   fail(error: unknown): void {
+     this.reader.fail(error);
+   }
++
++  get cancelCalls(): number {
++    return this.reader.cancelCalls;
++  }
++
++  get readCalls(): number {
++    return this.reader.readCalls;
++  }
+ }
+ 
+ class MockReader {
+@@ -31,7 +39,13 @@
+   }> = [];
+   private ended = false;
+   private failure: unknown = null;
++  cancelCalls = 0;
++  readCalls = 0;
+ 
++  async cancel(): Promise<void> {
++    this.cancelCalls += 1;
++  }
++
+   pushValue(value: Uint8Array): void {
+     if (this.resolvers.length > 0) {
+       this.resolvers.shift()!.resolve({ value, done: false });
+@@ -57,6 +71,7 @@
+   }
+ 
+   async read(): Promise<{ value: Uint8Array | undefined; done: boolean }> {
++    this.readCalls += 1;
+     if (this.failure !== null) {
+       const error = this.failure;
+       this.failure = null;
+@@ -74,9 +89,8 @@
+   }
+ }
+ 
+-function createRuntime() {
++function createRuntime(onFrame = vi.fn()) {
+   let connected = true;
+-  const onFrame = vi.fn();
+   const recordRx = vi.fn();
+   const onReadError = vi.fn();
+   const runtime = new SessionStreamReaderRuntime({
+@@ -171,4 +185,70 @@
+ 
+     expect(onReadError).not.toHaveBeenCalled();
+   });
++
++  it('cancels a stream whose read fails, so the gateway stops writing to it', async () => {
++    const { runtime, readable, onReadError } = createRuntime();
++    const readPromise = runtime.readStream({
++      readable: readable as unknown as ReadableStream<Uint8Array>,
++    });
++
++    readable.fail(new Error('stream reset'));
++
++    await expect(readPromise).resolves.toBe('failed');
++    expect(onReadError).toHaveBeenCalledOnce();
++    await vi.waitFor(() => expect(readable.cancelCalls).toBe(1));
++  });
++
++  it('fails and cancels a stream whose framing is lost', async () => {
++    const { runtime, readable, onFrame } = createRuntime();
++    const readPromise = runtime.readStream({
++      readable: readable as unknown as ReadableStream<Uint8Array>,
++    });
++
++    // A length no gateway sends: nothing after it can be parsed.
++    readable.pushValue(new Uint8Array([CH_CONTROL, 0xff, 0xff, 0xff, 0xff]));
++
++    await expect(readPromise).resolves.toBe('failed');
++    expect(onFrame).not.toHaveBeenCalled();
++    await vi.waitFor(() => expect(readable.cancelCalls).toBe(1));
++  });
++
++  it('fails and cancels a stream whose frame handler throws', async () => {
++    const { runtime, readable } = createRuntime(vi.fn(() => {
++      throw new Error('handler boom');
++    }));
++    const readPromise = runtime.readStream({
++      readable: readable as unknown as ReadableStream<Uint8Array>,
++    });
++
++    readable.pushValue(encodeFrame(CH_CONTROL, new Uint8Array([0x04])));
++
++    await expect(readPromise).resolves.toBe('failed');
++    await vi.waitFor(() => expect(readable.cancelCalls).toBe(1));
++  });
++
++  it('cancels unread a stream that arrives after the session disconnected', async () => {
++    const { runtime, readable, setConnected } = createRuntime();
++    setConnected(false);
++
++    await expect(runtime.readStream({
++      readable: readable as unknown as ReadableStream<Uint8Array>,
++    })).resolves.toBe('ended');
++
++    expect(readable.readCalls).toBe(0);
++    await vi.waitFor(() => expect(readable.cancelCalls).toBe(1));
++  });
++
++  it('leaves a stream read to its end alone', async () => {
++    const { runtime, readable } = createRuntime();
++    const readPromise = runtime.readStream({
++      readable: readable as unknown as ReadableStream<Uint8Array>,
++    });
++
++    readable.end();
++
++    await expect(readPromise).resolves.toBe('ended');
++    await Promise.resolve();
++    expect(readable.cancelCalls).toBe(0);
++  });
+ });
+diff --git a/code/web/bpane-client/js/__tests__/session.test.ts b/code/web/bpane-client/js/__tests__/session.test.ts
+--- a/code/web/bpane-client/js/__tests__/session.test.ts
++++ b/code/web/bpane-client/js/__tests__/session.test.ts
+@@ -109,6 +109,7 @@
+ function createMockTransport() {
+   const bidiStream = new MockBidiStream();
+   const incomingBidi = new MockReadableStream();
++  const incomingUni = new MockReadableStream();
+   const datagramReadable = new MockReadableStream();
+   let resolveClosed = () => {};
+   let rejectClosed = (_error: unknown) => {};
+@@ -124,6 +125,9 @@
+     incomingBidirectionalStreams: {
+       getReader: () => incomingBidi.getReader(),
+     },
++    incomingUnidirectionalStreams: {
++      getReader: () => incomingUni.getReader(),
++    },
+     datagrams: {
+       readable: {
+         getReader: () => datagramReadable.getReader(),
+@@ -131,6 +135,7 @@
+     },
+     _bidiStream: bidiStream,
+     _incomingBidi: incomingBidi,
++    _incomingUni: incomingUni,
+     _datagramReadable: datagramReadable,
+     _resolveClosed: resolveClosed,
+     _rejectClosed: rejectClosed,
+@@ -581,6 +586,38 @@
+   });
+ 
+   describe('stream handling', () => {
++    it('reconnects instead of staying connected when the main stream cannot be read', async () => {
++      vi.spyOn(console, 'error').mockImplementation(() => {});
++      const onDisconnect = vi.fn();
++      await createSession({ onDisconnect });
++      mockTransport._incomingBidi.pushValue(mockTransport._bidiStream);
++      await new Promise(r => setTimeout(r, 10));
++
++      // A length no gateway sends: nothing after it can be parsed.
++      mockTransport._bidiStream.readable.pushValue(new Uint8Array([CH_CONTROL, 0xff, 0xff, 0xff, 0xff]));
++
++      await vi.waitFor(() => expect(onDisconnect).toHaveBeenCalledWith('stream read failed'));
++      expect(mockTransport.close).toHaveBeenCalled();
++    });
++
++    it('keeps the session and cancels the urgent stream when that stream cannot be read', async () => {
++      vi.spyOn(console, 'error').mockImplementation(() => {});
++      const onDisconnect = vi.fn();
++      await createSession({ onDisconnect });
++      mockTransport._incomingBidi.pushValue(mockTransport._bidiStream);
++      const urgent = new MockReadableStream();
++      const cancel = vi.spyOn(urgent.getReader(), 'cancel');
++      mockTransport._incomingUni.pushValue(urgent);
++      await new Promise(r => setTimeout(r, 10));
++
++      urgent.pushValue(new Uint8Array([CH_CURSOR, 0xff, 0xff, 0xff, 0xff]));
++
++      // Cancelled, the gateway moves cursor and audio frames to the main stream.
++      await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
++      expect(onDisconnect).not.toHaveBeenCalled();
++      expect(mockTransport.close).not.toHaveBeenCalled();
++    });
++
+     it('sets up send writer on first bidi stream', async () => {
+       await createSession();
+       // Push a bidi stream
+diff --git a/code/web/bpane-client/js/session-runtime-factory.ts b/code/web/bpane-client/js/session-runtime-factory.ts
+--- a/code/web/bpane-client/js/session-runtime-factory.ts
++++ b/code/web/bpane-client/js/session-runtime-factory.ts
+@@ -269,8 +269,12 @@
+       onDisconnect: params.context.onDisconnect,
+       onError: params.context.onError,
+       onStream: params.context.handleStream,
+-      // Cursor and audio frames on their own stream, when the gateway offers one.
+-      onUniStream: (stream) => streamReaderRuntime.readStream({ readable: stream }),
++      // Cursor and audio frames on their own stream, when the gateway offers
++      // one. A failed read cancels it, and the gateway moves them to the main
++      // stream; the session itself goes on.
++      onUniStream: async (stream) => {
++        await streamReaderRuntime.readStream({ readable: stream });
++      },
+       onDatagram: (datagram) => {
+         params.stats.recordRx(CH_VIDEO, datagram.byteLength);
+         params.stats.videoDatagramsRx += 1;
+diff --git a/code/web/bpane-client/js/session-stream-reader-runtime.ts b/code/web/bpane-client/js/session-stream-reader-runtime.ts
+--- a/code/web/bpane-client/js/session-stream-reader-runtime.ts
++++ b/code/web/bpane-client/js/session-stream-reader-runtime.ts
+@@ -7,6 +7,12 @@
+   onReadError?: (error: unknown) => void;
+ }
+ 
++/**
++ * How reading a stream ended: `ended` at the stream's end or the session's,
++ * `failed` when reading or handling a frame failed while connected.
++ */
++export type StreamReadOutcome = 'ended' | 'failed';
++
+ export class SessionStreamReaderRuntime {
+   private readonly isConnected: () => boolean;
+   private readonly recordRx: (channelId: number, bytes: number) => void;
+@@ -20,16 +26,23 @@
+     this.onReadError = input.onReadError;
+   }
+ 
+-  /** Reads the frames of one stream: the main stream or the urgent stream. */
+-  async readStream(stream: { readable: ReadableStream }): Promise<void> {
++  /**
++   * Reads the frames of one stream: the main stream or the urgent stream.
++   * A stream it stops reading before its end (the session disconnected, or
++   * reading or handling a frame failed) is cancelled, so that the gateway
++   * learns of it instead of writing into a stream nobody reads.
++   */
++  async readStream(stream: { readable: ReadableStream }): Promise<StreamReadOutcome> {
+     const reader = stream.readable.getReader();
+     let buffer = new Uint8Array(128 * 1024);
+     let bufferLength = 0;
++    let atEnd = false;
+ 
+     try {
+       while (this.isConnected()) {
+         const { value, done } = await reader.read();
+         if (done) {
++          atEnd = true;
+           break;
+         }
+         if (!value) {
+@@ -57,11 +70,17 @@
+         }
+         bufferLength = remaining.length;
+       }
++      return 'ended';
+     } catch (error) {
+       if (!this.isConnected()) {
+-        return;
++        return 'ended';
+       }
+       this.onReadError?.(error);
++      return 'failed';
++    } finally {
++      if (!atEnd) {
++        Promise.resolve().then(() => reader.cancel()).catch(() => {});
++      }
+     }
+   }
+ 
+diff --git a/code/web/bpane-client/js/session/bpane-session.ts b/code/web/bpane-client/js/session/bpane-session.ts
+--- a/code/web/bpane-client/js/session/bpane-session.ts
++++ b/code/web/bpane-client/js/session/bpane-session.ts
+@@ -382,7 +382,11 @@
+         this.scheduleInitialResizeRetries();
+       });
+     }
+-    await this.streamReaderRuntime.readStream(stream);
++    // Every tile and control frame comes on this stream: a viewer that can no
++    // longer read it reconnects rather than stay connected without a picture.
++    if (await this.streamReaderRuntime.readStream(stream) === 'failed') {
++      this.teardown('stream read failed', { closeTransport: true, notify: true });
++    }
+   }
+ 
+   private scheduleInitialResizeRetries(): void {
