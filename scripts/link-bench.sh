@@ -28,7 +28,7 @@ done
 if ! [[ "$cargo_jobs" =~ ^[1-9][0-9]*$ ]]; then echo 'BPANE_PIPELINE_TEST_JOBS must be a positive integer' >&2; exit 64; fi
 if ! [[ "$memory_limit" =~ ^[1-9][0-9]*[mg]$ ]]; then echo 'BPANE_PIPELINE_TEST_MEMORY must be a size such as 6g' >&2; exit 64; fi
 for word in $profiles; do
-  case "$word" in lan|wan30|wan30-loss|wan80-loss|wan30-slow) ;; *) echo "Unknown profile: $word" >&2; exit 64 ;; esac
+  case "$word" in lan|wan30|wan30-loss|wan80|wan80-loss|wan30-slow) ;; *) echo "Unknown profile: $word" >&2; exit 64 ;; esac
 done
 for word in $controllers; do
   case "$word" in cubic|bbr|new-reno) ;; *) echo "Unknown controller: $word" >&2; exit 64 ;; esac
@@ -95,6 +95,7 @@ for profile in $PROFILES; do
     wan30) netem='delay 15ms rate 50mbit' ;;
     wan30-loss) netem='delay 15ms rate 50mbit loss 0.5%' ;;
     wan30-slow) netem='delay 15ms rate 20mbit' ;;
+    wan80) netem='delay 40ms rate 20mbit' ;;
     wan80-loss) netem='delay 40ms rate 20mbit loss 1%' ;;
   esac
   tc qdisc del dev lo root 2>/dev/null || true

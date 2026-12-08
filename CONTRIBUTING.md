@@ -76,7 +76,7 @@ same toolchain image and cache volumes: a synthetic host sends recorded-size GPU
 tile batches through the real gateway path to a scripted WebTransport viewer
 that acknowledges each batch, with a small cursor frame sent during the first
 batch of every page and another while idle. Each network profile (`lan`,
-`wan30`, `wan30-loss`, `wan30-slow`, `wan80-loss`; `BPANE_LINK_BENCH_PROFILES`)
+`wan30`, `wan30-loss`, `wan30-slow`, `wan80`, `wan80-loss`; `BPANE_LINK_BENCH_PROFILES`)
 is applied with `tc netem` to the container's own loopback, once per congestion
 controller (`BPANE_LINK_BENCH_CONTROLLERS`). The container has no network and
 only `NET_ADMIN` added, which acts on its own namespace; the host kernel must
