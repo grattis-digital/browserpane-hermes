@@ -21,12 +21,18 @@ test('compact MCP exits with its own status when its CDP link is lost, and the w
   assert.match(await readFile('compose.yaml', 'utf8'), /browserpane:\n(?: {4}.*\n)*? {4}restart: unless-stopped\n/);
 });
 
-test('compact MCP gives its first attach time for a browser that restores and loads its tabs', async () => {
-  // Playwright waits for every open page; a slow attach would otherwise end the container and restore them again.
+test('compact MCP attaches through the bounded attempts and only gives up by ending its process', async () => {
+  // A stuck restored tab no longer holds the attach (scripts/playwright-patch/attach.ts); a browser that still does
+  // not answer gets bounded attempts in the same Chromium, then the container restarts with a fresh one.
   const runtime = await readFile('server/compact/main.ts', 'utf8');
-  assert.match(runtime, /static readonly attachTimeoutMs = 60_000;/);
-  assert.match(runtime, /chromium\.connectOverCDP\(endpoint, \{ timeout: CompactRuntime\.attachTimeoutMs \}\)/);
-  assert.doesNotMatch(runtime, /connectOverCDP\([^)]*timeout: \d/);
+  assert.match(runtime, /CdpAttach\.run\(\{ connect: timeout => chromium\.connectOverCDP\(endpoint, \{ timeout \}\)/);
+  assert.equal(runtime.split('connectOverCDP(').length - 1, 1);
+  assert.match(runtime, /new URL\('\/json\/list', endpoint\)/);
+  const entry = await readFile('server/compact/entry.ts', 'utf8');
+  assert.match(entry, /^const runtime = await CompactRuntime\.create\(/m);
+  const supervisor = await readFile('server/mcp-process.ts', 'utf8');
+  // Only CDP_LOST_EXIT restarts the engine in place; the exhausted attach exits 1 and ends the container.
+  assert.match(supervisor, /restarts\.allow\(code, Date\.now\(\), stopping\(\)\)\) process\.exit\(code \?\? 1\)/);
 });
 
 test('static files release their descriptor when the client disconnects mid-transfer', async () => {

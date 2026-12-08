@@ -1,5 +1,7 @@
 import { randomBytes } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
+import { CdpAttach } from './attach.ts';
 import { forwardDownload } from '../mcp-downloads.ts';
 import { SharedBrowser } from './browser.ts';
 import { SerialExecutor } from './executor.ts';
@@ -21,12 +23,6 @@ export type CompactRuntimeOptions = {
 };
 
 export class CompactRuntime {
-  /**
-   * Budget for the first attach, after runtime/start.sh saw DevTools answer. Playwright waits for every open page,
-   * so it grows with the tabs a restarted browser restores and loads at the same time (and on a Pi with the
-   * extensions starting); exceeding it ends the container, which then restores the same tabs again.
-   */
-  static readonly attachTimeoutMs = 60_000;
   readonly #http: CompactMcpHttpServer;
   readonly #browser: SharedBrowser;
   readonly #executor: SerialExecutor;
@@ -39,9 +35,15 @@ export class CompactRuntime {
     if (!Number.isSafeInteger(maxTabs) || maxTabs < 1 || maxTabs > 16) {
       throw new Error('BPANE_MCP_MAX_TABS must be an integer from 1 to 16.');
     }
-    const connection = await chromium.connectOverCDP(endpoint, { timeout: CompactRuntime.attachTimeoutMs });
+    // runtime/start.sh saw DevTools answer before this process started; the attach is bounded (see CdpAttach).
+    const listTargets = async (): Promise<unknown> =>
+      (await fetch(new URL('/json/list', endpoint), { signal: AbortSignal.timeout(2000) })).json();
+    const connection = await CdpAttach.run({ connect: timeout => chromium.connectOverCDP(endpoint, { timeout }), listTargets,
+      log: line => { console.error(line); }, sleep: ms => delay(ms), now: () => performance.now() });
     const context = connection.contexts()[0];
     if (!context) { await connection.close(); throw new Error('Shared Chromium context is missing.'); }
+    const pending = CdpAttach.pendingLine(await listTargets().catch(() => undefined), context.pages().length);
+    if (pending) console.error(pending);
     const browser = new SharedBrowser(connection, context, forwardDownload, downloadDirectory, maxTabs);
     browser.start(onDisconnected);
     const executor = new SerialExecutor(8);
