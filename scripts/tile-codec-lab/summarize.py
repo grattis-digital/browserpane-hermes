@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 """Tables from tile-codec-lab output: bytes by content class and method,
-and single-thread encode/decode time on the machine that ran the study."""
+and single-thread encode/decode time on the machine that ran the study.
+
+  summarize.py full.jsonl [delta.jsonl]
+  summarize.py --groups groups.jsonl group-cost.jsonl"""
 import json
 import sys
 from collections import defaultdict
@@ -91,7 +94,40 @@ def delta_table(rows):
         print(f"| {row['name']} | {row['changed_tiles']} | " + ' | '.join(str(row[f'{k}.bytes']) for k in keys) + ' |')
 
 
+POLICIES = ('none', 'all', 'dense-out')
+
+
+def groups_table(host_rows, viewer_rows, size, kind):
+    """Per class: framed KB, host and viewer milliseconds per full frame for
+    each group setting, means over the class's screenshots."""
+    viewer = {(r['name'], r['kind'], r['policy']): r for r in viewer_rows}
+    classes = group(host_rows, size)
+    print(f'\n### {size}, {kind.upper()} QOI: mean per full frame (KB, ms on the study machine)\n')
+    print('| class | setting | KB | of none | host group ms | viewer expand ms | viewer QOI ms | groups |')
+    print('| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |')
+    for name, _ in CLASSES:
+        rows = classes[name]
+        if not rows:
+            continue
+        base = sum(r[f'{kind}.none.bytes'] for r in rows) / len(rows)
+        for policy in POLICIES:
+            key = f'{kind}.{policy}'
+            cost = [viewer[(r['name'], kind, policy)] for r in rows]
+            mean = lambda values: sum(values) / len(rows)
+            kb = mean(r[f'{key}.bytes'] for r in rows)
+            print(f"| {name} ({len(rows)}) | {policy} | {kb / 1000:.0f} | {kb / base:.2f} "
+                  f"| {mean(r[f'{key}.host_us'] for r in rows) / 1000:.2f} "
+                  f"| {mean(c['expand_ms'] for c in cost):.2f} | {mean(c['qoi_ms'] for c in cost):.2f} "
+                  f"| {mean(r[f'{key}.groups'] for r in rows):.1f} |")
+
+
 def main():
+    if sys.argv[1] == '--groups':
+        host_rows, viewer_rows = load(sys.argv[2]), load(sys.argv[3])
+        for size in ('1280x720', '1920x1080'):
+            for kind in ('gpu', 'cpu'):
+                groups_table(host_rows, viewer_rows, size, kind)
+        return
     full = load(sys.argv[1])
     for size in ('1280x720', '1920x1080'):
         census_table(full, size)

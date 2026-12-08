@@ -6,12 +6,16 @@
 //! `tile-codec-lab delta <before.png> <after.png> <name>` one for a pair,
 //! `tile-codec-lab dump <png> <dir>` writes the CPU and GPU QOI batches
 //! and an LZ4 block of each, for `decode-cost.ts`.
+//! `tile-codec-lab groups <dir> <png>...` prints one JSON object per
+//! screenshot for the host's tile group settings and writes each grouped
+//! batch to `<dir>` (`-` for none), for `group-cost.ts`.
 
 mod delta;
 mod entropy;
 mod frame;
 mod full;
 mod gpuqoi;
+mod groups;
 mod palette;
 mod report;
 mod wire;
@@ -36,13 +40,24 @@ fn main() {
                 std::fs::write(format!("{}/{name}.{kind}.bin", args[2]), stream).expect("write");
             }
         }
+        Some("groups") if args.len() >= 3 => {
+            let dir = (args[1] != "-").then_some(args[1].as_str());
+            for path in &args[2..] {
+                let mut report = report::Report::default();
+                let name = path.rsplit('/').next().unwrap_or(path).trim_end_matches(".png");
+                groups::study(name, &frame::load_png(path), dir, &mut report);
+                println!("{}", report.json());
+            }
+        }
         Some("delta") if args.len() == 4 => {
             let mut report = report::Report::default();
             delta::study(&args[3], &frame::load_png(&args[1]), &frame::load_png(&args[2]), &mut report);
             println!("{}", report.json());
         }
         _ => {
-            eprintln!("usage: tile-codec-lab full <png>... | delta <before> <after> <name> | dump <png> <dir>");
+            eprintln!(
+                "usage: tile-codec-lab full <png>... | delta <before> <after> <name> | dump <png> <dir> | groups <dir|-> <png>..."
+            );
             std::process::exit(64);
         }
     }

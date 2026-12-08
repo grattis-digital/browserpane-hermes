@@ -33,6 +33,18 @@ progress bar, a button) and prints what the changed tiles cost whole, as an
 XOR against the tile the viewer already has, and as only the changed
 rectangle inside each tile.
 
+`groups` models the host's compressed tile groups (`BPANE_TILE_GROUP`, the
+rules of the host's `tiles/group.rs`) on the CPU host's and the worker's QOI
+of each screenshot, three ways: `none`, `all` (every run of draw commands,
+`zstd-all`, and `zstd` in CPU mode) and `dense-out` (dense QOI tiles, 1.5
+image bytes a pixel or more, sent as they are: `zstd` in the GPU tail). It
+prints wire bytes, groups, the raw bytes inside groups (what the viewer
+expands), the largest run held before it could leave, and the host time to
+decide and compress; every grouped batch is expanded again and compared with
+its commands. With a directory it also writes each batch there, and
+`group-cost.ts` times the viewer's own `expandTileGroup` and QOI decoder on
+them.
+
 Times are the median of seven runs after a warm-up, one thread. Scaling them
 to a Raspberry Pi 4 (Cortex-A72) is an assumption, not a measurement.
 
@@ -47,12 +59,15 @@ python3 summarize.py full.jsonl delta.jsonl
 python3 lossy.py shots/*.png            # needs Pillow
 mkdir dump && target/release/tile-codec-lab dump shots/page.png dump
 node decode-cost.ts dump                # from the repository root: node scripts/tile-codec-lab/decode-cost.ts
+mkdir grouped && target/release/tile-codec-lab groups grouped shots/*.png > groups.jsonl
+node group-cost.ts grouped > group-cost.jsonl
+python3 summarize.py --groups groups.jsonl group-cost.jsonl
 ```
 
 `summarize.py` groups screenshots by name prefix (`text-…`, `photo-…`,
-`mixed-…`, `code-…`, `map-…`). `decode-cost.ts` needs the generated
-`upstream/` snapshot (it times the viewer's own QOI decoder) and the bundle's
-`node_modules` (fzstd).
+`mixed-…`, `code-…`, `map-…`). `decode-cost.ts` and `group-cost.ts` need the
+generated `upstream/` snapshot (they time the viewer's own decoders) and the
+bundle's `node_modules` (fzstd).
 
 ## Screenshots
 
