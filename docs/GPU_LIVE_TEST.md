@@ -24,7 +24,9 @@ By default there is one acknowledged frame and at most one pending frame (the
 [acknowledgement window](#acknowledgement-window) can allow a second). Stale ACKs cannot
 advance either cache; cache misses, reconnects and geometry changes request an
 independent snapshot. A five-second missing ACK releases leases and parks capture
-until refresh. Disconnect closes the worker connection and releases its GPU state.
+until the viewer answers or a retry is due; see the
+[acknowledgement timeout](#acknowledgement-timeout). Disconnect closes the worker
+connection and releases its GPU state.
 
 A wake-up whose frame equals the acknowledged one produces no packet. The
 worker still compares the frames, then drops its pending state and returns the
@@ -84,8 +86,9 @@ With a window of two:
 - Everything else drops both batches and sends a full refresh, exactly as a
   single rejected batch did before: a rejection of either one, a reset
   request (a viewer cache miss or a joining viewer), or a geometry change.
-  No acknowledgement for five seconds parks the worker and a disconnect ends
-  the session, also as before. Nothing has to remember the state before the
+  No acknowledgement for five seconds parks the worker until it retries (see
+  the [acknowledgement timeout](#acknowledgement-timeout)) and a disconnect
+  ends the session, also as before. Nothing has to remember the state before the
   pair.
 - An acknowledgement of the newer batch while the older one is unconfirmed
   also drops both, and returns the worker to a window of one until it
@@ -604,6 +607,87 @@ While a video lease is active the consumer wakes every 4 ms to notice damage
 events that the video worker's round trips moved into the X client queue; idle
 polling is unchanged. These paths ran only against software fixtures and socket
 pairs, not on Pi/V3D hardware.
+
+### Acknowledgement timeout
+
+A batch that stays unacknowledged for five seconds makes what the viewer holds
+unknown. The worker then drops all sender state, returns both leases and parks:
+it captures nothing until
+
+- an acknowledgement arrives after all, for any batch of its stream, applied
+  or rejected: it resumes at once;
+- the host asks for a refresh (a joining viewer or a cache miss): at once, as
+  before;
+- or the retry delay has passed: 2 s after the first timeout, doubling with
+  every further timeout to at most 30 s.
+
+Resuming sends a full refresh that depends on nothing sent before, exactly
+like the one a reset request produces, under the same five-second timeout,
+and nothing else until the viewer acknowledges it, whatever the
+[acknowledgement window](#acknowledgement-window). That acknowledgement ends
+the outage, and the next one starts again at 2 s. Earlier the worker stayed
+parked until a refresh request and ignored a late acknowledgement, so a viewer
+that stayed connected kept a frozen picture until it reconnected. There is no
+setting. Each step is logged:
+
+```text
+GPU tail: ACK timeout; parked, full refresh in 2000 ms unless the receiver answers first (timeout 1 of this outage)
+GPU tail: no answer while parked; full refresh (retry 1)
+GPU tail: acknowledgement of 812 after its timeout; full refresh now
+GPU tail: refresh requested while parked; full refresh now
+GPU tail: acknowledged again 9120 ms after the first timeout (2 timeouts)
+```
+
+and the `GPU tail stopped:` line counts `timeouts=` and `retries=` (those
+after a delay).
+
+The refresh opens with the grid configuration, which the viewer treats as a
+snapshot: it cancels every batch it has received and not yet drawn (they are
+never drawn or acknowledged), forgets them in its list of batches awaiting
+acknowledgement, resets its drawing state and draws the refresh. Batches it
+drew before the refresh arrived are acknowledged first, in order. No such
+acknowledgement can be taken for the refresh's: the stream epoch is the same
+for the worker's whole life, but batch serials only grow, and the worker
+accepts an acknowledgement only for a serial it still has in flight. Anything
+else is stale; while parked, a stale one is what resumes the worker.
+
+A receiver that is gone closes the worker's socket. The worker reads its
+socket first on every turn and wakes at least every 50 ms while parked, so it
+ends as before. A loop check stops the worker should it ever hold a lease
+while parked.
+
+A viewer that is alive but needs more than five seconds per batch, for
+example for a 2 to 3 MB refresh at 1920×1080 below about 4 Mbit/s, times out
+every refresh. Its acknowledgement then arrives late and resumes the worker
+with the next refresh at once, or, if it comes after the delay, finds a retry
+refresh already queued behind the first one. Either way the picture is
+replaced by a full refresh about as often as the link can carry one, instead
+of freezing, but no differences flow while a batch takes more than five
+seconds and the link carries full frames only. Retries are at most one per
+delay and the delay grows with each timeout, so what is queued for such a
+viewer stays bounded while one refresh takes less than the timeout and the
+longest delay, 35 seconds; a still slower viewer fills its queue in the
+gateway, which closes it for a reconnect as before.
+
+A progress signal that already exists could tell slow from gone after the
+first slow batch; it is not used yet. Every late acknowledgement shows that
+the viewer is there and how long its batch took. The worker could stretch the
+timeout of its next batches to twice that, within a bound, and shorten it again
+as acknowledgements come faster; one late refresh later the slow viewer would
+get differences again. Within a batch there is no such signal: the viewer
+acknowledges whole drawn batches, and the gateway's delivery progress does not
+reach the host. Telling a slow viewer from a gone one during its first slow
+batch would need a new message.
+
+Evidence is unit tests of the state machine (timeout, late acknowledgement,
+retry after the delay and not before, the delays and their cap, recovery, a
+refresh request during a delay, one refresh at a time) and of a model of the
+worker's loop that checks that no lease is held while parked, with a silent
+receiver over two minutes and with a late acknowledgement, plus the worker's
+Docker build. Not run on hardware. On a device, stopping the viewer's script
+for ten seconds (a debugger pause in the viewer tab) should show the park, a
+late-acknowledgement or retry line and the recovery line, with exact pixels
+after.
 
 ### Stalled GPU device
 

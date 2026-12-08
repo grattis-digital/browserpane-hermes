@@ -346,14 +346,15 @@ Against the worker's actual output:
 
 No mechanism was found by which groups leave the viewer without output; the
 changes above are hardening, each with a test in `gpu_tail.rs`. Separately
-from groups: when an acknowledgement is more than five seconds late, the
-worker releases its leases and parks until a refresh request (a viewer's
-cache miss or a new connection); an acknowledgement arriving after that is
-ignored. A viewer that stays connected then shows a still picture while its
-input still reaches the browser. The worker logs
-`GPU tail: ACK timeout; parked until refresh` when it parks. A slow link
-makes this likelier with larger batches: a 3.2 MB refresh takes more than
-five seconds below about 5 Mbit/s. This patch does not change the worker.
+from groups: when an acknowledgement was more than five seconds late, the
+worker released its leases and parked until a refresh request (a viewer's
+cache miss or a new connection); an acknowledgement arriving after that was
+ignored. A viewer that stayed connected then showed a still picture while its
+input still reached the browser. A slow link makes a timeout likelier with
+larger batches: a 3.2 MB refresh takes more than five seconds below about
+5 Mbit/s. This patch does not change the worker; the worker itself now
+resumes after such a timeout, see the
+[acknowledgement timeout](GPU_LIVE_TEST.md#acknowledgement-timeout).
 
 ### The viewer side
 
@@ -557,9 +558,4 @@ and become lossless as soon as they are still; text never loses a bit.
   ship zstd in it, would remove most of it; an LZ4 codec byte trades bytes
   for viewer time (see above). `0049` reduces how much of it photographs
   need instead.
-- **Unparking the GPU worker on a late acknowledgement** (see the audit
-  above): a worker that parked after the five-second timeout could resume
-  when the acknowledgement arrives after all, or the host could request a
-  refresh when it sees one. It belongs to the worker and the host's GPU
-  path, not to groups.
 - **Cross-batch zstd stream** (see mature systems).

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — the GPU worker resumes after an acknowledgement timeout
+
+- Vulkan worker: after five seconds without an acknowledgement the worker
+  still drops its state, returns its leases and parks, but no longer for
+  good. An acknowledgement that arrives after all resumes it at once, as a
+  refresh request always did; otherwise it sends a full refresh after 2 s,
+  then 4, 8 and 16 s and at most every 30 s while the timeouts go on. Each
+  retry is an ordinary full-frame batch that depends on nothing sent before,
+  under the same timeout, and nothing else is sent until one is
+  acknowledged. Before, a viewer that stayed connected while acknowledgements
+  had stopped kept a frozen picture until it reconnected. The worker logs
+  each park, retry and recovery, and its closing line gains `timeouts=` and
+  `retries=`. A viewer that needs more than five seconds per full frame now
+  sees a full refresh about as often as the link carries one. No setting;
+  host, gateway, viewer and wire format are unchanged. Unit tests and the
+  worker's Docker build only; not run on hardware. Rebuild the display image.
+
 ## Unreleased — acknowledgement windows of three and four
 
 - Vulkan worker: `BPANE_GPU_ACK_WINDOW` (display service, default `1`)
