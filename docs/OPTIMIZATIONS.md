@@ -288,11 +288,61 @@ path but were not measured separately.
 trip, not the bandwidth, limits the GPU path. Pages of ten batches of 40 tiles
 and 60 kB on `wan30` took 551 ms with one unacknowledged batch allowed, 219 ms
 with two and 166 ms with four: about 18, 46 and 60 batches a second. The
-capture worker's `BPANE_GPU_ACK_WINDOW` defaults to one and accepts at most
-two; on a remote link that bounds the update rate before bandwidth does. This
-benchmark acknowledges on arrival, without the viewer's drawing time, so the
-real bound is lower. A window sized to the path belongs to the worker and the
-viewer and was not changed here.
+capture worker's `BPANE_GPU_ACK_WINDOW` then accepted at most two; on a remote
+link that bounds the update rate before bandwidth does. This benchmark
+acknowledges on arrival, without the viewer's drawing time, so the real bound
+is lower.
+
+**Windows of three and four (worker, later).** The worker now accepts `3` and
+`4` (see [windows of three and four](GPU_LIVE_TEST.md#windows-of-three-and-four)).
+The same harness measured windows 1 to 4 with `BPANE_LINK_BENCH_WINDOW`, on
+`wan30`, `wan30-loss`, `wan80-loss` and `wan80`, which is `wan80-loss`
+without loss. One run per cell on the same kind of laptop VM; p50 page time
+in milliseconds, maximum in brackets. Small updates, ten batches of 40 tiles
+and 60 kB, 12 pages:
+
+| Profile | Controller | 1 | 2 | 3 | 4 |
+| --- | --- | --- | --- | --- | --- |
+| `wan30` | `cubic` | 550 (658) | 219 (330) | 181 (269) | 163 (244) |
+| `wan30` | `bbr` | 415 (421) | 219 (372) | 182 (224) | 163 (168) |
+| `wan30-loss` | `cubic` | 751 (1,152) | 501 (1,446) | 416 (637) | 526 (1,000) |
+| `wan30-loss` | `bbr` | 505 (562) | 273 (322) | 242 (262) | 182 (218) |
+| `wan80` | `cubic` | 1,453 (1,675) | 562 (835) | 461 (682) | 416 (626) |
+| `wan80` | `bbr` | 1,070 (1,073) | 563 (626) | 459 (468) | 416 (423) |
+| `wan80-loss` | `cubic` | 2,824 (3,757) | 2,713 (3,579) | 2,273 (3,384) | 2,866 (3,688) |
+| `wan80-loss` | `bbr` | 1,437 (1,551) | 820 (897) | 576 (771) | 572 (650) |
+
+Full-screen updates with `bbr`, three batches a page, 6 pages: 240 tiles and
+1 MB a batch (a 1280×720 frame), and 510 tiles and 2 MB (1920×1080):
+
+| Profile | Batch | 1 | 2 | 3 | 4 |
+| --- | --- | --- | --- | --- | --- |
+| `wan30` | 1 MB | 603 (648) | 559 (603) | 541 (576) | 542 (594) |
+| `wan30-loss` | 1 MB | 667 (712) | 602 (607) | 587 (606) | 564 (768) |
+| `wan80` | 1 MB | 1,516 (1,578) | 1,404 (1,500) | 1,367 (1,620) | 1,356 (1,426) |
+| `wan80-loss` | 1 MB | 1,712 (1,765) | 1,529 (1,652) | 1,477 (1,501) | 1,462 (1,544) |
+| `wan30` | 2 MB | 1,118 (1,141) | 1,118 (1,134) | 1,177 (1,223) | 1,175 (1,206) |
+| `wan30-loss` | 2 MB | 1,175 (1,217) | 1,125 (1,175) | 1,115 (1,131) | 1,141 (1,255) |
+| `wan80` | 2 MB | 2,809 (2,831) | 2,906 (3,032) | 2,884 (3,018) | 2,886 (3,126) |
+| `wan80-loss` | 2 MB | 3,058 (3,109) | 2,838 (2,918) | 2,886 (2,947) | 2,904 (2,969) |
+
+Small updates: each step from 1 to 4 shortened the page where the round trip
+dominates. On `wan80` with `bbr` the rate went from about 9 to 18, 22 and 24
+batches a second, and the page at four is within a round trip of what
+20 Mbit/s allows (600 kB take 240 ms). Each batch waited longer for its
+acknowledgement as more were queued (median 107 ms at one, 141 ms at four).
+With `cubic` and 1 % loss on 80 ms, loss recovery dominated and no window
+helped. Full-screen updates are limited by bandwidth: from one to four the
+1 MB pages shortened by about a tenth and the 2 MB pages changed within run
+variation, while the median time from a batch's start to its acknowledgement
+grew 2.4- to 2.8-fold (`wan80`, 1 MB: 506 ms at one, 1,331 ms at four; 2 MB:
+934 and 2,402 ms). Limits of this harness: with three batches a page, windows
+three and four are the same for full-screen updates; and it does not apply the
+worker's message budget, so its third 2 MB batch in flight at 1920×1080 is
+one the worker would not send. A window that counts batches therefore suits
+small updates on long round trips only; the design of an automatic window
+that counts bytes instead is in
+[windows of three and four](GPU_LIVE_TEST.md#windows-of-three-and-four).
 
 **Batched writes: measured, not kept.** Handing a viewer's queued frames to
 QUIC in one call, without a copy and with one lock and wake-up per batch

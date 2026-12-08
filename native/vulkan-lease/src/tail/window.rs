@@ -431,11 +431,11 @@ fn protocol(source: &Source<'_>, variant: Variant, size: (u32, u32)) -> Counters
 const SMALL: [u32; 4] = [1, 3, 5, 7];
 
 /// The largest window: four packets in flight, each a difference against the
-/// one written before it. Everything `protocol` checks for two is checked
-/// here at every depth: in-order confirmation, a rejection and an
-/// out-of-order confirmation of each of the four, the message budget beside
-/// a refresh, a disconnect and, with the history, references to tiles that
-/// only unconfirmed packets gave the receiver.
+/// one written before it. The cases of `protocol` that depend on the depth
+/// are repeated at every depth: in-order confirmation, a rejection and an
+/// out-of-order confirmation of each of the four. Besides, the message budget
+/// beside a refresh, a disconnect and, with the history, references to tiles
+/// that only unconfirmed packets gave the receiver.
 fn deep(source: &Source<'_>, variant: Variant, size: (u32, u32)) -> Counters {
     let largest = size == (1920, 1080);
     let mut tx = Sender::open(source, variant, size, (WINDOW_MAX, false));

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — acknowledgement windows of three and four
+
+- Vulkan worker: `BPANE_GPU_ACK_WINDOW` (display service, default `1`)
+  accepts `3` and `4` besides `1` and `2` (`ackWindow` in the render pilot),
+  for viewers behind a long round trip. Each batch is a difference against
+  the one written before it, as with `2`; any rejection, reset, out-of-order
+  acknowledgement or timeout drops all of them for a full refresh, and
+  batches with a video region still wait. The batches in flight together now
+  stay under 1030 messages, two of the largest (1920×1080) batches, instead of
+  2048, so the gateway's queue keeps the headroom it was sized for: at
+  1920×1080 a third or fourth batch goes out only while those in flight are
+  small. Windows `1` and `2` behave as before. Viewer, gateway and wire format
+  are unchanged; the viewer already remembers four batches. Software evidence
+  and an emulated-link benchmark only; not run on hardware. Rebuild the
+  display image. `scripts/link-bench.sh` gains a `wan80` profile without loss.
+
 ## Unreleased — first hardware comparison of the performance hunt
 
 No runtime change; `scripts/render-pilot` gains `tileCodec` and `tileGroup`.

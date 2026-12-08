@@ -58,7 +58,9 @@ fixtures.
 the default, is the stop-and-wait described above: the worker encodes nothing
 while a batch is unacknowledged, so a frame costs its encode, its write and the
 viewer's round trip in sequence. `2` lets the worker encode and send one batch
-while the previous one is unacknowledged. Any other value stops the worker.
+while the previous one is unacknowledged, and `3` and `4` two or three (see
+[windows of three and four](#windows-of-three-and-four)). Any other value
+stops the worker.
 The encoder is not changed and cannot tell when a packet was confirmed, so the
 same captured frames produce the same bytes with either value; what changes is
 which frames are captured, and when.
@@ -96,12 +98,13 @@ With a window of two:
   authorizes or ends hardware video. While a region is active the window is
   therefore one.
 - At most two batches are ever unacknowledged, and the second is only sent if
-  both fit the gateway's queue for one viewer (2048 messages and 16 MiB; a
-  viewer that needs more is disconnected to resynchronize). The check assumes
-  the largest batch the frame size can produce. Since patch `0040` two full
-  batches fit at every size up to 1920×1080, where one is 515 messages. With
-  a gateway from before that patch the queue held 512 messages, so the browser
-  image must be built from the same tree as the display image.
+  both fit the worker's share of the gateway's queue for one viewer (1030 of
+  its 2048 messages, and 16 MiB; a viewer that needs more is disconnected to
+  resynchronize). The check assumes the largest batch the frame size can
+  produce. Since patch `0040` two full batches fit at every size up to
+  1920×1080, where one is 515 messages. With a gateway from before that patch
+  the queue held 512 messages, so the browser image must be built from the
+  same tree as the display image.
 
 The viewer part is patch `0039`: it remembers each batch in flight and
 acknowledges it when that batch has been drawn, and a snapshot retires the
@@ -113,10 +116,10 @@ is now acknowledged, where it used to stay silent. The worker has reset by
 then and ignores it as stale.
 
 With the setting on, the worker logs
-`GPU tail: acknowledgement window 2 (lab setting)` at start and appends
-`overlapped=` to the `GPU tail stats:` line: the packets written while an
-older one was unacknowledged. `ack` stays per packet, so for the newer of two
-it includes the wait behind the older one.
+`GPU tail: acknowledgement window 2 (lab setting)` (or `3`, `4`) at start and
+appends `overlapped=` to the `GPU tail stats:` line: the packets written while
+an older one was unacknowledged. `ack` stays per packet, so for the newer of
+two it includes the wait behind the older one.
 
 Evidence is software only. Unit tests cover the bookkeeping (in-order
 confirmation, rejection of either batch, a reset between them, stale and
@@ -136,6 +139,87 @@ Without present pacing the window made heavy pages worse, because Chromium
 then renders far more frames than are taken. Compare a pair of otherwise
 identical runs and read the `wait` and `ack` spans, `sent`, `overlapped`, the resets in
 the worker's closing line and the viewer's tile batch counters.
+
+### Windows of three and four
+
+`3` and `4` are for a viewer behind a long round trip, where the window rather
+than the bandwidth limits small updates (see
+[viewer link under delay and loss](OPTIMIZATIONS.md#viewer-link-under-delay-and-loss-patches-00450046)).
+They are the window of two made deeper: each packet without a video region is
+a difference against the one written just before it. What each constraint of
+the window of two becomes:
+
+| Constraint | Where | With more in flight |
+| --- | --- | --- |
+| Leases | worker, `capture` and `advance` | A chained packet becomes the reference when written, and the lease before it is returned. The worker holds two leases of the driver's three, the reference and the frame being encoded, whatever the window. |
+| Cache references | encoder lookup | A packet references tiles of the frame written just before it. The viewer applies batches in order from one reliable stream, so it has applied that frame first, however many are unconfirmed. Unchanged from two. |
+| A batch the viewer cannot apply | viewer, `awaitingSnapshot` | The viewer applies nothing after it but a snapshot and acknowledges none of the later ones; the worker drops the whole chain for a refresh on the rejection. Unchanged. |
+| The viewer's list of batches in flight | patch `0039`, `MAX_PENDING` | Four. A fifth would push out the oldest, which the worker would see as an out-of-order acknowledgement. This is why the window stops at four; `test/gpu-runtime.test.ts` holds the two numbers together. |
+| Tile history reach | `src/tail/history.rs` | The rule counts tiles over packets in the order they are written, which is the order the viewer applies them, so it does not depend on how many are unconfirmed. History entries come from the frame a packet is encoded against and stay valid whatever becomes of later packets. |
+| Video region | worker, `chained` | A batch that carries a region, and the repair after one, wait for their acknowledgement. While a region is active the window is one, as before. |
+| Gateway queue | patch `0040`: 2048 messages and 16 MiB per viewer | Sized for two of the largest batches (515 messages at 1920×1080) and room for everything else. The worker keeps all unacknowledged batches together under 1030 messages, two of the largest, and under 16 MiB counting the next one at its largest. A third or fourth batch is therefore only sent at 1920×1080 while those in flight are small; at 1280×720 four full ones fit (245 messages each), at 1365×767 three. |
+| Viewer memory | decode ahead (`0043`) | The viewer decodes what has arrived. The same 1030-message cap bounds it to the tiles of two full 1920×1080 batches, as with a window of two. |
+| Present pacing | display driver | While the window is full the worker does not acquire, and the display holds Chromium's next frame for at most the hold time, as it does while a window of one or two waits. |
+| Recovery | worker, `src/live/flight.rs` | A rejection of any batch, an acknowledgement of a newer one first, a reset request, five seconds without an acknowledgement of the oldest, a disconnect or another frame size drop all of them for a full refresh; the out-of-order case also returns the worker to a window of one until it restarts. |
+
+While the window is full the worker waits, as it does with one or two, and
+when an acknowledgement makes room it leases the frame on the display then.
+That is the newest frame, so nothing stale is queued; encoding ahead into a
+queue of its own would send frames older than the screen by the time they
+leave and hold more memory. With present pacing, Chromium waits in the display
+meanwhile.
+
+Use `3` or `4` only for a viewer behind a long round trip, and expect a gain
+for small, frequent updates only. On a wired LAN the acknowledgement returns
+about as fast as the worker encodes, and when the viewer's drawing is the
+slower stage a deeper window only lets more batches wait in front of the
+newest change. When the link's bandwidth is the limit, as for full-screen
+changes, a deeper window adds little and each batch waits longer in the
+link's queue.
+
+The emulated-link benchmark shows both (method and all numbers under
+[viewer link under delay and loss](OPTIMIZATIONS.md#viewer-link-under-delay-and-loss-patches-00450046);
+the viewer there acknowledges on arrival without drawing, so these are
+transport times only). Pages of ten 60 kB batches over 80 ms and 20 Mbit/s
+took 1,070, 563, 459 and 416 ms at windows 1 to 4 with `bbr`, about 9, 18,
+22 and 24 batches a second; over 30 ms and 50 Mbit/s 415, 219, 182 and
+163 ms. Pages of three 1 MB batches over 80 ms gained about 10 % from 1 to 4
+while the median time to each acknowledgement grew from about 0.5 to 1.3 s;
+pages of 2 MB batches gained nothing.
+
+An automatic window is designed but not built. Counting batches is the wrong
+unit, as the 1 MB pages show: a rule such as
+`clamp(ceil(round trip / pass time), 1, 4)` would pick four for them and gain
+nothing but queueing. The rule should bound bytes instead, like a congestion
+controller: allow another batch while the unacknowledged bytes are below
+`max(one batch, delivery rate × smallest round trip)`, up to the configured
+window. The smallest `ack` span of the last few seconds stands for the round
+trip (the smallest, so that queueing behind earlier batches does not inflate
+it), and the delivery rate is acknowledged bytes over time, counted only over
+stretches in which the screen had changed and the full window kept the worker
+from capturing, so that an idle page does not lower it. It would shrink at once and grow only after
+several packets, and an out-of-order acknowledgement would still return to
+one. It is not built because the `ack` span includes the viewer's drawing,
+and the hardware's LAN gain from a window of two came from overlapping that
+drawing, not from the network: a rule that sees only the network would pick
+one there. Which signals are right needs the hardware runs below.
+
+Evidence: unit tests of the list at every depth (in-order confirmation, a
+rejection and an out-of-order confirmation of each of four, the message and
+byte budgets at each frame size); the `--tail-window` run of the Docker build,
+which repeats its cases with four packets in flight at 1280×720, 1365×767 and
+1920×1080 with every pixel checked and the same bytes from every stage list,
+including a tile that leaves and returns through the tile history while every
+packet that moved it is unconfirmed; and the benchmark above.
+
+Not run on hardware. A LAN run of the pilot can only show that nothing gets
+worse: compare `ackWindow` 2, 3 and 4 with otherwise identical settings
+(paced, 1280×720 and 1920×1080) and read batches per second, the key press to
+pixel times, `overlapped`, the `ack` and `wait` spans, the resets in the
+worker's closing line, the absence of the out-of-order line and every pixel
+oracle. Only a link with a long round trip can show the gain: there compare
+the update rate and the time to the last pixel of small changes (typing, a
+small animation, scrolling) with windows 1, 2 and 4.
 
 ## Tile history
 
