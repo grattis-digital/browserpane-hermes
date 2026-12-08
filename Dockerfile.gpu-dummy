@@ -165,10 +165,11 @@ RUN variants=$(grep -o '{"name":"[a-z0-9]*","stages"' /build/vulkan-stages-softw
       echo "tail variant $variant: wire identical to $default"; \
     done \
     && mv -f /build/tail-default.wire /tmp/bpane-gpu-tail.wire
-# The acknowledgement window of two: each packet is encoded against the one
-# just written and a receiver applies them in order, through a rejection, a
-# reset, stale and out-of-order acknowledgements and a disconnect, with every
-# pixel checked. Every stage list must write the same bytes here as well.
+# The acknowledgement window of two, then of four: each packet is encoded
+# against the one just written and a receiver applies them in order, through a
+# rejection, a reset, stale and out-of-order acknowledgements at each depth and
+# a disconnect, with every pixel checked. Every stage list must write the same
+# bytes here as well.
 RUN timeout 600 ./vulkan-probe --software --validate --tail-window > /build/vulkan-window-software.json \
     && digests=$(grep -o '"digest":"[0-9a-f]*"' /build/vulkan-window-software.json) \
     && test "$(echo "$digests" | wc -l)" -eq 3 \

@@ -24,15 +24,128 @@ fn room(flight: &Flight) -> bool {
 }
 
 #[test]
-fn only_the_two_supported_windows_parse() {
+fn only_the_supported_windows_parse() {
     assert_eq!(Flight::parse_window("1"), Some(1));
     assert_eq!(Flight::parse_window("2"), Some(2));
+    assert_eq!(Flight::parse_window("3"), Some(3));
+    assert_eq!(Flight::parse_window("4"), Some(4));
     for value in [
-        "", "0", "3", "02", "2.0", " 2", "2 ", "+2", "two", "1,2", "-1",
+        "", "0", "5", "8", "02", "04", "2.0", " 2", "4 ", "+2", "two", "1,2", "-1", "auto",
     ] {
         assert_eq!(Flight::parse_window(value), None, "{value:?}");
     }
-    assert_eq!(WINDOW_MAX, 2);
+    assert_eq!(WINDOW_MAX, 4);
+}
+
+#[test]
+fn four_packets_fly_and_are_confirmed_in_order() {
+    for window in [3, 4] {
+        let mut flight = Flight::new(window);
+        for serial in 1..=window as u32 {
+            assert!(room(&flight), "{window}");
+            flight.push(sent(serial));
+        }
+        assert!(!room(&flight), "{window}");
+        assert_eq!(flight.oldest_sent_at(), Some(10.0));
+        for serial in 1..=window as u32 {
+            assert_eq!(
+                flight.acknowledge(serial, false),
+                Verdict::Applied(sent(serial))
+            );
+            // Each confirmation makes room for exactly one more.
+            assert!(room(&flight));
+        }
+        assert!(flight.is_empty());
+    }
+}
+
+#[test]
+fn at_any_depth_a_rejection_is_reported_and_a_newer_confirmation_is_a_gap() {
+    for at in 1..=4 {
+        let mut flight = Flight::new(4);
+        (1..=4).for_each(|serial| flight.push(sent(serial)));
+        assert_eq!(flight.acknowledge(at, true), Verdict::Rejected);
+        let mut flight = Flight::new(4);
+        (1..=4).for_each(|serial| flight.push(sent(serial)));
+        let expected = if at == 1 {
+            Verdict::Applied(sent(1))
+        } else {
+            Verdict::Gap
+        };
+        assert_eq!(flight.acknowledge(at, false), expected);
+        // The caller resets for a gap; until then nothing has moved.
+        if at > 1 {
+            assert_eq!(flight.oldest_sent_at(), Some(10.0));
+            flight.demote();
+            flight.clear();
+            assert_eq!(flight.window(), 1);
+            assert!(room(&flight));
+            flight.push(sent(5));
+            assert!(!room(&flight));
+        }
+    }
+}
+
+#[test]
+fn a_deeper_window_holds_no_more_than_two_of_the_largest_batches() {
+    let packet = |serial, messages| Sent {
+        serial,
+        sent_at: 0.0,
+        messages,
+        bytes: 1 << 20,
+    };
+    // 1920x1080: a second full batch fits beside a full one, a third does
+    // not, whatever the window. Small ones beside it do, up to the window.
+    let largest = full(1920, 1080);
+    assert_eq!(MESSAGE_BUDGET, 2 * largest);
+    let mut flight = Flight::new(4);
+    flight.push(packet(1, largest));
+    assert!(flight.room(largest, 9 << 20));
+    flight.push(packet(2, largest));
+    assert!(!flight.room(largest, 9 << 20));
+    let mut flight = Flight::new(4);
+    flight.push(packet(1, largest));
+    flight.push(packet(2, SMALL.0));
+    assert!(!flight.room(largest, 9 << 20));
+    let mut flight = Flight::new(4);
+    for serial in 1..=3 {
+        flight.push(packet(serial, SMALL.0));
+        assert!(flight.room(largest, 9 << 20));
+    }
+    flight.push(packet(4, SMALL.0));
+    assert!(!flight.room(SMALL.0, SMALL.1));
+    // 1280x720: four full batches fit; at 1365x767 three do.
+    for ((width, height), fits) in [((1280, 720), 4), ((1365, 767), 3)] {
+        let mut flight = Flight::new(4);
+        let mut flying = 0;
+        while flight.room(full(width, height), 9 << 20) && flying < 4 {
+            flying += 1;
+            flight.push(packet(flying, full(width, height)));
+        }
+        assert_eq!(flying, fits, "{width}x{height}");
+    }
+    // Bytes: three packets in flight leave room for the largest only while
+    // they hold 7 MiB together, as one did with a window of two.
+    let mut flight = Flight::new(4);
+    for serial in 1..=3 {
+        flight.push(Sent {
+            serial,
+            sent_at: 0.0,
+            messages: BATCH_FRAMING,
+            bytes: (7 << 20) / 3,
+        });
+    }
+    assert!(flight.room(BATCH_FRAMING, 9 << 20));
+    let mut flight = Flight::new(4);
+    flight.push(packet(1, BATCH_FRAMING));
+    flight.push(packet(2, BATCH_FRAMING));
+    flight.push(Sent {
+        serial: 3,
+        sent_at: 0.0,
+        messages: BATCH_FRAMING,
+        bytes: (5 << 20) + 1,
+    });
+    assert!(!flight.room(BATCH_FRAMING, 9 << 20));
 }
 
 #[test]

@@ -27,7 +27,10 @@
 //! everything encoded after it, up to `d - 1`, are at most `REACH` tiles. That
 //! is at most `2 * REACH + CAPACITY` tiles, X among them, and the assertion
 //! below keeps it under what the viewer holds. Counting a packet that never
-//! arrived only makes a token expire sooner.
+//! arrived only makes a token expire sooner. The count runs over packets in
+//! the order they are written, which is the order the viewer applies them,
+//! so it holds whatever the acknowledgement window: how many of `d` to `s`
+//! are unconfirmed does not change which tiles the viewer used in between.
 //!
 //! A refresh sets the oldest referenceable serial to its own, so nothing
 //! from before it is referenced, whatever became of the refresh.
@@ -37,7 +40,8 @@
 //! A tile enters the history when it leaves the frame a packet is encoded
 //! against (`retiring` in `tail-common.glsl`), never from the packet that
 //! defines it. With one packet in flight that frame is acknowledged. With
-//! two it is the frame of the packet written just before; the receiver
+//! more it is the frame of the packet written just before, however many are
+//! unconfirmed; the receiver
 //! applies packets in order, and after one it could not apply none but a
 //! refresh. Rejection, an acknowledgement out of order, a reset, a
 //! reconnect, an acknowledgement timeout and another frame size all make

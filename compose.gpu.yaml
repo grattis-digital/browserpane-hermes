@@ -51,7 +51,8 @@ services:
       # suspending after a captured frame (0-60000). 0 changes nothing.
       BPANE_GPU_KEEP_WARM_MS: ${BPANE_GPU_KEEP_WARM_MS:-0}
       # Lab setting: how many tile batches the capture worker may have unacknowledged
-      # (1 or 2). 1 changes nothing. 2 needs a viewer from the same build.
+      # (1 to 4). 1 changes nothing. 2 to 4 need a viewer from the same build;
+      # 3 and 4 are meant for links with a long round trip.
       BPANE_GPU_ACK_WINDOW: ${BPANE_GPU_ACK_WINDOW:-1}
       # Lab setting: milliseconds between tile captures while a hardware video
       # region is steady (16-1000). 16 changes nothing.

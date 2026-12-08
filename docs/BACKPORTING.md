@@ -191,7 +191,11 @@ the worker sees the out-of-order acknowledgement, refreshes and returns to one.
 Host and gateway relay batches and acknowledgements unchanged. Backport the
 cases in `gpu-frame-ack.test.ts` and `tile-compositor.test.ts` with it,
 including the retained one that a batch cancelled by a snapshot is not
-acknowledged.
+acknowledged. The worker's window now goes up to four, which is exactly the
+four batches this patch remembers (`MAX_PENDING`); a viewer that remembered
+fewer would drop the oldest and the worker would see a gap and return to a
+window of one. A test in `test/gpu-runtime.test.ts` holds the two numbers and
+`0040`'s queue bounds together.
 
 Patch `0038-gateway-concurrent-connection-admission.patch` is gateway-only and
 changes no wire format, listener or setting. The accept loop awaited each

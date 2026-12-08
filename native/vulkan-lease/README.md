@@ -203,23 +203,31 @@ untouched, 20 references and 60 encoded. The `--tail` fixture has the same
 two transitions as its last steps, checked by its decoder.
 
 `--tail-window` is the evidence run for the live worker's acknowledgement
-window of two (`BPANE_GPU_ACK_WINDOW=2`, default `1`; anything else is an
-error). The live worker then makes a packet without a video region the
-reference for the next one as soon as it is written, instead of when its ACK
-arrives, and keeps the written, unacknowledged packets in a list of at most
-two (`src/live/flight.rs`). An ACK is accepted for the oldest of them only; a
-rejection of either, an ACK for the newer one first, a reset command or the
-ACK timeout drops the list and forces a full refresh, and the out-of-order
-case also returns the worker to a window of one. A second packet is written
-only if both fit 2048 stream messages and 16 MiB, the gateway's queue for one
-viewer, assuming the largest packet of the frame size; two of the largest
-(515 messages each at 1920×1080) do. The run drives the same
+window of two to four (`BPANE_GPU_ACK_WINDOW=2` to `4`, default `1`; anything
+else is an error). The live worker then makes a packet without a video region
+the reference for the next one as soon as it is written, instead of when its
+ACK arrives, and keeps the written, unacknowledged packets in a list of at
+most the window (`src/live/flight.rs`). An ACK is accepted for the oldest of
+them only; a rejection of any, an ACK for a newer one first, a reset command
+or the ACK timeout drops the list and forces a full refresh, and the
+out-of-order case also returns the worker to a window of one. Another packet
+is written only if all fit 1030 stream messages, two of the largest batches
+(515 messages each at 1920×1080), and 16 MiB, assuming the largest packet of
+the frame size: the gateway queues 2048 messages and 16 MiB for one viewer
+and is sized for two such batches and room for everything else. So at
+1920×1080 a third or fourth batch goes out only while the ones in flight are
+small; at 1280×720 four full ones fit. The run drives the same
 `Tail` and list calls without leases or a socket: two packets in flight
 confirmed in order (the second referencing a tile only the unconfirmed first
 one defined), an unchanged frame behind an unconfirmed one, a receiver that
 lost its cache and rejects the older of two, a reset between two, stale and
 out-of-order ACKs, a demoted window and a disconnect, at 1280×720, 1365×767
-and 1920×1080. The receiver applies packets in arrival
+and 1920×1080. Then the same with a window of four: four packets confirmed in
+order, a rejection and an out-of-order ACK at each of the four depths, the
+message budget beside an unconfirmed refresh (a third packet fits except at
+1920×1080), a disconnect with four in flight, and, with the tile history, a
+tile that leaves and returns while every packet that moved it is unconfirmed.
+The receiver applies packets in arrival
 order, applies nothing but a refresh after a failure, and checks every pixel.
 The report has the counts and a digest of all bytes written per geometry; the
 Docker build runs it for every tail variant and requires equal digests. It

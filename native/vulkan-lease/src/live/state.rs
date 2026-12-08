@@ -112,7 +112,7 @@ impl Live<'_> {
     /// Leases the current frame, encodes it and writes the packet.
     ///
     /// The packet then waits for its ACK before anything is encoded against
-    /// it. With an acknowledgement window of two, a packet without a video
+    /// it. With an acknowledgement window above one, a packet without a video
     /// region is chained instead: it becomes the reference at once, so the
     /// next frame can be encoded and written while this one is in flight.
     ///

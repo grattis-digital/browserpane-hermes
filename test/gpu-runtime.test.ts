@@ -138,11 +138,22 @@ test('the acknowledgement window is a display-only lab setting that defaults to 
   assert.match(display, /BPANE_GPU_ACK_WINDOW: \$\{BPANE_GPU_ACK_WINDOW:-1\}/);
   assert.doesNotMatch(browser, /BPANE_GPU_ACK_WINDOW/);
   assert.doesNotMatch(readFileSync('compose.yaml', 'utf8'), /BPANE_GPU_ACK_WINDOW/);
-  // The worker reads it, treats an unset value as one, and accepts exactly 1 and 2.
+  // The worker reads it, treats an unset value as one, and accepts exactly 1 to 4.
   const worker = readFileSync('native/vulkan-lease/src/live/main.rs', 'utf8');
   assert.match(worker, /var_os\("BPANE_GPU_ACK_WINDOW"\) \{\n\s+None => 1,\n\s+Some\(value\) => require_some!\(/);
   const flight = readFileSync('native/vulkan-lease/src/live/flight.rs', 'utf8');
-  assert.match(flight, /match value \{\n\s+"1" => Some\(1\),\n\s+"2" => Some\(2\),\n\s+_ => None,\n\s+\}/);
+  assert.match(flight, /match value \{\n\s+"1" => Some\(1\),\n\s+"2" => Some\(2\),\n\s+"3" => Some\(3\),\n\s+"4" => Some\(4\),\n\s+_ => None,\n\s+\}/);
+  assert.match(flight, /pub\(crate\) const WINDOW_MAX: usize = 4;/);
+  // The viewer remembers as many batches in flight as the worker may send:
+  // it forgets the oldest beyond that, which the worker would see as a gap.
+  const viewer = readFileSync('upstream/code/web/bpane-client/js/render/gpu-frame-ack.ts', 'utf8');
+  assert.match(viewer, /^const MAX_PENDING = 4;$/m);
+  // The worker holds at most two of the largest batches (2 x 515 messages) in
+  // flight; the gateway's reliable queue is sized for that and room besides.
+  assert.match(flight, /const MESSAGE_BUDGET: u32 = 2 \* \(MOST_TILES \+ BATCH_FRAMING\);/);
+  const lanes = readFileSync('upstream/code/apps/bpane-gateway/src/transport/egress_lanes.rs', 'utf8');
+  assert.match(lanes, /const RELIABLE_PACKETS: usize = 2048;/);
+  assert.match(lanes, /const GPU_TILE_BATCH_MESSAGES: usize = 515;/);
   // The pilot passes it to the display container only.
   const owner = readFileSync('scripts/render-pilot/owner.py', 'utf8');
   assert.equal(owner.match(/BPANE_GPU_ACK_WINDOW/g)?.length, 1);

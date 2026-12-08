@@ -2,23 +2,32 @@
 //! Packets written to the receiver and not yet acknowledged, oldest first.
 //!
 //! The acknowledgement window is how many of them there may be. One is
-//! stop-and-wait. With two, the newer packet is a difference against one the
-//! receiver has not confirmed, so the sender treats anything but in-order
-//! confirmations as the loss of that chain and answers with a full refresh.
+//! stop-and-wait. With more, each packet is a difference against the one
+//! written before it, which the receiver may not have confirmed, so the
+//! sender treats anything but in-order confirmations as the loss of that
+//! chain and answers with a full refresh. Nothing in that argument depends on
+//! the chain's length; what does is bounded here: the messages and bytes the
+//! chain holds in the queues behind the sender.
 
 use crate::require;
 
-/// Largest acknowledgement window.
-pub(crate) const WINDOW_MAX: usize = 2;
+/// Largest acknowledgement window. The viewer remembers this many batches
+/// in flight (`MAX_PENDING` in its `gpu-frame-ack.ts`).
+pub(crate) const WINDOW_MAX: usize = 4;
 /// Messages of one batch besides its tiles: begin, grid, scroll, video region
 /// and end.
 pub(crate) const BATCH_FRAMING: u32 = 5;
-/// Messages that unacknowledged batches may hold together. The gateway queues
-/// this many reliable messages for a viewer and closes a viewer that needs
-/// more, so a second batch is only sent where both still fit. Two batches of
-/// the largest frame (510 tiles at 1920x1080) are 1030 messages, which leaves
-/// the rest of the queue to everything else on that stream.
-const MESSAGE_BUDGET: u32 = 2048;
+/// Tiles of the largest frame, 1920x1080.
+const MOST_TILES: u32 = 1920u32.div_ceil(64) * 1080u32.div_ceil(64);
+/// Messages that unacknowledged batches may hold together: two batches of
+/// the largest frame, 1030, which is all a window of two could ever hold.
+/// The gateway queues 2048 reliable messages for a viewer and closes a
+/// viewer that needs more; it is sized for two such batches and room for
+/// everything else on that stream, and a deeper window keeps to that. So a
+/// third or fourth batch is only sent while the ones in flight are small, or
+/// at a frame size where four full ones fit (1280x720: 245 messages each).
+/// The same bound caps the tiles a viewer can have decoded ahead.
+const MESSAGE_BUDGET: u32 = 2 * (MOST_TILES + BATCH_FRAMING);
 /// Bytes that unacknowledged batches may hold together; the same gateway
 /// queue is bounded to this many.
 const BYTE_BUDGET: u64 = 16 * 1024 * 1024;
@@ -63,6 +72,8 @@ impl Flight {
         match value {
             "1" => Some(1),
             "2" => Some(2),
+            "3" => Some(3),
+            "4" => Some(4),
             _ => None,
         }
     }

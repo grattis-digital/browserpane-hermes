@@ -53,9 +53,10 @@ discovery, paired builds, enablement, validation, video options and rollback.
   [keeping the GPU awake](GPU_LIVE_TEST.md#keeping-the-gpu-awake-between-inputs).
 - `BPANE_GPU_ACK_WINDOW` (display service, default `1`) is a lab setting: `2`
   lets the capture worker encode and send one tile batch while the previous
-  one is unacknowledged. It needs the viewer and gateway of the same build,
-  has no effect while a video region is active, and any other value stops the
-  worker. See the
+  one is unacknowledged, `3` and `4` two or three, for links with a long round
+  trip. At 1920×1080 at most two full-frame batches are ever in flight. It
+  needs the viewer and gateway of the same build, has no effect while a video
+  region is active, and any other value stops the worker. See the
   [acknowledgement window](GPU_LIVE_TEST.md#acknowledgement-window).
 - `BPANE_GPU_VIDEO_TILE_SPACING_MS` (display service, default `16`) is a lab
   setting: the least time between two tile captures while a hardware video

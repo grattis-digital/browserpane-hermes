@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The acknowledgement-window evidence run (`--tail-window`): a sender that
 //! encodes each packet against the one it has just written, as the live
-//! worker does with a window of two, and a receiver that applies packets in
-//! arrival order and checks every pixel.
+//! worker does with a window above one, and a receiver that applies packets
+//! in arrival order and checks every pixel.
 //!
 //! It covers two packets in flight confirmed in order, an unchanged frame
 //! behind an unconfirmed one, a rejection of the older of two, a reset
 //! between them, stale and out-of-order acknowledgements, and a disconnect.
+//! Then the same with four in flight: a rejection and an out-of-order
+//! confirmation at each depth, the message budget beside a refresh, and
+//! history references to tiles only unconfirmed packets carried.
 //! Nothing here is timed.
 
 use std::io::Write;
@@ -17,7 +20,7 @@ use bpane_gpu_clients::painter::RootPainter;
 use super::history::REACH;
 use super::main::{DIMENSIONS, Display, Held, Source};
 use super::{Previous, TAIL_OUTPUT_BYTES, Tail, TailClient, TailPacket, Variant, tail_transport};
-use crate::live::flight::{BATCH_FRAMING, Flight, Sent, Verdict};
+use crate::live::flight::{BATCH_FRAMING, Flight, Sent, Verdict, WINDOW_MAX};
 use crate::pipeline::Pipeline;
 use crate::{require, require_some};
 
@@ -422,6 +425,146 @@ fn protocol(source: &Source<'_>, variant: Variant, size: (u32, u32)) -> Counters
     counters
 }
 
+/// Small changes, each different from the one before it: a square in the
+/// first tile, the last pixel, a tile copied from its neighbour (a cache
+/// reference) and a gradient tile.
+const SMALL: [u32; 4] = [1, 3, 5, 7];
+
+/// The largest window: four packets in flight, each a difference against the
+/// one written before it. Everything `protocol` checks for two is checked
+/// here at every depth: in-order confirmation, a rejection and an
+/// out-of-order confirmation of each of the four, the message budget beside
+/// a refresh, a disconnect and, with the history, references to tiles that
+/// only unconfirmed packets gave the receiver.
+fn deep(source: &Source<'_>, variant: Variant, size: (u32, u32)) -> Counters {
+    let largest = size == (1920, 1080);
+    let mut tx = Sender::open(source, variant, size, (WINDOW_MAX, false));
+    let mut rx = Receiver::default();
+
+    // A refresh and a difference referencing one of its tiles. A third
+    // packet beside them fits the budget unless both could be full frames
+    // of the largest size.
+    let cold = tx.must_send(0);
+    require_refresh(&cold);
+    let copy = tx.must_send(5);
+    require!(copy.packet.refs >= 1);
+    require!(tx.may_send() != largest);
+    rx.shows(&cold);
+    tx.applied(&cold);
+    rx.shows(&copy);
+    tx.applied(&copy);
+
+    // Four small differences in flight, confirmed in order; the window is
+    // the bound and each confirmation makes room for one more.
+    let chain: Vec<Transit> = [1, 3, 5, 7].map(|scenario| tx.must_send(scenario)).into();
+    require!(!tx.may_send() && chain[2].packet.refs >= 1);
+    for transit in &chain {
+        rx.shows(transit);
+        tx.applied(transit);
+        require!(tx.may_send());
+    }
+
+    // The receiver cannot apply the packet at `at`: it lost its cache just
+    // before. It applies nothing after it; the sender drops the chain. Each
+    // chain starts from the base frame, which each repair shows again.
+    let base = tx.must_send(0);
+    rx.shows(&base);
+    tx.applied(&base);
+    for at in 0..WINDOW_MAX {
+        let mut scenarios = SMALL;
+        scenarios.rotate_left((SMALL.len() + 2 - at) % SMALL.len());
+        require!(scenarios[at] == 5);
+        let chain: Vec<Transit> = scenarios.map(|scenario| tx.must_send(scenario)).into();
+        require!(chain[at].packet.refs >= 1);
+        for transit in &chain[..at] {
+            rx.shows(transit);
+            tx.applied(transit);
+        }
+        rx.client.evict();
+        require!(rx.receive(&chain[at]) == Some(true));
+        require!(tx.command(chain[at].serial(), true) == Verdict::Rejected);
+        require!(tx.flight.is_empty() && !tx.tail.pending());
+        for transit in &chain[at + 1..] {
+            require!(rx.receive(transit).is_none());
+            require!(tx.command(transit.serial(), false) == Verdict::Stale);
+        }
+        rx.client.check(if at == 0 { 0 } else { scenarios[at - 1] });
+        let repair = tx.must_send(0);
+        require_refresh(&repair);
+        rx.shows(&repair);
+        tx.applied(&repair);
+    }
+    let mut counters = tx.close();
+
+    // The newer of two is confirmed first, at each depth: a new worker each
+    // time, because the first gap returns it to stop-and-wait.
+    for at in 1..WINDOW_MAX {
+        let mut tx = Sender::open(source, variant, size, (WINDOW_MAX, false));
+        let mut rx = Receiver::default();
+        let cold = tx.must_send(0);
+        rx.shows(&cold);
+        tx.applied(&cold);
+        let chain: Vec<Transit> = SMALL.map(|scenario| tx.must_send(scenario)).into();
+        require!(tx.command(chain[at].serial(), false) == Verdict::Gap);
+        require!(tx.flight.window() == 1 && tx.flight.is_empty());
+        for transit in &chain {
+            rx.shows(transit);
+            require!(tx.command(transit.serial(), false) == Verdict::Stale);
+        }
+        let again = tx.must_send(0);
+        require_refresh(&again);
+        require!(tx.tail.pending() && !tx.may_send());
+        rx.shows(&again);
+        tx.applied(&again);
+        let session = tx.close();
+        counters.add(&session);
+    }
+
+    // With the history: a tile leaves and returns while every packet that
+    // moved it is unconfirmed, so the reference names a tile that the
+    // receiver got from an unconfirmed packet. Then a disconnect with four
+    // in flight.
+    let mut tx = Sender::open(source, variant, size, (WINDOW_MAX, true));
+    let mut rx = Receiver::default();
+    let cold = tx.must_send(0);
+    rx.shows(&cold);
+    tx.applied(&cold);
+    let chain: Vec<Transit> = [7, 0, 7, 0].map(|scenario| tx.must_send(scenario)).into();
+    // The base tile and the gradient were each retired by the packet after
+    // the one that showed them, and are referenced when they return.
+    require!(chain[1].packet.retired >= 1 && chain[1].packet.refs >= 1);
+    require!(chain[2].packet.qoi == 0 && chain[2].packet.refs >= 1);
+    require!(chain[3].packet.qoi == 0 && chain[3].packet.refs >= 1);
+    require!(!tx.may_send());
+    for transit in &chain {
+        rx.shows(transit);
+        tx.applied(transit);
+    }
+    let last: Vec<Transit> = SMALL.map(|scenario| tx.must_send(scenario)).into();
+    require!(!tx.may_send() && !tx.flight.is_empty());
+    for transit in &last {
+        rx.shows(transit);
+    }
+    let session = tx.close();
+    counters.add(&session);
+    counters
+}
+
+impl Counters {
+    /// Adds the counts of another session and continues the digest with its.
+    fn add(&mut self, other: &Counters) {
+        self.sent += other.sent;
+        self.overlapped += other.overlapped;
+        self.unchanged += other.unchanged;
+        self.refreshes += other.refreshes;
+        self.applied += other.applied;
+        self.rejected += other.rejected;
+        self.gaps += other.gaps;
+        self.stale += other.stale;
+        self.digest = digest(self.digest, &other.digest.to_le_bytes());
+    }
+}
+
 /// Runs the evidence sequence with the stages of `variant` and prints its
 /// JSON document.
 pub fn tail_window_main(pipeline: &Pipeline, validation: bool, variant: Variant) -> i32 {
@@ -436,7 +579,7 @@ pub fn tail_window_main(pipeline: &Pipeline, validation: bool, variant: Variant)
     let source = Source { pipeline, display };
     print!(
         "{{\"schema\":1,\"mode\":\"vulkan-gpu-tail-window\",\"software\":{},\"validation\":{validation},\
-         \"variant\":\"{}\",\"window\":2,\"geometries\":[",
+         \"variant\":\"{}\",\"window\":2,\"deepWindow\":{WINDOW_MAX},\"geometries\":[",
         pipeline.software,
         variant.name()
     );
@@ -446,9 +589,15 @@ pub fn tail_window_main(pipeline: &Pipeline, validation: bool, variant: Variant)
         require!(counters.sent == 19 && counters.overlapped == 7);
         require!(counters.unchanged == 1 && counters.refreshes == 5);
         require!(counters.gaps == 1 && counters.rejected == 1);
+        let deeper = deep(&source, variant, (w, h));
+        require!(deeper.gaps == 3 && deeper.rejected == 4 && deeper.unchanged == 0);
+        // The digest covers both runs, so every stage list must write the
+        // same bytes in the deeper one too.
         print!(
             "{}{{\"width\":{w},\"height\":{h},\"sent\":{},\"overlapped\":{},\"unchanged\":{},\
              \"refreshes\":{},\"applied\":{},\"rejected\":{},\"gaps\":{},\"stale\":{},\
+             \"deepSent\":{},\"deepOverlapped\":{},\"deepRefreshes\":{},\"deepApplied\":{},\
+             \"deepRejected\":{},\"deepGaps\":{},\"deepStale\":{},\
              \"digest\":\"{:016x}\",\"pixelErrors\":0}}",
             if index == 0 { "" } else { "," },
             counters.sent,
@@ -459,7 +608,14 @@ pub fn tail_window_main(pipeline: &Pipeline, validation: bool, variant: Variant)
             counters.rejected,
             counters.gaps,
             counters.stale,
-            counters.digest
+            deeper.sent,
+            deeper.overlapped,
+            deeper.refreshes,
+            deeper.applied,
+            deeper.rejected,
+            deeper.gaps,
+            deeper.stale,
+            digest(counters.digest, &deeper.digest.to_le_bytes())
         );
         require!(std::io::stdout().flush().is_ok());
     }
