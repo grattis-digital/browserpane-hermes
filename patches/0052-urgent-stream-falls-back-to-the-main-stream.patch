@@ -798,7 +798,7 @@ diff --git a/code/web/bpane-client/js/__tests__/session.test.ts b/code/web/bpane
      _datagramReadable: datagramReadable,
      _resolveClosed: resolveClosed,
      _rejectClosed: rejectClosed,
-@@ -581,6 +586,38 @@
+@@ -581,6 +586,58 @@
    });
  
    describe('stream handling', () => {
@@ -814,6 +814,26 @@ diff --git a/code/web/bpane-client/js/__tests__/session.test.ts b/code/web/bpane
 +
 +      await vi.waitFor(() => expect(onDisconnect).toHaveBeenCalledWith('stream read failed'));
 +      expect(mockTransport.close).toHaveBeenCalled();
++    });
++
++    it('reads an urgent stream that arrives before the transport is ready', async () => {
++      // A stream queued before the ready promise settles (Chromium delivered
++      // it after, even with delay and loss) is read once the session is up.
++      let ready = () => {};
++      mockTransport.ready = new Promise<void>((resolve) => { ready = resolve; });
++      const urgent = new MockReadableStream();
++      const read = vi.spyOn(urgent.getReader(), 'read');
++      mockTransport._incomingUni.getReader();
++      mockTransport._incomingUni.pushValue(urgent);
++      const connecting = createSession();
++      await new Promise(r => setTimeout(r, 10));
++      expect(read).not.toHaveBeenCalled();
++
++      ready();
++      await connecting;
++
++      // The reader reads only while the session counts as connected.
++      await vi.waitFor(() => expect(read).toHaveBeenCalled());
 +    });
 +
 +    it('keeps the session and cancels the urgent stream when that stream cannot be read', async () => {
