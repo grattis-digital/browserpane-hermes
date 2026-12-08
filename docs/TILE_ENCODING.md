@@ -324,6 +324,26 @@ fast as the bundle's zstd tiles, while plain QOI, at about 17 MiB/s, had its
 viewer reconnected. The CPU host has no acknowledgement window that bounds
 what it sends, so it keeps the smaller bytes.
 
+### On the device
+
+One run per setting on the same Raspberry Pi 4, wired LAN and viewer as the
+first comparison, GPU mode at 1920×1080, paced, window two, tile history on:
+
+| | layers | canvas | repaint | scroll | photo gallery scroll |
+| --- | --- | --- | --- | --- | --- |
+| Batches/s, no groups | 15.7 | 7.8 | 7.2 | 15.3 | 14.6 |
+| Batches/s, `zstd` | 15.2 | 7.3 | 6.6 | 15.9 | 16.0 |
+| Batches/s, `zstd-all` | 16.5 | 7.5 | 7.4 | 16.8 | 13.0 |
+| KiB/s, no groups | 8414 | 12218 | 14544 | 9365 | 11637 |
+| KiB/s, `zstd` | 4360 | 5940 | 8914 | 4486 | 9921 |
+| KiB/s, `zstd-all` | 4692 | 5884 | 7736 | 3905 | 8026 |
+
+With `zstd` the gallery kept its update rate, where `zstd-all` again lost
+some of it, and the synthetic workloads kept about half of their bytes. The
+first show of the picture page took 1694 KiB with `zstd`, 1538 KiB with
+`zstd-all` and 2431 KiB without groups. Single runs: the direction matches
+the offline numbers, the sizes are not established.
+
 ### Groups and a viewer left without output
 
 Audited for `0049` after a live trial, with groups among several other

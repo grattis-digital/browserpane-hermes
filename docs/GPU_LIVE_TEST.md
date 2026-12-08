@@ -215,8 +215,12 @@ which repeats its cases with four packets in flight at 1280×720, 1365×767 and
 including a tile that leaves and returns through the tile history while every
 packet that moved it is unconfirmed; and the benchmark above.
 
-Not run on hardware. A LAN run of the pilot can only show that nothing gets
-worse: compare `ackWindow` 2, 3 and 4 with otherwise identical settings
+A first LAN run on one Raspberry Pi 4 showed nothing getting worse with a
+window of four: at 1920×1080 16.0, 7.5, 6.6 and 16.6 batches per second on
+the four heavy workloads against 15.7, 7.8, 7.2 and 15.3 with two, at
+1280×720 21.0, 18.0, 12.1 and 25.2 against 21.6, 17.9, 11.9 and 24.6, the
+same key press to pixel times and every pixel oracle passing; one run each.
+What such a run can show is only that: compare `ackWindow` 2, 3 and 4 with otherwise identical settings
 (paced, 1280×720 and 1920×1080) and read batches per second, the key press to
 pixel times, `overlapped`, the `ack` and `wait` spans, the resets in the
 worker's closing line, the absence of the out-of-order line and every pixel
@@ -502,8 +506,16 @@ Step 3 is still open; `vsync` at 60 Hz is the case to trace, since it
 reproduced twice. A page that waits on `requestIdleCallback` would be
 affected in the same way as `toBlob`. The pilot's page workload therefore
 records two seconds of idle callbacks on the still page before the pictures
-(`content.idle`) and the slowest picture (`content.slowestPictureMs`); these
-are not yet measured on the device.
+(`content.idle`) and the slowest picture (`content.slowestPictureMs`).
+
+Eleven runs with that probe on the same device (nine paced or CPU, one
+`vsync` at 60 Hz, a later build) did not stall: generation took 3.3–5.8 s
+in all of them, the `vsync` run included, so that case is intermittent too.
+The probe counted 21–38 idle callbacks in its two seconds. In four runs, one
+of them in CPU mode, one callback came only by its one-second timeout, with
+the slowest picture at 0.26–0.70 s against about 0.1 s for a typical one. A
+second without idle time therefore happens in both modes on a still page;
+what distinguishes the stalled runs is that it repeats for every picture.
 
 ## Keeping the GPU awake between inputs
 

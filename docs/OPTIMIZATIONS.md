@@ -462,7 +462,16 @@ for `bbr`. Small pages limited by the application (ten batches of 40 tiles and
 with both, `wan30-loss` 346 ms (444) and 278 ms (324). No stall in any cell. The benchmark's viewer is a Rust client,
 not a browser.
 
-A hardware run should first repeat the trial's settings with the `0052` build
+A first run with the `0052` build on that device, with a headless Chromium on
+the LAN as the viewer, did not reproduce the freeze: the urgent stream, `bbr`
+and tile groups together, and each alone, passed the render pilot in GPU mode
+with update rates and key press to pixel times like the run without them
+(`bbr` alone delivered 12.8 instead of 15.3 batches per second on the scroll
+workload, one run). The viewer's console held only the lines of the pilot's
+own disconnect. What made the trial's viewer stop reading is therefore still
+unknown; the remote path and real pages are what that run did not have.
+
+A further hardware run should repeat the trial's settings with the `0052` build
 in GPU mode with Chrome, keeping the viewer's console (`[bpane] stream read
 error`, and disconnects with `stream read failed`), the gateway's warnings
 (`urgent stream given up`, `bounded egress lane full`, `client lagged`) and the

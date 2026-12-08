@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — second hardware comparison
+
+No runtime change. One Raspberry Pi 4, wired LAN, single runs.
+
+- `BPANE_TILE_GROUP=zstd` (patch 0049) kept the photo gallery's update rate
+  in GPU mode (16.0 batches per second against 14.6 without groups and 13.0
+  with `zstd-all`) at about half the bytes on the synthetic workloads; see
+  `docs/TILE_ENCODING.md`.
+- The urgent stream, `bbr` and groups, together and alone, passed the render
+  pilot in GPU mode; the frozen session of the trial was not reproduced. See
+  `docs/OPTIMIZATIONS.md`.
+- An acknowledgement window of four changed nothing measurable on the LAN,
+  and the idle probe saw no stall in eleven runs; see `docs/GPU_LIVE_TEST.md`.
+- The render pilot records the viewer's console warnings and errors.
+
 ## Unreleased — the GPU worker resumes after an acknowledgement timeout
 
 - Vulkan worker: after five seconds without an acknowledgement the worker
