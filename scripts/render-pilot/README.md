@@ -134,6 +134,10 @@ only) sets `BPANE_TILE_CODEC` on the browser, and `tileGroup` (`false`
 default, or `true`, either mode) sets `BPANE_TILE_GROUP` to `zstd` or `off`,
 see [tile encoding](../../docs/CONFIGURATION.md#tile-encoding). Groups need a
 browser image built from a tree with the setting, whose viewer offers them.
+`linkCongestion` (`"cubic"` default, `"bbr"` or `"new-reno"`) and
+`linkUrgentStream` (`false` default, or `true`) set
+`BPANE_GATEWAY_QUIC_CONGESTION` and `BPANE_GATEWAY_QUIC_URGENT_STREAM` on the
+browser, see [the viewer link](../../docs/CONFIGURATION.md#viewer-link-quic).
 `tileHistory` (`false` default, or `true`, `gpu-tail` only) sets
 `BPANE_GPU_TILE_HISTORY` on the display: the worker then keeps the tiles that
 leave the screen and sends them as cache references when they return, see

@@ -40,12 +40,13 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60,
                                                     "presentPacing": "off", "presentHoldMs": 100, "tailVariant": "lean",
                                                     "keepWarmMs": 0, "ackWindow": 1, "tileHistory": False,
-                                                    "tileCodec": "zstd", "tileGroup": False})
+                                                    "tileCodec": "zstd", "tileGroup": False,
+                                                    "linkCongestion": "cubic", "linkUrgentStream": False})
         chosen = {"chromiumFlags": ["--gpu-rasterization-msaa-sample-count=0", "--num-raster-threads=3",
                                     "--default-tile-width=512", "--default-tile-height=512", "--enable-zero-copy"],
                   "cpuShares": 1024, "niceLimit": True, "refreshHz": 60, "presentPacing": "off", "presentHoldMs": 100,
                   "tailVariant": "lean", "keepWarmMs": 0, "ackWindow": 1, "tileHistory": False,
-                  "tileCodec": "zstd", "tileGroup": False}
+                  "tileCodec": "zstd", "tileGroup": False, "linkCongestion": "cubic", "linkUrgentStream": False}
         self.assertEqual(RenderOwner.lab_from(chosen), chosen)
         caches = ["--gpu-program-cache-size-kb=32768", "--gpu-disk-cache-size-kb=65536"]
         self.assertEqual(RenderOwner.lab_from({"chromiumFlags": caches})["chromiumFlags"], caches)
@@ -188,6 +189,15 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(RenderOwner.lab_from({"mode": "gpu-tail"})["tileCodec"], "zstd")
         for config in ({"mode": "gpu-tail", "tileCodec": "qoi"}, {"mode": "cpu", "tileCodec": "png"}, {"mode": "cpu", "tileCodec": None},
                        {"mode": "cpu", "tileGroup": "zstd"}, {"mode": "cpu", "tileGroup": 1}):
+            with self.subTest(config=config), self.assertRaises(AssertionError):
+                RenderOwner.lab_from(config)
+
+    def test_link_settings_are_named_choices(self):
+        lab = RenderOwner.lab_from({"mode": "gpu-tail", "linkCongestion": "bbr", "linkUrgentStream": True})
+        self.assertEqual((lab["linkCongestion"], lab["linkUrgentStream"]), ("bbr", True))
+        self.assertEqual(RenderOwner.lab_from({"mode": "cpu", "linkCongestion": "new-reno"})["linkCongestion"], "new-reno")
+        for config in ({"linkCongestion": "reno"}, {"linkCongestion": None}, {"linkCongestion": "BBR"},
+                       {"linkUrgentStream": 1}, {"linkUrgentStream": "1"}):
             with self.subTest(config=config), self.assertRaises(AssertionError):
                 RenderOwner.lab_from(config)
 

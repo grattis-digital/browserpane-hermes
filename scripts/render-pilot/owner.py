@@ -96,6 +96,7 @@ class RenderOwner:
         window = config.get("ackWindow", 1)
         history = config.get("tileHistory", False)
         codec, group = config.get("tileCodec", "zstd"), config.get("tileGroup", False)
+        congestion, urgent = config.get("linkCongestion", "cubic"), config.get("linkUrgentStream", False)
         assert type(flags) is list and len(flags) <= 8 and all(type(flag) is str for flag in flags), "Chromium flags must be a short list"
         assert all(any(re.fullmatch(pattern, flag) for pattern in cls.LAB_FLAGS) for flag in flags), "Unqualified Chromium flag"
         assert len({flag.split("=")[0] for flag in flags}) == len(flags), "Repeated Chromium flag"
@@ -125,9 +126,13 @@ class RenderOwner:
         assert codec in ("zstd", "qoi"), "tileCodec must be zstd or qoi"
         assert codec == "zstd" or config.get("mode") == "cpu", "tileCodec needs the cpu mode"
         assert type(group) is bool, "tileGroup must be a boolean"
+        # The gateway's link settings towards the viewer, in either mode.
+        assert congestion in ("cubic", "bbr", "new-reno"), "linkCongestion must be cubic, bbr or new-reno"
+        assert type(urgent) is bool, "linkUrgentStream must be a boolean"
         return {"chromiumFlags": flags, "cpuShares": shares, "niceLimit": nice, "refreshHz": refresh,
                 "presentPacing": pacing, "presentHoldMs": hold, "tailVariant": variant, "keepWarmMs": warm,
-                "ackWindow": window, "tileHistory": history, "tileCodec": codec, "tileGroup": group}
+                "ackWindow": window, "tileHistory": history, "tileCodec": codec, "tileGroup": group,
+                "linkCongestion": congestion, "linkUrgentStream": urgent}
 
     @staticmethod
     def docker(*args, timeout=20):
@@ -292,6 +297,8 @@ class RenderOwner:
             # A measurement must fail on a stalled GPU device, never continue in software rendering.
             "-e", "BPANE_GPU_STALL_FALLBACK=0",
             "-e", "BPANE_TILE_CODEC=" + self.lab["tileCodec"], "-e", "BPANE_TILE_GROUP=" + ("zstd" if self.lab["tileGroup"] else "off"),
+            "-e", "BPANE_GATEWAY_QUIC_CONGESTION=" + self.lab["linkCongestion"],
+            "-e", "BPANE_GATEWAY_QUIC_URGENT_STREAM=" + str(int(self.lab["linkUrgentStream"])),
             "-e", "BPANE_RENDER_PILOT=" + self.token, "-e", "BPANE_PIPELINE_TEST=1",
             "-e", "BPANE_STOCK_GPU_TRACE=" + str(int(self.features["stockGpuTrace"])),
             "-e", "BPANE_STOCK_GPU_WORKLOADS=" + str(int(self.features["stockGpuWorkloads"])),
