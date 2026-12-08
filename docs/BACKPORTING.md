@@ -344,7 +344,12 @@ the pinned Playwright dependency, separately from these rendering patches.
 Backport its installer, four-file hash checks, server coverage/ref contract and
 real-browser tests together. Do not copy edited `node_modules` or assume a new
 Playwright version has equivalent private internals. It does not modify CDP,
-Chromium, the X11/GPU capture stack or the viewer protocol.
+Chromium, the X11/GPU capture stack or the viewer protocol. The same installer
+also bounds `connectOverCDP`'s wait for open pages (`scripts/playwright-patch/attach.ts`,
+two more files); backport it with the engine's bounded attempts in
+`server/compact/attach.ts` and both tests (`test/playwright-attach.test.ts`,
+`test/compact-attach.test.ts`), and recheck `CRBrowser.connect` in a new
+Playwright before carrying it over.
 
 Paths below are relative to upstream `code/`. Host means
 `apps/bpane-host/src`, gateway means `apps/bpane-gateway/src`, and client means

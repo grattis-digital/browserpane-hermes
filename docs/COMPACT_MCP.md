@@ -408,22 +408,29 @@ restarting the container or the viewer. MCP sessions, observations and refs from
 before the relaunch are gone; clients reconnect and observe again. More than
 three such losses within a minute, or a browser that does not come back within a
 minute, end the container so its restart policy starts everything fresh.
-The engine's first attach to Chromium may take up to 60 seconds (previously 10):
-Playwright waits for every open page, and a restarted browser restores and loads
-all its tabs at the same time. In a local container limited to a quarter of one
-fast core, an attach during the restore of seven synthetic tabs took 3.6 seconds
-against 0.6 seconds with a whole core; a Pi starting real sites and extensions
-needs more. A failed attach still ends the container, which restores the same
-tabs again, so the longer budget avoids a restart rather than hiding a fault.
+The engine's first attach is bounded. Playwright's `connectOverCDP` waits for
+every open page to answer its set-up commands, and a restored tab whose renderer
+cannot answer (a script that never yields, an open dialog, a crashed or discarded
+tab) used to hold it until the container ended and restored the same tabs. The
+dependency extension below limits that wait to half of each attempt; such a page
+joins the engine when it answers, like a new tab, so an action running at that
+moment stops with `new_tab`. The engine makes up to three attempts of 30 seconds
+in the running Chromium, 2 and 5 seconds apart, and exits after the third (97
+seconds at most), which ends the container for a fresh browser. Each failed
+attempt logs the targets DevTools lists as counts by type and URL class, and an
+attach that left pages behind says how many; neither names a page. Until the
+engine listens, `/healthz` answers `starting`. See
+[first attach](BROWSER_TUNING.md#first-attach) for the diagnosis and log lines.
 Downloads that compact mode has forwarded to `/shared/downloads` are removed from
 Playwright's private artifact directory; the legacy mode still keeps its copies.
 
 The private `_snapshotForAI` and `aria-ref` adapter is tied to
 `playwright-core@1.59.0-alpha-1771104257000`. Requalify frame/shadow references,
 escaping and stale-target behavior when changing that pin. `npm ci` applies the
-hash-verified four-file extension in `scripts/playwright-patch/`; run
-`npm run check:playwright` to verify it. A skipped/missing patch fails bounded
-capture explicitly, never silently falling back to a whole-page walk. No upstream Chromium,
+hash-verified extension in `scripts/playwright-patch/` (four files for scoped
+snapshots, two for the bounded attach); run `npm run check:playwright` to verify it. A skipped/missing patch fails bounded
+capture explicitly, never silently falling back to a whole-page walk; without the
+attach part, a stuck page holds every attach attempt again. No upstream Chromium,
 CDP, capture or viewer patch is required by this implementation.
 
 ## Reproducible evidence

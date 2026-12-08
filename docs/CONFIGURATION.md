@@ -49,7 +49,8 @@ a captured scope. See [progressive capture](COMPACT_MCP.md#progressive-capture-f
 `npm ci` installs the pinned, hash-verified Playwright snapshot extension; Docker
 includes the same install hook. If installing with lifecycle scripts disabled,
 explicitly run `node scripts/playwright-patch/apply.ts` before starting the server.
-`npm run check:playwright` checks all four patched files. Dependency drift requires
+`npm run check:playwright` checks all six patched files (four for scoped
+snapshots, two for the bounded first attach). Dependency drift requires
 requalification, not bypassing the hash check.
 
 `BPANE_MCP_TIMINGS=1` enables one content-free JSON timing record per compact MCP
@@ -354,6 +355,7 @@ measured and what a hardware run should compare.
 | Certificate warning after recreation | Confirm the original `caddy-data` volume/project name is still used. Check hostname and clock. Do not bypass certificate verification. |
 | Slow Pi input or high CPU | Start with Auto or 1280×720 capture, one controlling viewer, and close busy tabs/video. Higher capture resolutions require more work; local HiDPI is not Chromium zoom or GPU enablement. Inspect `docker stats --no-stream` before changing limits. |
 | Pages load slowly with many tabs open | While the MCP engine is attached, Chromium treats every tab as visible, so background tabs keep running their timers and animations at full rate; Chromium's background throttling does not apply. Close tabs that are not needed. See [browser tuning](BROWSER_TUNING.md). |
+| Log shows `Compact MCP attach attempt … timed out` or `open pages have not answered yet` | The MCP engine's first attach after a start. A tab that is busy, shows a dialog, crashed or was discarded no longer holds it; it joins when it answers, and the viewer can be used to dismiss the dialog or close the tab. Timed-out attempts mean the browser itself did not answer; after three (97 s) the container restarts. The counts in the line are target types, never addresses. See [first attach](BROWSER_TUNING.md#first-attach). |
 | Browser unhealthy or repeatedly starting | Run doctor, then inspect `docker compose logs --tail=100 browserpane` privately. Check memory pressure, disk space, writable UID10000 volumes and host support for the strict Chromium sandbox. |
 | GPU mode is slow and the log says `BPANE_GPU_FALLBACK` | The GPU device stopped completing jobs and the browser runs in software rendering until the host is rebooted (`gpuFallback` in doctor, `gpu-fallback=` in `/healthz`). `BPANE_GPU_STALL_FALLBACK=0` in the GPU layer's environment switches this off. See [stalled device](GPU_LIVE_TEST.md#stalled-gpu-device). |
 | GPU mode logs `BPANE_GPU_START_BACKOFF` | A GPU-configured start did not become ready and the container waits, 10 seconds up to five minutes, before it is restarted. Read the lines before it; check the device mapping, its groups and the display container. |

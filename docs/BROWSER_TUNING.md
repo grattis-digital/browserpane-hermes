@@ -32,19 +32,9 @@ Absolute numbers below are local and are not Pi predictions.
 | 1 | While the compact MCP engine is attached, Chromium treats every tab as visible. Playwright enables focus emulation for every page it attaches to, and Chromium implements that by counting the tab as being captured (`IncrementCapturerCount(..., stay_hidden=false)` in `content/browser/devtools/protocol/emulation_handler.cc`). Background tabs therefore keep full-rate timers and animation frames whatever the throttling flags say. | Three background tabs with a 20 Hz timer: `visibilityState` changed to `visible` about five seconds after they opened and the timer ran 20 times a second. With the engine replaced by an idle process the tabs stayed hidden; with the two upstream flags also removed the timer ran once a second. Three animated background tabs cost 44–55 ms of CPU per second with the engine against 11–14 without (two runs each). | Reported to the MCP owners; not changed here (see below). |
 | 2 | Video in the default CPU pipeline is expensive beyond decoding: the renderer converts every decoded frame and the software compositor draws it. | See [video](#video-in-the-cpu-pipeline). | Documented; the cheap alternatives are compared there. |
 | 3 | The GPU mode's slow first show in the render pilot comes from an empty profile: the pilot gives every run a fresh in-memory profile, so Chromium's GPU program cache starts empty. A restarted product browser keeps that cache in its profile. What no cache keeps is the V3D back-end compile, because Mesa's own disk cache is disabled. | See [GPU mode first show](#gpu-mode-first-show). | Pi comparison listed. |
-| 4 | A restarted browser restores all tabs at once, and Playwright's first attach waits for every page; the compact engine allowed 10 seconds and then ended the container, which restored the same tabs again. | Attach with seven restored synthetic tabs: 0.60–0.66 s on one core, 3.6 s at a quarter of one core; 18–42 ms with a fresh profile. | Budget raised to 60 seconds. |
+| 4 | Playwright's first attach returns only after every open page has answered its set-up commands, with no limit per page. A restored tab whose renderer cannot answer holds it: a script that never yields, a synchronous request, an open dialog, a crashed or a discarded tab. The compact engine then ended the container, and the next start restored the same tabs. | A restored session of four ordinary tabs and one busy tab on one core: `Timeout 60000ms exceeded` on two consecutive starts, the message the Pi showed; the same with a dialog or a discarded tab. One fresh tab of each kind: five kinds held the attach. Restoring 24 ordinary tabs on half a core took 12.7 s and did not. | The page wait is bounded and the engine retries in the running browser; see [first attach](#first-attach). |
 | 5 | The image's system font cache was stale for one font directory, so every new container rescanned it at its first font lookup. | First `fc-list` in a new container: 45 ms before, 4 ms after. | Fixed in the image. |
 | 6 | Upstream's start script sleeps a fixed 2.6 s before launching Chromium (display, window manager, audio) and 5 s after it. | Container start to Chromium 2.78–2.89 s; Chromium to DevTools 0.17–0.24 s; container start to healthy 8.29–8.49 s (n=4). | Upstream-patch candidate (readiness polling); not changed here. |
-
-On one Pi 4 with a restored multi-tab session in GPU mode, the attach did
-not finish within the 60 seconds on two consecutive starts and did on the
-third. With the earlier 10 seconds it had failed once and succeeded on the
-next start on two occasions. The attach there does not merely run slowly;
-something keeps it waiting until Chromium is started again, and the longer
-budget lengthened that outage from about one minute to about three. What
-it waits for is open: the next step is to log the number and kind of
-targets (no addresses) when an attach times out, and to retry the attach
-inside the running container before ending it.
 
 The engine needs page visibility for its own work: Playwright's actionability
 checks wait for animation frames, which a hidden tab does not produce. A change
@@ -169,6 +159,100 @@ compiler's front-end result only; Mesa recompiles the V3D back end for every
 new GPU process unless its own disk cache is enabled. On a Pi that compile runs
 on the A72, so the share it takes there is a hardware question.
 
+## First attach
+
+On one Pi 4 with a restored multi-tab session in GPU mode (load average about
+10), `browserType.connectOverCDP: Timeout 60000ms exceeded` ended the container
+on two consecutive starts and the third start attached; with the earlier 10
+seconds it had failed once and then succeeded, twice. The call log ended at
+`<ws connected>`.
+
+What the attach waits for after that line, in the pinned Playwright:
+`CRBrowser.connect` (`lib/server/chromium/crBrowser.js`) sends
+`Browser.getVersion`, `Target.setAutoAttach` and `Browser.setDownloadBehavior`,
+which the browser process answers, and then waits in
+`_waitForAllPagesToBeInitialized()` for every page target. Each page's
+`FrameSession._initialize` (`crPage.js`) needs its renderer to answer
+`Page.enable`, `Page.getFrameTree`, `Runtime.enable`, `Network.enable`, focus
+emulation and about a dozen more commands. Nothing limits that wait except the
+call's timeout. Service workers, extension pages and frames do not take part.
+
+Which pages hold it, one fresh tab of each kind opened beside the running
+engine, then a second attach allowed 15 seconds:
+
+| Tab | Holds the attach |
+| --- | --- |
+| A script that runs for two minutes | yes |
+| A synchronous request that is never answered | yes |
+| `alert()` at load | yes |
+| A crashed renderer | yes |
+| A tab discarded by a test extension | yes |
+| 2 MB of script and 8 s of work | no (finished first) |
+| A navigation that never commits | no |
+| An ordinary page with a cross-site frame | no |
+
+In each case that held, the page's renderer had answered none of the
+commands. Restored sessions on the unchanged image failed as on the Pi: four
+ordinary tabs and one busy tab, restarted with one core, logged
+`Timeout 60000ms exceeded` on both starts, and a dialog or a discarded tab in
+place of the busy one did the same on the one start tried. 24 ordinary restored tabs on half a core
+attached in 11.7 and 12.7 seconds. Which tab held the Pi's attach is not known.
+A Pi restoring real sites under load has many chances of a page that does not
+answer for a minute. A fresh Chromium restores and loads its tabs anew, which
+is why a later start can attach.
+
+What changed:
+
+- `scripts/playwright-patch/attach.ts` limits the page wait to half of the
+  attach's timeout. A page that has not answered stays attached; Playwright
+  reports it through the context's `page` event when it does, as it does for a
+  new tab, and the engine adopts it then. An action running at that moment
+  stops with `new_tab`. Without a timeout the upstream wait is unchanged.
+- `server/compact/attach.ts` makes up to three attempts of 30 seconds in the
+  running Chromium, 2 and 5 seconds apart, and exits after the third, 97
+  seconds at most. The exit ends the container and its restart policy starts a
+  fresh browser. The page wait takes at most 15 seconds of an attempt, more
+  than any local attach of answering pages needed; the rest is for the
+  browser-level steps. An attempt therefore times out only when the browser
+  process itself does not answer, which a short wait may cure and a fresh start
+  does. The 97 seconds also end before the health check can report the
+  container unhealthy (a 90-second start period, then three failed checks 30
+  seconds apart).
+
+Log lines in `docker compose logs browserpane`, with counts only, never a URL,
+title or identifier:
+
+- `Compact MCP attach attempt 1 of 3 timed out after 30.0 s at ws connected; DevTools lists iframe:web=2 page:blank=1 page:web=5 service_worker:internal=1.`
+  after each failed attempt. The step is the last one in Playwright's call log:
+  `ws preparing` (reading `/json/version`), `ws connecting`, or `ws connected`,
+  after which only the browser's and the pages' set-up commands remain. The
+  types come from `/json/list`; the classes are `web` (http or https), `blank`
+  and `internal` (any other scheme). `nothing (list unavailable)` means that
+  DevTools did not answer its HTTP list within 2 seconds either. A failure
+  other than a timeout is named by its class, as in `failed (Error)`, without
+  its message.
+- `Compact MCP attached; 1 of 6 open pages have not answered yet and join when they do.`
+  when the attach finished without some pages. The list cannot tell which.
+- `Compact MCP could not attach to Chromium in 3 attempts; ending for a fresh browser start.`
+  before the container ends.
+
+With the change, locally: each kind that held now attached after half the
+timeout, without the stuck page, and the busy tab joined the engine when its
+script ended (116 seconds after the attach) and then answered like the other
+page. The restored sessions above attached on every start and logged the
+pending line; a parallel attach with the same timeout took 0.6–15.4 seconds.
+A browser process frozen (SIGSTOP) as the engine started: frozen for 40
+seconds, the first attempt timed out and the second attached; frozen for 130
+seconds, all three timed out and the container ended with status 1.
+
+While the engine is not attached, `/healthz` answers 503 `starting`, because
+it requires the MCP port, so `docker compose up` holds the ingress and Hermes
+until the attach. The gateway and the viewer start before the engine and do
+not depend on it; after a restart by the restart policy the viewer can connect
+while the engine attaches, and a dialog can be dismissed or a stuck tab closed
+there. Late joining was checked for a busy tab only; a dialog, crashed or
+discarded tab was checked only for not holding the attach.
+
 ## Comparisons that need a Raspberry Pi
 
 Run each pair on the same image with a fresh, labelled, disposable profile and
@@ -214,3 +298,8 @@ Keep `--disable-setuid-sandbox` in that value; it is the product's setting.
     720p30, and in the decode image the same clips as H.264 through the hardware
     decoder, with h264ify's 60 fps block off and on.
 11. `grep -cw aes /proc/cpuinfo` should print 0 on a Pi 4 (no AES instructions).
+12. First attach: on a disposable profile in GPU mode, open eight synthetic
+    tabs and one whose script never yields, stop the container gracefully and
+    start it again; record the time from the start to `Compact MCP v1 ready` and
+    the [attach lines](#first-attach) before it. The same lines after an ordinary
+    restart of the real session are evidence too; they name no page.

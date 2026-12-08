@@ -16,6 +16,25 @@
   and an emulated-link benchmark only; not run on hardware. Rebuild the
   display image. `scripts/link-bench.sh` gains a `wan80` profile without loss.
 
+## Unreleased — compact MCP first attach
+
+Rebuild the browser image; the GPU and decode images derive from it.
+
+- Playwright's first attach waited for every open page to answer, without a
+  limit per page. A restored tab that is busy, blocked by a synchronous
+  request, showing a dialog, crashed or discarded held it until the container
+  ended, and the next start restored the same tabs. Locally a restored busy
+  tab gave the Pi's `Timeout 60000ms exceeded` on two consecutive starts.
+- The hash-pinned Playwright extension now limits that wait to half of each
+  attempt; such a page joins the engine when it answers. The engine makes up
+  to three attempts of 30 seconds in the running browser, 2 and 5 seconds
+  apart, and ends the container only after the third (97 seconds at most),
+  replacing the single 60-second attach.
+- After a failed attempt the engine logs the targets DevTools lists as counts
+  by type and URL class, and after an attach that left pages behind how many
+  have not answered; neither line names a page. See "First attach" in
+  `docs/BROWSER_TUNING.md`.
+
 ## Unreleased — first hardware comparison of the performance hunt
 
 No runtime change; `scripts/render-pilot` gains `tileCodec` and `tileGroup`.
