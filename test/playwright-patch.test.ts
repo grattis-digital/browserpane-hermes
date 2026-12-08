@@ -4,12 +4,13 @@ import { readFile, mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PlaywrightSnapshotPatch as Patch } from '../scripts/playwright-patch/apply.ts';
+import { AttachPagesPatch } from '../scripts/playwright-patch/attach.ts';
 import { SnapshotProtocolPatch } from '../scripts/playwright-patch/protocol.ts';
 import type { SnapshotPatchChange } from '../scripts/playwright-patch/protocol.ts';
 
 test('installed snapshot extension exactly reverses to every pinned dependency hash', async () => {
   const result = await Patch.run(process.cwd(), true);
-  assert.equal(result.patchedFiles, 0); assert.equal(result.verifiedFiles, 4);
+  assert.equal(result.patchedFiles, 0); assert.equal(result.verifiedFiles, 6);
 });
 
 test('patch anchors reject missing/duplicate/drifted source, and reverse exactly', () => {
@@ -38,7 +39,8 @@ test('unqualified versions fail before touching files; image and npm install inc
 
 test('qualified dependency copies survive revert/apply/check and drift causes no partial rewrite', async () => {
   const root = await mkdtemp(join(tmpdir(), 'bpane-patch-roundtrip-'));
-  const files = ['package.json', ...SnapshotProtocolPatch.files().map(file => file.path), 'lib/generated/injectedScriptSource.js'];
+  const files = ['package.json', ...SnapshotProtocolPatch.files().map(file => file.path), 'lib/generated/injectedScriptSource.js',
+    ...AttachPagesPatch.files().map(file => file.path)];
   const target = join(root, 'node_modules/playwright-core');
   try {
     for (const file of files) {
@@ -46,7 +48,7 @@ test('qualified dependency copies survive revert/apply/check and drift causes no
       await mkdir(join(path, '..'), { recursive: true });
       await writeFile(path, await readFile(join('node_modules/playwright-core', file)));
     }
-    assert.equal((await Patch.run(root, false, true)).patchedFiles, 4);
+    assert.equal((await Patch.run(root, false, true)).patchedFiles, 6);
     await assert.rejects(Patch.run(root, true), /patch missing/);
     const first = join(target, 'lib/client/page.js'), last = join(target, 'lib/generated/injectedScriptSource.js');
     const firstBefore = await readFile(first, 'utf8'), lastBefore = await readFile(last, 'utf8');
@@ -54,8 +56,8 @@ test('qualified dependency copies survive revert/apply/check and drift causes no
     await assert.rejects(Patch.run(root));
     assert.equal(await readFile(first, 'utf8'), firstBefore);
     await writeFile(last, lastBefore);
-    assert.equal((await Patch.run(root)).patchedFiles, 4);
+    assert.equal((await Patch.run(root)).patchedFiles, 6);
     assert.equal((await Patch.run(root)).patchedFiles, 0);
-    assert.equal((await Patch.run(root, true)).verifiedFiles, 4);
+    assert.equal((await Patch.run(root, true)).verifiedFiles, 6);
   } finally { await rm(root, { recursive: true }); }
 });
