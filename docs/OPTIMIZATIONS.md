@@ -218,7 +218,7 @@ was lower with the newer build in all twelve phase pairs, by 1.6–6.4 ms
 acknowledgement was therefore not what limited the Pi's update rate; a slow
 viewer device was not measured.
 
-## Viewer link under delay and loss (patches 0045–0046)
+## Viewer link under delay and loss (patches 0045, 0046, 0052)
 
 The real complaint is a remote viewer: tens of milliseconds of delay, limited
 bandwidth, some loss. Nothing had measured that. `scripts/link-bench.sh` (see
@@ -366,6 +366,111 @@ wired LAN includes. The transport-only acknowledgement in this benchmark took
 viewer and the device, not the link; that is an inference, not a measurement.
 On hardware, compare the same page with each setting off and on, over the
 remote path, and record the round trip, loss and bandwidth of that path.
+
+**Hardware trial (0046 settings).** On one Raspberry Pi 4 in GPU mode, the
+urgent stream, `bbr` and tile groups were switched on together for the user's
+remote sessions. In a session that had started normally, with the viewer in
+Chrome, the picture froze and input appeared to have no effect a few seconds
+after the viewer joined. The connection stayed open; the viewer did not
+reconnect until the container was restarted about 80 s later. The capture
+worker had its first batches acknowledged within about 3 s, then no more, and
+parked itself (`GPU tail: ACK timeout; parked until refresh`) 8.5 s after the
+viewer joined. At `warn` the gateway logged only the per-connection notice that
+the viewer uses the legacy protocol. Recreating the container to switch the
+settings off also clears any stuck state, so recovery afterwards does not show
+that the settings caused it.
+
+**The urgent stream in a real browser.** Headless Chromium 146 (Playwright)
+against the real gateway binary, built as of `0046` and with `0052`, with the
+deployment's gateway arguments (`static_single`, `RUST_LOG=warn`) and a
+synthetic host that sends a one-tile batch every 50 ms and a pointer move every
+20 ms. A test page, not the bundled viewer, asked for the urgent stream, read
+the main stream, sent a pointer move every 100 ms and, for 20 s per case:
+
+| Urgent stream in the page | `0046` gateway | `0052` gateway |
+| --- | --- | --- |
+| Read (control) | Tiles and pointer throughout | The same |
+| Reader cancelled at 3 s | Connection closed 13 ms later; `warn`: `browser read error: not connected` | Pointer frames move to the main stream, tiles continue; `warn`: `urgent stream given up … reason="a write failed"` |
+| Taken, dropped, `gc()` every second | No effect in 20 s: Chromium neither read nor stopped it | The same |
+| Taken, never read, 10-byte pointer moves | No effect in 20 s | The same |
+| As above plus a 32 KiB pointer shape every 50 ms | At 13.8 s `bounded egress lane full; closing viewer…`, connection closed | At 13.9 s `urgent stream given up … fell a full queue behind`, then the main stream |
+| Incoming streams never taken, bulky shapes | As the previous row | As the previous row |
+
+In no case did tiles stop while the connection stayed open, and every case in
+which the urgent stream ended a `0046` viewer's output also logged at `warn`
+and closed the connection. With the deployment's log level the trial's log
+rules these out; the urgent stream ending the viewer's output does not explain
+it.
+
+The bundled viewer library of each build, against the gateway of the same
+build, through a UDP relay that added 15 or 40 ms each way and 0, 2 or 5 %
+loss: the urgent stream reached the page 4 to 9 ms after the viewer counted
+itself connected on loopback, 38 ms at 15 ms each way, 83 to 85 ms at 40 ms
+each way and 216 ms in one of six runs with 5 % loss, and the viewer's first
+read of it followed within 1 ms every time. The viewer marks itself connected
+before it takes incoming streams, so a stream that arrives earlier waits in the
+browser's queue and `isConnected()` is not false when it is read; a unit test
+covers a stream that arrives before the connection is ready.
+
+**A mechanism that matches.** The same viewer runs with a frame header that no
+gateway sends (a length above the frame-size limit) spliced into the main
+stream at 3 s, standing for any exception while handling a frame. With the
+`0046` viewer the tile count stopped at 3 s and stayed there for the remaining
+17 s, pointer frames kept arriving on the urgent stream, the host kept
+receiving input, the connection stayed open and the gateway logged nothing; the
+only trace was the console line `[bpane] stream read error: Error: frame
+payload too large`. That viewer stopped reading its main stream after a read
+error, a frame it could not parse or a frame handler that threw, without
+cancelling the stream or reconnecting. In GPU mode it then also stops
+acknowledging, so the worker parks five seconds later: a frozen picture, input
+whose effect never shows, an open connection and a silent gateway, as in the
+trial. This predates `0046` and does not depend on the three settings. What
+threw in the trial is not known; the viewer's console holds that line. With
+`0052` the viewer disconnected with `stream read failed` at once, and the
+bundled app reconnects on any disconnect; if the cause recurs it reconnects
+repeatedly rather than freezing. The same header in the urgent stream stopped
+only the pointer with `0046`; with `0052` the viewer cancelled that stream, the
+gateway logged `urgent stream given up` and the pointer continued on the main
+stream.
+
+Other failure handling fixed in `0052`: the urgent stream's writer no longer
+ends the viewer's output when the stream fails, is stopped, reset, dropped or
+left unread, or cannot be opened; it logs one warning with the reason, resets
+the stream, and that viewer's cursor and audio frames take the main stream.
+
+**BBR, from reading quinn-proto 0.11.15.** Its window never falls below four
+packets, loss probes bypass the window and pacing, and its round-trip probing
+always ends, so it does not stop sending for good. It can overshoot: start-up
+growth has no effective limit (a comparison of a gain with a byte count is
+always true), the bandwidth maximum never expires, and losses, persistent
+congestion and ECN marks do not reduce the window. On a path with little
+buffer that means losses and retransmission timeouts, so a slow picture, not
+dead input. Acknowledgements are never held by the window; flow-control credit
+for the viewer's input waits behind it only while data is queued, and input
+frames are far below the 1.25 MB stream window, so it does not stop the
+gateway reading input.
+
+The netem benchmark after `0052`, urgent stream on, one run per cell, median
+(p90). Pointer latency during a page: `wan30-loss` 20 ms (48) with `cubic` and
+50 ms (65) with `bbr`, `wan80-loss` 124 ms (129) and 133 ms (197), in line with
+the table above. Pages 5 s apart, six per cell: `wan30` 489 and 487 ms and
+`wan30-loss` 2,320 and 535 ms for `cubic` and `bbr`: `bbr` as for pages back to
+back and `cubic` no slower, so neither stalled after the idle gap. On loopback
+12 and 22 ms, against 7 and 8 ms back to back, a small cost after idle, larger
+for `bbr`. Small pages limited by the application (ten batches of 40 tiles and
+60 kB, two unacknowledged, 3 s apart, eight per cell): `wan30` about 219 ms
+with both, `wan30-loss` 346 ms (444) and 278 ms (324). No stall in any cell. The benchmark's viewer is a Rust client,
+not a browser.
+
+A hardware run should first repeat the trial's settings with the `0052` build
+in GPU mode with Chrome, keeping the viewer's console (`[bpane] stream read
+error`, and disconnects with `stream read failed`), the gateway's warnings
+(`urgent stream given up`, `bounded egress lane full`, `client lagged`) and the
+capture worker's log (acknowledgement timeouts, parking). A reconnect where the
+trial froze points to the viewer, and its console line names what threw. Then
+compare each setting alone and all off, on the same remote path: whether input
+reaches a page that echoes key and pointer events, and whether the picture
+keeps updating.
 
 ## Historical Raspberry Pi evidence
 

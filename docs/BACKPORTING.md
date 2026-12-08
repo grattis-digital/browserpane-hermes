@@ -78,9 +78,9 @@ listener. With `0046` the urgent stream's writer ran in the same `select!` as
 the viewer's dispatch and main lane, so when it ended (the stream could not be
 written, because the viewer stopped, reset or dropped it, or the connection
 broke) the viewer's whole egress ended, the session task closed the
-connection and the viewer reconnected, with nothing logged at `warn`; an
-urgent queue left full by a viewer that did not read the stream closed the
-connection the same way. Now the writer never ends egress: on any of these,
+connection and the viewer reconnected, logged at `warn` only as the ingress's
+`browser read error: not connected`; an urgent queue left full by a viewer
+that did not read the stream closed the connection the same way. Now the writer never ends egress: on any of these,
 or if the stream cannot be opened within a second, it logs one warning with
 the reason, resets the stream and stops, and `EgressLanes::urgent` sends that
 frame and every later cursor or audio frame on the main lane. A full urgent
@@ -93,8 +93,9 @@ waits for it. In the viewer, `SessionStreamReaderRuntime.readStream` returns
 (after a read error, a frame it cannot parse or a handler that throws, or
 because the session disconnected), so that the gateway gets STOP_SENDING
 instead of writing into a stream nobody reads; `BpaneSession` tears down and
-reconnects when its main stream fails, where it used to stay connected without
-a picture, and a failed urgent stream leaves the session as it is. Either
+reconnects when its main stream fails, where it used to stay connected with a
+frozen picture and, in GPU mode, without acknowledgements, and a failed urgent
+stream leaves the session as it is. Either
 half works without the other: against a gateway without it, a cancelled urgent
 stream ends the connection as before and the viewer reconnects. Backport
 `egress_urgent_tests.rs` (a real loopback QUIC connection to a synthetic host:

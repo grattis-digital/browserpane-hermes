@@ -72,6 +72,32 @@ Rebuild the browser image; the GPU and decode images derive from it.
 - `scripts/render-pilot`: `tileGroup` also takes `"all"` (`zstd-all`).
   `scripts/tile-codec-lab` gains `groups` and `group-cost.ts`.
 
+## Unreleased — urgent stream failure handling
+
+A trial on one Raspberry Pi with `BPANE_GATEWAY_QUIC_URGENT_STREAM=1`,
+`BPANE_GATEWAY_QUIC_CONGESTION=bbr` and `BPANE_TILE_GROUP=zstd` together, in
+GPU mode, ended a few seconds after a remote connect with a frozen picture and
+input that appeared to have no effect, while the connection stayed open; the
+settings were switched off again. Tests in headless Chromium against the real
+gateway ruled out the urgent stream ending the viewer's output, and reproduced
+the symptoms with the viewer's main-stream reader stopping after an exception,
+which predates these settings. What threw in the trial is not known. Rebuild
+the browser image (gateway and viewer).
+
+- Gateway: an urgent stream that cannot be opened, is stopped, reset or
+  dropped by the viewer, fails to write or is left unread no longer ends the
+  viewer's connection. It logs one warning, `urgent stream given up; cursor
+  and audio continue on the main stream`, and that viewer's cursor and audio
+  frames take the main stream (patch `0052`).
+- Viewer: a main stream that can no longer be read (a read error, a frame it
+  cannot parse or a frame handler that throws) makes it reconnect instead of
+  staying connected with a frozen picture and, in GPU mode, without
+  acknowledgements; a stream it stops reading is cancelled (patch `0052`).
+- Docs: `docs/CONFIGURATION.md` and `docs/OPTIMIZATIONS.md` describe the
+  failure handling, the browser tests, what is known about the library's BBR
+  with new benchmark cells, and what a hardware run should record before
+  these settings are used again.
+
 ## Unreleased — first hardware comparison of the performance hunt
 
 No runtime change; `scripts/render-pilot` gains `tileCodec` and `tileGroup`.

@@ -309,7 +309,7 @@ results so far; see "Viewer link under delay and loss" in
 
 | Variable | Values | Default | Effect |
 | --- | --- | --- | --- |
-| `BPANE_GATEWAY_QUIC_CONGESTION` | `cubic`, `bbr`, `new-reno` | `cubic` | Congestion controller for what the gateway sends. `bbr` is the transport library's experimental BBR: it does not halve its rate on each lost packet, which the benchmark shows matters on a lossy path. |
+| `BPANE_GATEWAY_QUIC_CONGESTION` | `cubic`, `bbr`, `new-reno` | `cubic` | Congestion controller for what the gateway sends. `bbr` is the transport library's BBR, which the library itself marks experimental: it does not halve its rate on each lost packet, which the benchmark shows matters on a lossy path, but it also never shrinks its window on loss, so on a path with little buffer it can send bursts faster than the path takes them. It governs only what the gateway sends; input from the viewer is not held by it. |
 | `BPANE_GATEWAY_QUIC_INITIAL_WINDOW` | 2400 to 4194304 bytes | the controller's (12000 for `cubic`/`new-reno`, 240000 for `bbr`) | How much the gateway may send before the first acknowledgements, which shapes the first page after a connect or reconnect on a long round trip. An invalid value stops the gateway at start. |
 | `BPANE_GATEWAY_QUIC_URGENT_STREAM` | `1`/`0` (also `true`/`false`, `on`/`off`) | `0` | Cursor and audio frames go on a second stream that QUIC sends before queued tile bytes, so they no longer wait behind a page's tiles or a lost tile packet. Only viewers that ask for it get one (the bundled viewer from patch `0046` on); others are unaffected. |
 
@@ -317,8 +317,38 @@ The urgent stream changes ordering only between the pointer/audio frames and
 everything else; each keeps its own order. On a loss at the very start of a
 connection, a pointer shape sent on the urgent stream can arrive before the
 older shape the gateway replays to a joining viewer on the main stream, which
-then shows until the pointer shape next changes. If the stream cannot be
-opened within a second, that viewer keeps everything on the main stream.
+then shows until the pointer shape next changes.
+
+If the urgent stream cannot be opened within a second, or fails later (the
+viewer stops, resets or drops it, a write to it fails, or the viewer leaves 256
+of its frames unsent because it does not read the stream), the gateway logs one
+warning, `urgent stream given up; cursor and audio continue on the main
+stream`, with the reason, resets that stream and sends the viewer's cursor and
+audio frames on the main stream for the rest of the connection. Frames still
+queued for the urgent stream at that moment are dropped; the rest of the
+viewer's output is unaffected. Before patch `0052` any of these ended that
+viewer's whole connection, logged at `warn` only as `browser read error: not
+connected` (or `bounded egress lane full` for the unread stream), and the
+viewer reconnected. The viewer cancels a stream it stops reading, so the
+gateway learns of it at once.
+
+The viewer also reconnects, from patch `0052`, when it can no longer read its
+main stream: a read error, a frame it cannot parse or a frame handler that
+throws. Before, it logged `[bpane] stream read error` to the browser console
+and stopped reading while staying connected: the picture froze and, in GPU
+mode, acknowledgements stopped, with nothing logged by the gateway. This is
+independent of the settings above.
+
+All three settings were switched on together for a trial on one Raspberry Pi
+in GPU mode with tile groups; a few seconds after a remote connect the picture
+froze and input appeared to have no effect while the connection stayed open,
+and they were switched off again. Tests in Chromium ruled out the urgent
+stream ending the viewer's output as the cause and reproduced the symptoms
+with the viewer's main-stream reader stopping, which `0052` turns into a
+reconnect; what made it stop in the trial is not known (see "Viewer link under
+delay and loss" in [OPTIMIZATIONS.md](OPTIMIZATIONS.md)). Turn the settings on
+one at a time, and check the gateway's warnings and the viewer's console,
+before relying on them.
 
 ## Tile encoding
 
