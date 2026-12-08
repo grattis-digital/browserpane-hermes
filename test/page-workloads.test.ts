@@ -54,7 +54,8 @@ test('one run generates the pictures, loads the page five times from the same se
   context.mock.method(console, 'log', () => {}); // The controller prints one progress line per sample.
   const pilot = new FakePilot(), report = await PageWorkloads.run(pilot.page, pilot.rpc, pilot.owner);
   assert.deepEqual(pilot.keys, ['p', 'o', 'x', 'o', 'x', 'o', 'x', 'o', 'x', 'o', 'x', 'i']);
-  assert.deepEqual({ ...report.content, checksum: '' }, { phase: 'ready', pictures: 36, width: 640, height: 480, bytes: 36 * 512, checksum: '', generateMs: 0 });
+  assert.deepEqual({ ...report.content, checksum: '' }, { phase: 'ready', pictures: 36, width: 640, height: 480, bytes: 36 * 512, checksum: '', generateMs: 0,
+    slowestPictureMs: 0, idle: { windowMs: 0, callbacks: 0, timeouts: 0, longestGapMs: 0 } });
   // Every load waits for the same three viewer pixels, for as long as a load may take.
   assert.equal(pilot.armed.length, 5);
   for (const request of pilot.armed) {

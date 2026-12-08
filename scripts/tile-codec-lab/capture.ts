@@ -43,7 +43,8 @@ async function pilot(page: Page, kind: 'article' | 'gallery'): Promise<void> {
   await page.evaluate(async (which: 'article' | 'gallery') => {
     const kit = window.__renderPilot?.pageKit;
     if (!kit) throw new Error('page content was not installed');
-    const record: PageContentRecord = { phase: 'generating', pictures: 0, width: 0, height: 0, bytes: 0, checksum: '', generateMs: 0 };
+    const record: PageContentRecord = { phase: 'generating', pictures: 0, width: 0, height: 0, bytes: 0, checksum: '', generateMs: 0,
+      slowestPictureMs: 0, idle: { windowMs: 0, callbacks: 0, timeouts: 0, longestGapMs: 0 } };
     await kit.generate(record);
     const block = which === 'article' ? kit.article() : kit.gallery();
     document.body.append(block.node);

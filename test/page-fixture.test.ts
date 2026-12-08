@@ -6,7 +6,8 @@ import { PageFixture } from '../scripts/render-pilot/page-fixture.ts';
 import { PageSummary } from '../scripts/render-pilot/page-summary.ts';
 import { FakeRemotePage, type FakeElement } from './helpers/page-fake.ts';
 
-const IDLE = { phase: 'idle', pictures: 0, width: 0, height: 0, bytes: 0, checksum: '', generateMs: 0 };
+const NO_IDLE = { windowMs: 0, callbacks: 0, timeouts: 0, longestGapMs: 0 };
+const IDLE = { phase: 'idle', pictures: 0, width: 0, height: 0, bytes: 0, checksum: '', generateMs: 0, slowestPictureMs: 0, idle: NO_IDLE };
 
 test('the page fixture installs once, after its content, only on the owned page, and publishes nothing before its first key', async () => {
   const page = new FakeRemotePage();
@@ -38,7 +39,7 @@ test('only trusted, focused keys count, nothing starts before the pictures exist
   assert.equal(page.page.rejectedInputs, 7);
   while (page.state.page?.active) await page.settle();
   const content = page.page.content;
-  assert.deepEqual({ ...content, checksum: '', bytes: 0 }, { phase: 'ready', pictures: 36, width: 640, height: 480, bytes: 0, checksum: '', generateMs: 0 });
+  assert.deepEqual({ ...content, checksum: '', bytes: 0 }, { ...IDLE, phase: 'ready', pictures: 36, width: 640, height: 480 });
   assert.equal(content.bytes, 36 * 512); assert.match(content.checksum, /^[0-9a-f]{8}$/);
   assert.equal(page.encoded.length, 36); assert.equal(page.observers.size, 1); assert.equal(page.timers.size, 0);
   assert.equal(page.urls.size, 0); // A picture gets its object URLs when a workload shows it.
@@ -46,6 +47,19 @@ test('only trusted, focused keys count, nothing starts before the pictures exist
   await page.key('p'); // The pictures are generated once.
   assert.equal(page.page.rejectedInputs, 8); assert.equal(page.encoded.length, 36);
   assert.equal(page.body.children.length, 0);
+});
+
+test('before the pictures, the still page is asked for idle callbacks for two seconds; the generation time excludes that', async () => {
+  for (const [stepMs, didTimeout, expected] of [[1000, true, { windowMs: 2000, callbacks: 2, timeouts: 2, longestGapMs: 1000 }],
+    [40, false, { windowMs: 2000, callbacks: 50, timeouts: 0, longestGapMs: 40 }]] as const) {
+    const page = new FakeRemotePage().install(), timeouts: number[] = [];
+    page.idleCallback = (run, options) => { timeouts.push(options.timeout); page.time += stepMs; run({ didTimeout }); return 0; };
+    await page.prepared();
+    assert.deepEqual(page.page.content.idle, expected); assert.deepEqual(new Set(timeouts), new Set([1000]));
+    assert.deepEqual([page.page.content.phase, page.page.content.pictures, page.page.content.generateMs], ['ready', 36, 0]);
+  }
+  const without = await new FakeRemotePage().install().prepared(); // No idle callbacks in this browser: nothing is measured.
+  assert.deepEqual(without.page.content.idle, NO_IDLE);
 });
 
 test('the pictures come from fixed seeds: two pages generate the same bytes, and each picture differs from the others', async () => {

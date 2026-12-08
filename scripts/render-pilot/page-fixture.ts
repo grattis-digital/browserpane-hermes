@@ -25,7 +25,8 @@ export class PageFixture {
     kit.driven = true;
     const LOAD_LIMIT = 5, QUIET_MS = 700, INTERVAL_LIMIT = 512, PREPARE_DEADLINE_MS = 60000, LOAD_DEADLINE_MS = 30000, IMAGES_DEADLINE_MS = 30000;
     const page: PageState = { active: null, rejectedInputs: 0, runs: [], loads: [],
-      content: { phase: 'idle', pictures: 0, width: 0, height: 0, bytes: 0, checksum: '', generateMs: 0 } };
+      content: { phase: 'idle', pictures: 0, width: 0, height: 0, bytes: 0, checksum: '', generateMs: 0, slowestPictureMs: 0,
+        idle: { windowMs: 0, callbacks: 0, timeouts: 0, longestGapMs: 0 } } };
     // Where the browser's presentation times go, by `elementtiming` name. Empty unless a workload is waiting for one.
     const sinks = new Map<unknown, (at: number) => void>();
     let observer: PerformanceObserver | undefined, dismiss: (() => void) | undefined;

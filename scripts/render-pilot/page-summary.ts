@@ -35,7 +35,9 @@ export class PageSummary {
     assert(readable(page) && readable(page.content), PageSummary.MISSING);
     const content = page.content;
     assert(PageSummary.PHASES.includes(content.phase) && count(content.pictures) && count(content.width) && count(content.height) && count(content.bytes)
-      && typeof content.checksum === 'string' && duration(content.generateMs), 'Malformed page content record');
+      && typeof content.checksum === 'string' && duration(content.generateMs) && duration(content.slowestPictureMs)
+      && readable(content.idle) && [content.idle.windowMs, content.idle.callbacks, content.idle.timeouts, content.idle.longestGapMs].every(count),
+      'Malformed page content record');
     return content as PageContentRecord; // Every field PageContentRecord names was checked above.
   }
 

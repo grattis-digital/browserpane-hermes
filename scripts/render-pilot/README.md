@@ -366,6 +366,15 @@ every measured interval. `content.checksum` is a hash of the encoded bytes:
 two runs with the same browser build must report the same value, in either
 mode, or they did not show the same pictures.
 
+Before the first picture the page asks for idle callbacks for two seconds
+while nothing on it changes, each with a one-second timeout (`content.idle`,
+not part of `generateMs`). `callbacks` with `timeouts` at zero means the
+renderer granted idle time; a few callbacks that all timed out, with
+`longestGapMs` near a second, means it granted none. `toBlob` encodes in the
+same kind of idle task, so `content.slowestPictureMs` near a second or more
+is the same sign on the pictures themselves. See "Idle work under pacing" in
+[the GPU live test](../../docs/GPU_LIVE_TEST.md).
+
 **`load`** is measured like the default phases: `latencyMs` runs from the key
 press in the viewer to the frame in which the marker and two flat squares of
 the layout (near its top right and at its bottom left) are readable in the

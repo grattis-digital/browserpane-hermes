@@ -46,6 +46,8 @@ export class FakeRemotePage {
   body = new FakeElement(this, 'body'); root = new FakeElement(this, 'html');
   state: { token: string; heavy: { active: string | null }; page?: PageState; pageKit?: object } = { token: randomUUID(), heavy: { active: null } };
   sandbox: Record<string, unknown>;
+  // Absent, as in a browser without idle callbacks, unless a test supplies one.
+  idleCallback: ((run: (deadline: { didTimeout: boolean }) => void, options: { timeout: number }) => number) | undefined = undefined;
   constructor() {
     const page = this, target = (scope: Scope) => ({
       addEventListener: (name: string, listener: Listener) => { this.listeners[scope].set(name, (this.listeners[scope].get(name) ?? new Set()).add(listener)); },
@@ -64,6 +66,7 @@ export class FakeRemotePage {
         observe(): void { page.observers.add(this); } disconnect(): void { page.observers.delete(this); } } };
     Object.defineProperty(this.sandbox, 'scrollY', { get: () => this.scrollY });
     Object.defineProperty(this.sandbox, 'innerHeight', { get: () => this.innerHeight });
+    Object.defineProperty(this.sandbox, 'requestIdleCallback', { get: () => this.idleCallback });
   }
   evaluate(install: unknown, token: string = this.state.token): unknown { return runInNewContext(`(${install})({ token: ${JSON.stringify(token)} })`, this.sandbox); }
   install(): this { this.evaluate(PageContent.install); this.evaluate(PageFixture.install); return this; }

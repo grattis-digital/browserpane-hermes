@@ -413,8 +413,10 @@ generate the 36 pictures, fresh profile each, 1920×1080:
 
 Step 3 is still open; `vsync` at 60 Hz is the case to trace, since it
 reproduced twice. A page that waits on `requestIdleCallback` would be
-affected in the same way as `toBlob`, which makes this worth a direct probe
-of idle callbacks per second in the pilot.
+affected in the same way as `toBlob`. The pilot's page workload therefore
+records two seconds of idle callbacks on the still page before the pictures
+(`content.idle`) and the slowest picture (`content.slowestPictureMs`); these
+are not yet measured on the device.
 
 ## Keeping the GPU awake between inputs
 

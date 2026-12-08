@@ -1,5 +1,7 @@
 export type PageContentRecord = { phase: 'idle' | 'generating' | 'ready' | 'released' | 'error'; pictures: number; width: number; height: number;
-  bytes: number; checksum: string; generateMs: number };
+  bytes: number; checksum: string; generateMs: number; slowestPictureMs: number; idle: IdleProbe };
+// Idle callbacks of the still page before the pictures: a starved renderer shows only callbacks that timed out.
+export type IdleProbe = { windowMs: number; callbacks: number; timeouts: number; longestGapMs: number };
 // release() gives back the object URLs of a block's pictures, once its node is removed.
 export type GalleryBlock = { readonly node: HTMLElement; readonly images: readonly HTMLImageElement[]; readonly columns: number; readonly tracked: number; release(): void };
 export type ArticleBlock = { readonly node: HTMLElement; readonly images: readonly HTMLImageElement[]; complete(): void; release(): void };
@@ -17,6 +19,7 @@ export class PageContent {
     const state = window.__renderPilot;
     if (state?.token !== token || state.pageKit) throw new Error('Unowned/occupied page content');
     const WIDTH = 640, HEIGHT = 480, GALLERY = 24, ARTICLE = 12, ROWS = 48, BYTE_LIMIT = 16 * 1048576;
+    const IDLE_WINDOW_MS = 2000, IDLE_TIMEOUT_MS = 1000;
     const VOCABULARY = ['harbour', 'morning', 'council', 'weather', 'market', 'bridge', 'garden', 'signal', 'festival', 'ferry', 'library',
       'orchard', 'report', 'quarter', 'northern', 'quiet', 'record', 'season', 'window', 'street', 'and', 'the', 'of', 'after', 'near', 'with'];
     const blobs: Blob[] = [];
@@ -63,8 +66,26 @@ export class PageContent {
         }
       }
     };
+    // Two seconds of idle callbacks while nothing on the page changes, each asked for with a one-second timeout: a browser
+    // that grants idle time answers many times, one that does not answers once a second with didTimeout. Skipped where the
+    // browser has no idle callbacks; the picture encoding below waits on the same kind of idle task.
+    const probeIdle = (record: PageContentRecord): Promise<void> => new Promise(resolve => {
+      if (typeof requestIdleCallback !== 'function') { resolve(); return; }
+      const started = performance.now(), probe = record.idle;
+      let last = started;
+      const turn = (deadline: IdleDeadline): void => {
+        const now = performance.now();
+        probe.callbacks++; probe.timeouts += deadline.didTimeout ? 1 : 0;
+        probe.longestGapMs = Math.max(probe.longestGapMs, Math.round(now - last)); probe.windowMs = Math.round(now - started);
+        last = now;
+        if (now - started >= IDLE_WINDOW_MS || record.phase !== 'generating') resolve();
+        else requestIdleCallback(turn, { timeout: IDLE_TIMEOUT_MS });
+      };
+      requestIdleCallback(turn, { timeout: IDLE_TIMEOUT_MS });
+    });
     // One picture per turn of the event loop. The record's phase is the caller's stop signal.
     const generate = async (record: PageContentRecord): Promise<void> => {
+      await probeIdle(record);
       const started = performance.now(), canvas = document.createElement('canvas');
       canvas.width = WIDTH; canvas.height = HEIGHT;
       const context = canvas.getContext('2d', { willReadFrequently: true }); // Stays in main memory in both rendering modes.
@@ -73,6 +94,7 @@ export class PageContent {
       let hash = 2166136261;
       for (let seed = 0; seed < GALLERY + ARTICLE; seed++) {
         if (record.phase !== 'generating') throw new Error('Picture generation stopped');
+        const began = performance.now();
         paint(seed, frame.data); context.putImageData(frame, 0, 0);
         const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob(encoded => encoded ? resolve(encoded) : reject(new Error('No JPEG')), 'image/jpeg', .82));
         const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -80,7 +102,7 @@ export class PageContent {
         record.bytes += bytes.length;
         if (record.bytes > BYTE_LIMIT) throw new Error('Picture payload bound');
         blobs.push(blob); // A locally generated image; nothing is fetched.
-        record.pictures = blobs.length;
+        record.pictures = blobs.length; record.slowestPictureMs = Math.max(record.slowestPictureMs, Math.round(performance.now() - began));
       }
       record.width = WIDTH; record.height = HEIGHT; record.checksum = hash.toString(16).padStart(8, '0');
       record.generateMs = Math.round(performance.now() - started);

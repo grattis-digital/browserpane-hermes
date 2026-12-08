@@ -51,7 +51,8 @@ for (const viewport of [{ width: 1280, height: 633 }, { width: 1920, height: 993
     assert.equal('page' in start, false);
     await page.keyboard.press(KEYS.load); // Nothing may start before the pictures exist.
     assert.deepEqual((await inspect()).page, { active: null, rejectedInputs: 1, runs: [], loads: [],
-      content: { phase: 'idle', pictures: 0, width: 0, height: 0, bytes: 0, checksum: '', generateMs: 0 } });
+      content: { phase: 'idle', pictures: 0, width: 0, height: 0, bytes: 0, checksum: '', generateMs: 0, slowestPictureMs: 0,
+        idle: { windowMs: 0, callbacks: 0, timeouts: 0, longestGapMs: 0 } } });
     const reset = () => page.evaluate(() => { (window as unknown as { __renderPilot: { page: { rejectedInputs: number } } }).__renderPilot.page.rejectedInputs = 0; });
     await reset();
 

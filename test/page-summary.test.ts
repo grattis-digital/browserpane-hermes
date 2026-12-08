@@ -4,7 +4,8 @@ import { PageSummary, type LoadRepeat } from '../scripts/render-pilot/page-summa
 import type { GalleryRecord, LoadRun } from '../scripts/render-pilot/page-fixture.ts';
 import { ViewerPipelineMetrics, type ViewerPipelineSnapshot } from '../scripts/viewer-pipeline-metrics.ts';
 
-const content = (extra: object = {}) => ({ phase: 'ready', pictures: 36, width: 640, height: 480, bytes: 2200000, checksum: '24700f43', generateMs: 600, ...extra });
+const content = (extra: object = {}) => ({ phase: 'ready', pictures: 36, width: 640, height: 480, bytes: 2200000, checksum: '24700f43', generateMs: 600, slowestPictureMs: 40,
+  idle: { windowMs: 2000, callbacks: 50, timeouts: 0, longestGapMs: 40 }, ...extra });
 const gallery = (extra: object = {}): GalleryRecord => ({ columns: 3, elements: 144, tracked: 6, builtMs: 3, decodedMs: 300, paintedMs: 340, presentedMs: 330, presentedImages: 6, ...extra });
 const images = (extra: object = {}) => ({ name: 'images', phase: 'done', end: 'completed', gallery: gallery(), ...extra });
 const load = (index = 0, extra: object = {}): LoadRun => ({ index, phase: 'done', end: 'dismissed', builtMs: 4, decodedMs: 200, markerMs: 240, presentedMs: 260, shownMs: 700,
@@ -24,7 +25,8 @@ test('the content record is read strictly, and only finished, complete pictures 
   for (const extra of [{ pictures: 35 }, { bytes: 0 }, { checksum: '' }, { checksum: '24700F43' }]) {
     assert.throws(() => PageSummary.prepared(state({ content: content(extra) })), /Incomplete page content record/, JSON.stringify(extra));
   }
-  for (const extra of [{ phase: 'done' }, { pictures: '36' }, { width: -1 }, { bytes: 1.5 }, { checksum: 7 }, { generateMs: null }]) {
+  for (const extra of [{ phase: 'done' }, { pictures: '36' }, { width: -1 }, { bytes: 1.5 }, { checksum: 7 }, { generateMs: null }, { slowestPictureMs: -1 },
+    { idle: null }, { idle: { windowMs: 2000, callbacks: 2, timeouts: 2 } }, { idle: { windowMs: 2000, callbacks: 1.5, timeouts: 0, longestGapMs: 0 } }]) {
     assert.throws(() => PageSummary.content(state({ content: content(extra) })), /Malformed page content record/, JSON.stringify(extra));
   }
   // A device that still runs the earlier fixture files answers without a record: the message says what to copy.
