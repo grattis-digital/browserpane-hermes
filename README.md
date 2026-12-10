@@ -468,6 +468,9 @@ alive; see [recovery behavior and qualification](docs/OOM_RECOVERY.md). This doe
 not prevent memory exhaustion or replay interrupted agent actions. Compact MCP
 serializes individual calls; [whole-research-job admission](docs/MCP_WORKLOAD_ADMISSION_PLAN.md)
 is a separate planned safeguard, not an active feature.
+Optional [idle suspend](docs/IDLE_SUSPEND.md) (`BPANE_IDLE_SUSPEND_AFTER_S`) lets
+Chromium rest, frozen and using no CPU, while no viewer is connected and the
+agent makes no tool calls. The next viewer or tool call wakes it.
 
 The pipelines are tailored to this bundle: patch replay, wrapper/client/native
 regressions, Compose and exposure checks, real container smoke tests, MCP and

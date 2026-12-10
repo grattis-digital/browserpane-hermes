@@ -495,6 +495,28 @@ compare each setting alone and all off, on the same remote path: whether input
 reaches a page that echoes key and pointer events, and whether the picture
 keeps updating.
 
+## Idle browser rest (opt-in, no patch)
+
+`BPANE_IDLE_SUSPEND_AFTER_S` freezes Chromium's process tree when no viewer is
+connected and no MCP tool call has run for that many seconds. The next tool call
+or viewer connection resumes it. Only the wrapper changes; no upstream code does.
+
+In one local synthetic run, a busy page with no viewer used about 16–33 % of one
+core. With the tree frozen, the container used about 0.5–2 %. A tool call
+resumed it in a few milliseconds. The run used an Apple Silicon Mac, arm64
+Docker and CPU rendering.
+
+With an idle `about:blank` page, resting saves nothing: the controller's
+presence polls cost slightly more than the idle browser does.
+
+Freezing was chosen over stopping and restarting Chromium, which loses in-page
+state and took about 2 s to the first answered call. It was also chosen over
+Chromium's page-lifecycle freezing, which did not reduce CPU on the visible tab.
+
+These figures are not Raspberry Pi or GPU-mode measurements. The design, the
+guarded health and GPU watchers, the trade-offs and the Pi checklist are in
+[IDLE_SUSPEND.md](IDLE_SUSPEND.md).
+
 ## Historical Raspberry Pi evidence
 
 These are development measurements from the precursor implementation, not a

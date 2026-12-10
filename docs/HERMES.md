@@ -120,6 +120,18 @@ mcp_servers:
       exclude: [browser_close, browser_install]
 ```
 
+With the optional [idle suspend](IDLE_SUSPEND.md) (`BPANE_IDLE_SUSPEND_AFTER_S`),
+the shared browser rests while nobody uses it.
+
+- **The first tool call after a rest takes longer.** It wakes the browser first.
+  The browser log records how long that took (`BPANE_BROWSER_RESUMED reason=tool resumeMs=…`).
+- **Discovery does not wake it.** `initialize`, `tools/list` and pings leave it
+  resting, so connecting and reconnecting stay cheap.
+- **The wait is bounded.** The controller's wait is capped at 30 s, well inside
+  `timeout: 120`.
+- **Pages paused while the browser rested.** After a long rest, observe again
+  before acting.
+
 The literal MCP server key `browserpane` is also its toolset name. Current Hermes
 tool names are prefixed `mcp__browserpane__`; the exclusion list uses the original
 unprefixed names. Native Hermes browser tools are disabled. Parallel tool calls

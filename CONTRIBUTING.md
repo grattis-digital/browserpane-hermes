@@ -100,6 +100,7 @@ npm run test:runtime
 node scripts/test-runtime.ts browserpane-hermes:test playwright
 npm run test:mcp
 node scripts/test-viewer.ts browserpane-hermes:test
+node scripts/check-idle-suspend.ts browserpane-hermes:test
 docker build --tag browserpane-hermes-agent:test ./hermes
 python3 hermes/check-container.py --image browserpane-hermes-agent:test
 node scripts/test-compose.ts browserpane-hermes:test browserpane-hermes-agent:test
@@ -163,6 +164,20 @@ do not replay gestures, force page scrolling, or replace the movement/pixel
 assertions. Their recorded wait times are diagnostics, not a latency benchmark.
 Both scroll and display child oracles run even if one fails; any failure still
 fails the overall job and retains its original cause.
+
+`check-idle-suspend.ts` owns a separate tmpfs-only container named
+`browserpane-idle-suspend-check`, or the name given as its second argument. It
+publishes fixed loopback ports 38090/TCP and 34433/UDP and refuses an existing
+container of that name. With a 10-second `BPANE_IDLE_SUSPEND_AFTER_S` it checks:
+
+- rest, with the container's CPU use before and during it;
+- health while resting;
+- that discovery does not wake the browser;
+- each wake path: a tool call, concurrent calls with a bootstrap, the real
+  viewer page, and a viewer that reuses its ticket;
+- a stop while the browser rests.
+
+It prints one JSON report and removes the container after checking its labels.
 
 The Hermes integration uses a labelled no-WAN fixture network, real gateway and
 deterministic fake MCP service. It verifies discovery/tool exclusions and

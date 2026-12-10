@@ -197,6 +197,26 @@ can trigger repeated recovery. No MCP mutation is automatically replayed.
 | Gateway admin HTTP | Loopback TCP8932 | None |
 | Chromium CDP | Loopback TCP9222 | None |
 | Legacy CDP proxy | Disabled | None |
+| Idle-suspend controller (opt-in) | Unix socket `/tmp/bpane/idle-suspend.sock`, in the UID10000 mode-0700 runtime directory | None |
+
+The idle-suspend controller exists only when `BPANE_IDLE_SUSPEND_AFTER_S` is
+above 0. It runs as UID10000, like Chromium, and needs no capability to signal
+Chromium.
+
+- **What it signals.** It sends `SIGSTOP`/`SIGCONT` only to the process named in
+  the browser wrapper's PID file, after checking that the process is Chromium,
+  and to that process's descendants. It never signals a process group.
+- **Presence.** It reads the gateway admin token that the viewer server already
+  uses, and calls the read-only session list and status on loopback 8932.
+- **Its socket.** The socket accepts one fixed request line of at most 64 bytes
+  per connection, within 5 s, from at most 64 connections. There are three
+  requests: hold, wake and status. There is no request that freezes the
+  browser. Any process of the browser user can therefore keep the browser awake
+  or wake it, and nothing more.
+- **Sandboxed renderers** cannot reach the socket.
+
+Freezing is an availability and resource control, not isolation. A frozen page
+keeps its memory and its open connections.
 
 The MCP Host allowlist accepts the Compose service name and loopback health/test
 clients, not arbitrary host headers. It is not bearer authentication. Docker

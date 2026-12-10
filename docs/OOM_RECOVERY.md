@@ -42,6 +42,12 @@ and the killed renderer's in-memory state are not recoverable promises. Recovery
 does not replay an MCP request; clients must reconnect and observe fresh state.
 Repeated memory-heavy workloads can still cause repeated restarts.
 
+With the optional [idle suspend](IDLE_SUSPEND.md), the watchdog keeps sampling
+while the browser rests. A frozen browser allocates nothing. If the kernel kills
+a frozen process, the counter still changes, and the same recovery follows. The
+shutdown resumes the frozen processes before it asks Chromium to close its
+profile.
+
 The explicit, finite local fault-injection check is:
 
 ```sh

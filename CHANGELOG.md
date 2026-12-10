@@ -9,6 +9,28 @@ No runtime change. One user, one remote path, one Raspberry Pi 4.
   second; without `bbr` it was back at about 0.2 s. `bbr` is not recommended
   for interactive use until measured otherwise; see `docs/OPTIMIZATIONS.md`.
 
+## Unreleased — the browser can rest while nobody uses it
+
+- Opt-in `BPANE_IDLE_SUSPEND_AFTER_S` (unset or 0: no change; 10 to 86400 s).
+  Chromium rests after that long with no connected viewer and no MCP tool call.
+  Its process tree is frozen with `SIGSTOP` and uses no CPU.
+- What wakes it: an MCP tool call, a viewer's bootstrap, or a viewer the gateway
+  reports as connected. Downloads and the MCP engine's attach hold it awake.
+  `initialize`, `tools/list` and pings do not wake it.
+- Logging: one `BPANE_BROWSER_SUSPENDED` line per rest, and one
+  `BPANE_BROWSER_RESUMED reason=… resumeMs=…` line per wake.
+- Health while resting: the Docker health check and `/healthz` stay green, and
+  `/healthz` adds ` browser=resting`. The GPU watcher does not count a resting
+  browser as lost. A container stop resumes the browser before it closes its
+  profile.
+- Local synthetic run (Apple Silicon Mac, arm64 Docker, CPU rendering): a busy
+  page with no viewer went from about 16–33 % of one core to about 0.5–2 %.
+  Tool calls resumed it in a few milliseconds. With an idle page it saves
+  nothing: its own presence polls cost about a quarter of a percent.
+- Not yet measured on a Raspberry Pi or in GPU mode. The checklist is in
+  `docs/IDLE_SUSPEND.md`, and `scripts/check-idle-suspend.ts` repeats the local
+  run.
+
 ## Unreleased — second hardware comparison
 
 No runtime change. One Raspberry Pi 4, wired LAN, single runs.
