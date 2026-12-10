@@ -471,8 +471,22 @@ workload, one run). The viewer's console held only the lines of the pilot's
 own disconnect. What made the trial's viewer stop reading is therefore still
 unknown; the remote path and real pages are what that run did not have.
 
-A further hardware run should repeat the trial's settings with the `0052` build
-in GPU mode with Chrome, keeping the viewer's console (`[bpane] stream read
+The trial was then repeated with the `0052` build for the same user, on the
+same remote path, with Chrome: no freeze, no acknowledgement timeout and no
+gateway warning with the three settings together, but the user judged the
+session worse than before. The capture worker's per-minute figures agreed:
+with the three settings the slowest acknowledgement of a busy minute was 0.9
+to 1.1 s, where it had been 0.13 to 0.23 s without them, at an unchanged
+mean. With `bbr` taken out and the urgent stream and tile groups left on, the
+few busy minutes recorded afterwards were at 0.11 to 0.23 s again. That is
+one path, a handful of minutes and no controlled comparison, so it names
+`bbr` as the suspect and does not prove it; second-long pauses would fit a
+controller that paces bursts of screen updates by a rate it estimated while
+the stream was idle. Until a measurement on a real path shows otherwise,
+`bbr` is not a setting to recommend for interactive use here.
+
+A further hardware run should compare the settings one at a time on such a
+path, in GPU mode with Chrome, keeping the viewer's console (`[bpane] stream read
 error`, and disconnects with `stream read failed`), the gateway's warnings
 (`urgent stream given up`, `bounded egress lane full`, `client lagged`) and the
 capture worker's log (acknowledgement timeouts, parking). A reconnect where the

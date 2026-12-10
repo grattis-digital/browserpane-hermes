@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — remote trial of the link settings
+
+No runtime change. One user, one remote path, one Raspberry Pi 4.
+
+- With the urgent stream, `bbr` and tile groups together the session did not
+  freeze, but the slowest acknowledgement per busy minute rose to about one
+  second; without `bbr` it was back at about 0.2 s. `bbr` is not recommended
+  for interactive use until measured otherwise; see `docs/OPTIMIZATIONS.md`.
+
 ## Unreleased — second hardware comparison
 
 No runtime change. One Raspberry Pi 4, wired LAN, single runs.
