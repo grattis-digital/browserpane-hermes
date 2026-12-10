@@ -155,6 +155,19 @@ The display check covers local density, fixed sizes, ownership, odd geometry and
 keyboard input. Reports/screenshots contain synthetic fixtures and go into ignored
 `test-results/`. Neither script may target a production browser or shared profile.
 
+The harness starts its container with `BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS=1` and
+then runs `check-hidden-viewer.ts` (`npm run test:hidden -- <container>`, by
+default the harness's container). It launches its own headless Chrome over raw
+CDP, because Playwright keeps its pages visible, hides the viewer behind a second
+tab for `BPH_HIDDEN_SECONDS` (40 by default) with Chrome's once-a-minute timer
+throttling starting after 10 s, and checks that the viewer stays on its one
+connection, that nothing times out in the container's log, the presence answers,
+that a hidden viewer gets no picture with the pause (and keeps getting it
+without), and that the picture and a click are current soon after showing. It
+accepts only a running container labelled `browserpane.test=pipeline` with
+`BPANE_PIPELINE_TEST=1`, no mounts and loopback-only ports, opens one token-marked
+fixture tab in it and closes only that tab.
+
 Scroll setup requires one genuine viewer click witnessed by the owned page, with
 content focus and no scroll displacement. Each wheel sequence then waits for its
 matching host Ping/Pong acknowledgement before the existing settled-pixel checks.

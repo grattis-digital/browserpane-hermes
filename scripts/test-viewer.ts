@@ -25,7 +25,9 @@ try {
   // The launcher refuses an existing name and uses no mounts, only tmpfs.
   const result = spawnSync('bash', ['scripts/start-pipeline-probe.sh'], { cwd: root, stdio: 'inherit',
     env: { ...process.env, BPANE_PIPELINE_IMAGE: image, BPANE_PIPELINE_NAME: name,
-      BPANE_PIPELINE_RUN_ID: token, BPANE_PIPELINE_VIEWER: '1' } });
+      BPANE_PIPELINE_RUN_ID: token, BPANE_PIPELINE_VIEWER: '1',
+      // Visible viewers are unaffected; the hidden-viewer check needs it on.
+      BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS: '1' } });
   // Read identity even after failed readiness so cleanup is exact, not by name.
   const state: ViewerContainer = JSON.parse(execute(['inspect', name]))[0];
   assert.equal(state.Config.Labels?.['browserpane.test'], 'pipeline');
@@ -35,7 +37,7 @@ try {
   id = state.Id;
   if (result.error) throw result.error;
   assert.equal(result.status, 0, 'Disposable viewer failed startup');
-  ViewerOracleRunner.run(['check-scroll-integrity.ts', 'check-display-controls.ts'],
+  ViewerOracleRunner.run(['check-scroll-integrity.ts', 'check-display-controls.ts', 'check-hidden-viewer.ts'],
     script => spawnSync(process.execPath, [`scripts/${script}`], { cwd: root, stdio: 'inherit' }));
 } catch (error) {
   failed = true;
