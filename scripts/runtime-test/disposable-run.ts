@@ -25,13 +25,19 @@ export class DisposableRun {
   declare createdNetwork: boolean;
   /** Unset until startBrowser(). Docker rejects an undefined argument, so an earlier use fails closed. */
   declare browserId: string | undefined;
+  /** Further settings for the browser container, as plain NAME=value pairs. */
+  declare readonly settings: readonly string[];
 
-  constructor(root: string, image: string, mcpMode = 'compact') {
+  constructor(root: string, image: string, mcpMode = 'compact',
+    { name = 'bpane-runtime', settings = [] }: { readonly name?: string; readonly settings?: readonly string[] } = {}) {
     assert(['compact', 'playwright'].includes(mcpMode), 'Unknown MCP test mode');
+    assert.match(name, /^[a-z0-9][a-z0-9-]{0,40}$/, 'Resource names start with a plain prefix');
+    for (const setting of settings) assert.match(setting, /^BPANE_[A-Z0-9_]+=[A-Za-z0-9_.-]*$/, 'Only plain BPANE_ settings');
     this.mcpMode = mcpMode;
+    this.settings = settings;
     this.root = root;
     this.token = randomUUID();
-    this.prefix = `bpane-runtime-${this.token}`;
+    this.prefix = `${name}-${this.token}`;
     this.image = this.docker(['image', 'inspect', image, '--format', '{{.Id}}']).trim();
     assert.match(this.image, /^sha256:[a-f0-9]{64}$/);
     this.network = `${this.prefix}-net`;
@@ -90,7 +96,8 @@ export class DisposableRun {
       '-e', `BPANE_MCP_MODE=${this.mcpMode}`,
       '-e', `BPANE_URL=http://fixture:9130/${this.token}#startup`, '-e', 'BPANE_DEVICE_SCALE=1',
       '-e', 'BPANE_CHROMIUM_SANDBOX_MODE=strict', '-e', 'BPANE_CHROMIUM_EXTRA_FLAGS=--disable-setuid-sandbox',
-      '-e', 'BPANE_CHROMIUM_DEBUG_ADDRESS=127.0.0.1', '-e', 'RUST_LOG=warn', this.image]);
+      '-e', 'BPANE_CHROMIUM_DEBUG_ADDRESS=127.0.0.1', '-e', 'RUST_LOG=warn',
+      ...this.settings.flatMap(setting => ['-e', setting]), this.image]);
     await this.ready();
   }
   assertBrowser(): void {
