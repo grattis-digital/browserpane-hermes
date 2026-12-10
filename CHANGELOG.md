@@ -49,6 +49,34 @@ No runtime change. One user, one remote path, one Raspberry Pi 4.
   with `throttle`, the tool calls in one of them, and each process's idle CPU.
 - Viewer note: the foreground tab now reports focus only when it really has
   it, and the host's page hints use that; see `docs/BROWSER_TUNING.md`.
+## Unreleased — video regions follow the visible tab
+
+- Host (patch 0057): the video hint probe follows the tab the window shows
+  whenever it is visible, with or without keyboard focus. After an automation
+  client re-attached, that tab could report no focus while background tabs
+  still reported it; the probe then switched between them at every poll and
+  published no hint, so no video was encoded. Reproduced and fixed in a local
+  synthetic run (CPU mode); not yet run on hardware. Target scans stop at the
+  active tab instead of probing every tab. No setting.
+- Host (patch 0057): in GPU mode the video hints name the frame size the
+  capture worker last reported instead of the session's start-up size or the
+  last requested size; the worker silently refused hints of another size.
+  Unit-tested; not reproduced, no local GPU worker. No setting.
+- `BPANE_VIDEO_STATS=1` (browser and display services, default `0`): one line
+  a minute and one per session of what the hint probe, the host's hint path and
+  the worker's region gate did, counts only. `docs/GPU_LIVE_TEST.md` explains
+  how to read them in order.
+- `BPANE_CDP_HINT_HOLD_MS` (browser service, default `0`, at most `3000`): a
+  lab setting that keeps the front tab's last video region while its page is
+  too busy to answer the probe. In a local run with a page busy for 1.2 s at a
+  time it cut viewer overlay clears from 25 to 3 in a minute; off by default
+  because a region that moves meanwhile stays where it was.
+- Viewer (patch 0058): `getVideoDropStats()` counts NAL units reassembled,
+  abandoned and repeated, and why each dropped video frame was dropped.
+- Render pilot: opt-in `videoWorkload` plays a synthetic canvas-stream video
+  for 30 seconds and reports what the page and the viewer counted, without a
+  verdict.
+- Rebuild the browser and display images.
 
 ## Unreleased — second hardware comparison
 

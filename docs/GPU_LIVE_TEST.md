@@ -919,12 +919,18 @@ hints too. Use a viewer with H.264 WebCodecs support in a secure context (HTTPS,
 or localhost); the browser chooses its local decoder implementation.
 
 The existing CDP observer selects one visible playing HTML video in the shared
-browser; it does not open another tab. Two fresh stable hints promote a region.
+browser; it does not open another tab. It follows the DevTools-active tab, the
+one the window shows, whenever that tab is visible, with or without input focus
+(patch 0057; see [where video frames are lost](#where-video-frames-are-lost)).
+Two fresh stable hints promote a region.
 Hidden, moved, paused or removed hints revoke it immediately. A failed CDP probe
 gets one bounded retry with a new request ID before reconnecting; GPU hint age
 is capped at 1200 ms, covering the two 450 ms attempts plus scheduling jitter.
 Re-reading the same observation never renews that age. This distinguishes a
-briefly busy renderer from an explicit region exit. Canvas/WebGL animations
+briefly busy renderer from an explicit region exit. A hint names the frame
+size the capture worker last reported, so the worker, which uses a hint only
+for frames of the size it names, no longer depends on a resolution request in
+the same session. Canvas/WebGL animations
 remain lossless tiles. Crops use even pixel edges for 4:2:0, independent of the
 64-pixel tile grid; uncovered edge pixels remain lossless.
 
@@ -1062,6 +1068,177 @@ This checks actual WebCodecs decode, crop dimensions, decoded colour tolerance,
 unchanged pixels outside the video rectangle and lossless exit repair. Component
 hardware and local viewer passes are not a full deployed-browser performance or
 soak test; keep those evidence categories separate.
+
+### Where video frames are lost
+
+A session can carry tiles normally and still end with `videoFrames=0` in its
+`GPU tail stopped:` line and `frames=0 discarded=0 bytes=0` with all spans zero
+in `GPU video independent:`. That pair means the video worker never encoded a
+frame: an encode that was tried counts a frame, a discard or logs
+`GPU video: hardware encoder failed`. So the region was never authorized, and
+the loss is before the encoder, in the chain below.
+
+**The chain and its counters.** `BPANE_VIDEO_STATS=1` (browser and display
+services, default `0`) adds the lines named here; they hold counts and sizes
+only, no URL, title or page content.
+
+1. Page. A playing `<video>` of at least 140×100 CSS pixels in the main
+   document of the tab the window shows.
+2. Probe (host, `cdp_video.rs`). Every 80 ms it evaluates a small script in the
+   followed target. A reply missing its 450 ms deadline is retried once; when the
+   retry misses too, the hint is withdrawn and the target reconnected after
+   800 ms. Line `video hint probe:` once a minute: `polls`, hints published
+   with a region (`video`) and without (`other`), `retries`, `failures` (both
+   attempts missed), `held` (see below), target scans (`rescans`) and the
+   targets they connected to (`probed`), `switches` of the followed target,
+   and `staleGaps`/`maxGapMs`: gaps between two answered video hints, with no
+   answer without video between them, longer than the 1200 ms the GPU tail
+   allows. A held repeat does not end such a gap: `held` says how many were
+   bridged.
+3. Hint commands (host, `gpu_tail.rs`). Ten times a second the latest hint
+   becomes a command: visible, not ambiguous, a video region, younger than
+   1200 ms, at least 64×64 inside the frame, seen in two fresh hints. Line
+   `GPU video hints:` once a minute and once at the end (`closing=true`):
+   `ticks` and how many commands carried a region (`sent`) or why not
+   (`hidden`, `ambiguous`, `noVideo`, `stale`, `small`, `unstable`), the frame
+   `size` the commands named and where it came from (`sizeFrom=worker` once the
+   worker reported a grid, `request` before), and the encoded `accessUnits`
+   and `bytes` the worker wrote.
+4. Gate (worker tile thread, `native/vulkan-lease/src/live/video.rs`). A
+   capture uses the region only when video is enabled, the encoder has not
+   failed for it, the hint is younger than 700 ms, the hint names the captured
+   frame's size and the region fits. The encoder is authorized when the viewer
+   acknowledges a packet that carries the region. Line `GPU video gate:` once a
+   minute and at the end: hint commands with (`hints`) and without (`cleared`)
+   a region, captures that used a wanted region (`used`) or refused it
+   (`disabled`, `failed`, `stale`, `size`, `bounds`), `authorized`; at the end
+   also `encoderOpens`, `encoderFailures`, `frames` and `discarded`.
+5. Encoder (worker video thread). At most 30 frames a second: lease, NV12
+   conversion, hardware encode, write. The existing `GPU video independent:`
+   line counts frames, discards and the time of each step.
+6. Gateway. Video deltas leave as datagrams on their own lane and keyframes on
+   the reliable stream. A full lane closes the viewer for a reconnect; a
+   datagram the connection does not take is not counted here.
+7. Viewer. `getSessionStats().video`: `datagrams`, `datagramBytes`,
+   `decodedFrames` (chunks given to the decoder) and `droppedFrames`.
+   `getVideoDropStats()` (patch 0058): NAL units reassembled (`completed`),
+   abandoned with fragments missing (`incomplete`) or received twice
+   (`duplicates`), and dropped deltas by reason: `beforeKeyframe`, `late`,
+   `lost` (behind a missing one), `backlog` (a decoder with a full queue
+   retired), and `decodeErrors`. `getVideoPresentationStats()`:
+   `decodedOutputs`, `textureCommits`, `supersededFrames`, `rejectedFrames`,
+   `overlayClears`. The render pilot's opt-in `videoWorkload` reports these
+   over a fixed window (see `scripts/render-pilot/README.md`).
+
+**Ways to end with no video frame, most likely first.** Ranked against a
+session that sent tiles, logged no encoder failure and a few
+`video hint probe delayed` warnings, with the compact engine re-attached shortly
+before.
+
+1. *The probe followed the wrong tab.* The engine's focus emulation makes every
+   tab it attached report itself visible and focused. Chromium keeps one
+   emulation flag per page, and any DevTools client that had set it clears it
+   when it leaves, such as an engine connection that ends after its successor
+   attached. A tab whose flag was cleared reports focus only when it really
+   has it, and the tab in the window does not while the address bar or other
+   browser UI has the keyboard. Before patch 0057 the probe then picked a
+   background tab that reported focus, marked the hint ambiguous, saw that it
+   was not the active tab, reconnected, picked the background tab again, and
+   so on at every poll: no hint was ever published, and every cycle connected
+   to and probed every tab. Reproduced locally (below). Now the visible active
+   tab is followed with or without focus and the scan stops at it; input
+   injection still requires focus.
+2. *The hint named the wrong frame size.* The host starts each session at the
+   size of its arguments (1280×720) and learned another only from a viewer
+   resolution request in that session, and only as requested, not as applied.
+   The worker uses a hint only for frames of the size it names and refused
+   every other one silently. A session with a 1920×1080 display and no request,
+   or a request the display could not apply, never encoded. Now the commands
+   name the size of the worker's last grid. Tested, not reproduced: no local
+   GPU worker. On hardware without the fix this shows as `size=` refusals.
+3. *A busy page lost its region.* A main thread busy for longer than both
+   probe attempts (about 900 ms) withdraws the hint; the backoff and reconnect
+   make a gap of about two seconds, longer than the 1200 ms the GPU tail
+   allows, and the region needs two fresh hints and an acknowledgement before
+   the encoder starts again, with a new keyframe. Reproduced locally (below).
+   `BPANE_CDP_HINT_HOLD_MS` (browser, default `0`) repeats the active tab's
+   last video hint for that long after its last answer instead; off by
+   default because a region can move while the page cannot answer.
+4. *Every poll scanned every tab.* While the followed tab reported no focus,
+   each poll connected to and probed every tab, one 450 ms deadline each,
+   before publishing. With many tabs and busy ones that delays each hint past
+   the GPU tail's freshness. Now the active tab is never rescanned for focus.
+5. *The video is not in the main document.* The probe reads
+   `document.querySelectorAll('video')` of the top document; a player inside a
+   cross-origin iframe or a closed shadow root is not seen (`noVideo`). Not
+   changed; see the design notes below.
+6. *Scrolling.* With `BPANE_CDP_PAUSE_VIDEOS_ON_SCROLL=true` (the bundle's
+   value) a scroll pauses page videos and withdraws the region for 900 ms; by
+   design.
+7. *The encoder failed* (`encoderFailures`, the failure line) or *no packet
+   with the region was acknowledged* (`used` without `authorized`). Neither
+   matches the session above.
+
+`BPANE_CDP_MIN_VIDEO_WIDTH`, `_HEIGHT` and `_AREA_RATIO` apply to the CPU tile
+loop only; in GPU mode the probe's 140×100 CSS pixels and the 64×64 command
+floor decide. `BPANE_VIDEO_CLICK_ARM_MS` in `runtime/host-runtime.env` changes
+nothing: no component of this bundle acts on it.
+
+**Local evidence (synthetic, Docker on a developer laptop, CPU mode).** No
+V3D, worker or hardware encoder exists there, so these runs exercise the probe
+and the CPU video path, not the GPU tail; frame rates are those of libx264 at
+the capture rate and say nothing about a Pi. Pages: a generated 1280×720 test
+video at 960×540, busy and static tabs, the compact engine attached.
+
+| Run | Image | Result |
+| --- | --- | --- |
+| Video tab in front, second CDP client attached and left, address bar focused | before 0057 | 540 selections of a background tab and 535 switches in 20 s; viewer video stopped 5 s in (157 frames in 22 s) |
+| Same | with 0057 | 5 selections, all of the active tab; viewer 1376 frames in 26 s; probe line `rescans=7 probed=7 staleGaps=0 maxGapMs=313` |
+| Video tab with 700 ms main-thread bursts | before 0057 | 15 `video hint probe delayed` warnings in 30 s; viewer video continuous, longest gap between commits 34 ms |
+| Video tab with 1200 ms bursts, one minute | with 0057 | `retries=17 failures=17 rescans=18 staleGaps=17 maxGapMs=2007`; 25 overlay clears, 2143 frames in 66 s |
+| Same, `BPANE_CDP_HINT_HOLD_MS=1500` | with 0057 | `failures=22 held=22 rescans=1 staleGaps=21 maxGapMs=1279`; 3 overlay clears, 3814 frames in 66 s |
+| Canvas-stream video (the pilot's fixture) | with 0057 and 0058 | region found; 687 frames in 14 s; drops `beforeKeyframe=1`, nothing else |
+
+**Hardware measurement plan.** On the Pi, with the paired images rebuilt from
+this source:
+
+1. Set `BPANE_VIDEO_STATS=1` in `.env` and recreate the browser and display
+   services; keep every other setting as it was. Keep `BPANE_CDP_HINT_HOLD_MS`
+   at `0` for the first run.
+2. Reproduce the failing case: the compact engine attached, the usual tabs,
+   one video playing in the front tab for at least three minutes; then once
+   more after clicking the address bar.
+3. Read, per minute: `video hint probe:` (`video` against `polls`,
+   `failures`, `staleGaps`, `probed` per `rescans`), `GPU video hints:`
+   (`sent` against `ticks`, the largest other reason, `sizeFrom=worker` and
+   `size`), `GPU video gate:` (`used` and the largest refusal, `authorized`),
+   and at the end `GPU video independent:` and `GPU tail stopped:`
+   (`videoFrames`). In the viewer, `getVideoDropStats()` and
+   `getVideoPresentationStats()`, or the pilot's `videoWorkload`.
+4. Where frames are lost is the first stage whose count falls: published video
+   hints, commands sent, captures used, frames encoded, datagrams received,
+   chunks decoded, texture commits.
+5. If `failures` and `staleGaps` are frequent, repeat with
+   `BPANE_CDP_HINT_HOLD_MS=1500` and compare `held`, `stale` and the encoded
+   frames.
+
+**Design-level gains, not built.** Ordered by expected effect; none verified.
+
+- Probe off the page's main thread: video element state from the browser's
+  media events and box model through CDP would survive a busy page without a
+  hold. Large effect on busy pages; medium risk (another protocol surface).
+- Probe every frame: auto-attaching to out-of-process iframes would find
+  embedded players (cause 5). Medium effect for embedded video; high effort.
+- Encoder cadence: the video thread encodes on its own 33 ms clock while
+  paced present delivers frames at the producer's rate; aligning it to damage
+  of the region would avoid encoding a frame twice or skipping one. Unknown
+  effect; needs hardware.
+- `BPANE_GPU_VIDEO_TILE_SPACING_MS=150` against an acknowledgement window:
+  authorization waits for the acknowledgement of the packet that carries the
+  region, so a region change can wait one tile spacing plus a round trip.
+  Small effect.
+- Full-screen video, audio/video synchronization and a viewer that reports
+  whether its decoder is hardware-backed are untouched.
 
 ## Security and validation
 
