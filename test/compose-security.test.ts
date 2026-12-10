@@ -72,6 +72,7 @@ test('rendered default Compose publishes only loopback HTTPS and direct QUIC', {
   assert.equal(environment.BPANE_CDP_PROXY_ENABLE, '0');
   assert.equal(environment.BPANE_MCP_TIMINGS, '0');
   assert.equal(environment.BPANE_MCP_MAX_TABS, '1');
+  assert.equal(environment.BPANE_IDLE_SUSPEND_AFTER_S, '0', 'Idle suspend is opt-in');
 });
 
 test('tracked capture defaults match pinned upstream without copying its initial browsing URL', async () => {

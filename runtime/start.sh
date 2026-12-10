@@ -9,6 +9,7 @@ mkdir -p "$XDG_RUNTIME_DIR" /data/profile /shared/downloads /tmp/bpane
 # A restart without a fresh /tmp must not inherit the previous run's shutdown marker:
 # the browser wrapper would wait on it forever and the container would never start.
 rm -f /tmp/bpane/shutdown /tmp/bpane/chromium.pid /tmp/bpane/gpu-fallback
+rm -f /tmp/bpane/browser-resting /tmp/bpane/idle-suspend.sock
 # A container configured for the GPU pipeline does not open a device whose job queues
 # stopped completing work: it starts the CPU pipeline instead and says so, or starts
 # nothing when that fallback is switched off. Decided once, before anything runs.
@@ -26,9 +27,19 @@ if [ "${BPANE_X11_BACKEND:-dummy}" = gpu-dummy ]; then
 fi
 children=()
 host_group=""
+# BPANE_IDLE_SUSPEND_AFTER_S: a resting browser is stopped and cannot close itself. Continue the processes the
+# controller froze (it lists them in its marker); the controller does the same when it sees the shutdown marker.
+resume_browser() {
+  local pid
+  [ -f /tmp/bpane/browser-resting ] || return 0
+  while read -r pid; do
+    if [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]]; then kill -CONT "$pid" 2>/dev/null || true; fi
+  done < /tmp/bpane/browser-resting
+}
 shutdown() {
   trap - TERM INT EXIT
   touch /tmp/bpane/shutdown
+  resume_browser
   # Keep Xorg alive while CDP closes Chromium and flushes its profile.
   node /app/server/close-browser.js || true
   if [ -f /tmp/bpane/chromium.pid ]; then
@@ -82,6 +93,12 @@ node /app/server/mcp-process.js &
 children+=("$!")
 node /app/server/main.js &
 children+=("$!")
+# Off unless BPANE_IDLE_SUSPEND_AFTER_S is above 0 (check-settings.js validated it): started last, after the
+# GPU decision and with every process it watches already running.
+if [ "${BPANE_IDLE_SUSPEND_AFTER_S:-0}" != 0 ]; then
+  node /app/server/idle-suspend/entry.js &
+  children+=("$!")
+fi
 # bash forgets a child that a signal killed before wait -n starts, and would then wait
 # on the survivors forever. Check now, and keep checking from a watcher in the same set.
 supervised=("${children[@]}")
