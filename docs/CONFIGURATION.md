@@ -49,9 +49,24 @@ a captured scope. See [progressive capture](COMPACT_MCP.md#progressive-capture-f
 `npm ci` installs the pinned, hash-verified Playwright snapshot extension; Docker
 includes the same install hook. If installing with lifecycle scripts disabled,
 explicitly run `node scripts/playwright-patch/apply.ts` before starting the server.
-`npm run check:playwright` checks all six patched files (four for scoped
-snapshots, two for the bounded first attach). Dependency drift requires
-requalification, not bypassing the hash check.
+`npm run check:playwright` checks all seven patched files (four for scoped
+snapshots, two for the bounded first attach, one for focus emulation).
+Dependency drift requires requalification, not bypassing the hash check.
+
+`BPANE_BACKGROUND_TABS=throttle` is the default: tabs in the background behave
+as in an ordinary browser while the compact MCP engine is attached. Chromium
+hides them, so they draw nothing and their timers run at most about once a
+second, and the wrapper drops upstream's `--disable-background-timer-throttling`
+and `--disable-renderer-backgrounding`. A tab that an MCP tool observes, reads,
+screenshots or acts in is made visible and focused for that call and the 60
+seconds after it, without becoming the selected tab. `BPANE_BACKGROUND_TABS=run`
+restores the earlier behaviour: both flags, and every tab visible and focused
+for as long as the engine is attached. Any other value stops the Chromium
+wrapper with an error, so the browser does not start. The setting applies to the whole container; recreate the browser service
+after changing it. In `BPANE_MCP_MODE=playwright` only the flags change: that
+server still makes every page visible once it attaches. See
+[background tabs](BROWSER_TUNING.md#background-tabs) for the measurements and
+the effect on the viewer's page hints.
 
 `BPANE_MCP_TIMINGS=1` enables one content-free JSON timing record per compact MCP
 call in the browser container's bounded logs. Records contain phase durations,

@@ -119,6 +119,22 @@ so one stuck page cannot block the listing or other sessions. Old observations/a
 replacement. Tool discovery, listing and observation neither create tabs nor
 change keyboard focus. Use explicit `activate` input when focus must change.
 
+Background tabs stay hidden while the engine is attached
+(`BPANE_BACKGROUND_TABS=throttle`, the default). Just before a call observes,
+reads, screenshots or sends input to a tab, the engine enables Chromium's focus
+emulation for that tab alone, on a CDP session of its own: the page reports
+itself visible and focused and draws again, which Playwright's actionability
+checks and screenshots need. It is not activated, and the human's selected tab
+does not change. The tab keeps the emulation for 60 seconds after the call, so
+a sequence of calls does not make the page see a `visibilitychange` between
+them, and while one call runs for at most 120 seconds from its first
+engagement. `pane_tabs` and `state`/`cursor` reprojections do not engage a
+tab. A page that reacts to becoming visible or focused (resuming media,
+refreshing data, closing a menu on blur) sees those events once per engaged
+stretch, as it would if a person switched to it. With
+`BPANE_BACKGROUND_TABS=run` every tab stays visible and focused for the whole
+attachment, as before.
+
 Existing human tabs and site-opened popups are preserved. Nothing automatically
 closes tabs or bypasses before-unload prompts. With no open tab, `pane_view`
 returns `NO_TAB`; obtain a lease from `pane_tabs` and explicitly create one.
@@ -354,6 +370,10 @@ Document-change checks, bounded serialization/queues and actionability remain.
 With `BPANE_MCP_TIMINGS=1`, `snapshotMs` and `snapshotBytes` describe fresh
 observations; `snapshotNodes` counts visited nodes for scoped captures. Cached
 projections record `stateHits` without another capture.
+`focusMs` is the time spent making the tab visible and focused before the call
+worked in it (see background tabs above); it is absent for calls that did not
+engage a tab and with `BPANE_BACKGROUND_TABS=run`, and close to zero while the
+tab is still engaged from an earlier call.
 
 Legacy `{}` capture returns full accessibility semantics within 120 projected lines and
 6,000 characters. `next`/`total` explicitly indicate omitted content; continue
@@ -428,7 +448,8 @@ The private `_snapshotForAI` and `aria-ref` adapter is tied to
 `playwright-core@1.59.0-alpha-1771104257000`. Requalify frame/shadow references,
 escaping and stale-target behavior when changing that pin. `npm ci` applies the
 hash-verified extension in `scripts/playwright-patch/` (four files for scoped
-snapshots, two for the bounded attach); run `npm run check:playwright` to verify it. A skipped/missing patch fails bounded
+snapshots, two for the bounded attach, one that lets the engine attach without
+focus emulation); run `npm run check:playwright` to verify it. A skipped/missing patch fails bounded
 capture explicitly, never silently falling back to a whole-page walk; without the
 attach part, a stuck page holds every attach attempt again. No upstream Chromium,
 CDP, capture or viewer patch is required by this implementation.

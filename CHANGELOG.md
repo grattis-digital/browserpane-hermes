@@ -30,6 +30,25 @@ No runtime change. One user, one remote path, one Raspberry Pi 4.
 - Not yet measured on a Raspberry Pi or in GPU mode. The checklist is in
   `docs/IDLE_SUSPEND.md`, and `scripts/check-idle-suspend.ts` repeats the local
   run.
+## Unreleased — background tabs throttle while the MCP engine is attached
+
+- New setting `BPANE_BACKGROUND_TABS`, default `throttle`. The compact MCP
+  engine no longer lets Playwright enable focus emulation on every page it
+  attaches to, which made Chromium treat every tab as visible and focused for
+  as long as the engine stayed attached. It enables the emulation on one tab
+  only, on its own CDP session, just before a tool observes, reads,
+  screenshots or acts in it, and drops it 60 seconds after the call. The
+  Chromium wrapper also drops upstream's `--disable-background-timer-throttling`
+  and `--disable-renderer-backgrounding`. Hidden tabs then draw nothing and
+  run their timers about once a second. `run` restores the earlier behaviour.
+- A new hash-pinned Playwright patch file (`scripts/playwright-patch/focus.ts`)
+  gates the attach-time `Emulation.setFocusEmulationEnabled`; the patch set now
+  covers seven files.
+- `npm run test:background-tabs [image]` measures, in disposable containers,
+  what three synthetic background tabs run without the engine, with `run` and
+  with `throttle`, the tool calls in one of them, and each process's idle CPU.
+- Viewer note: the foreground tab now reports focus only when it really has
+  it, and the host's page hints use that; see `docs/BROWSER_TUNING.md`.
 
 ## Unreleased — second hardware comparison
 
