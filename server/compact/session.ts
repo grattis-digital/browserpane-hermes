@@ -103,9 +103,16 @@ export class PaneSession {
     return this.#image(parsed as PaneImageArgs, trace);
   }
 
+  /** Focus emulation for a tab this job is about to work in; `focusMs` in the timing record when enabled. */
+  async #engage(page: PaneTab['page'], trace?: ToolTrace): Promise<void> {
+    const focus = this.#focus;
+    if (!focus) return;
+    await (trace ? trace.span('focusMs', () => focus.engage(page)) : focus.engage(page));
+  }
+
   async #observe(tab: PaneTab, options: PaneViewArgs = {}, trace?: ToolTrace): Promise<Observation> {
     // A reprojection of retained state does not touch the page.
-    if (!options.state) await this.#focus?.engage(tab.page);
+    if (!options.state) await this.#engage(tab.page, trace);
     const view = await ObservationCapture.run(tab, options, trace, this.#observations);
     this.#remember(tab.id, view, tab.mutation);
     return { ...view, ...tab.metadata() };
@@ -139,7 +146,7 @@ export class PaneSession {
         const anchor = args.tab === undefined ? undefined : this.#view(args).tab;
         this.#browser.assertCanCreate(anchor); outcome.mayHaveActed = true;
         tab = await this.#browser.create(anchor);
-        await this.#focus?.engage(tab.page);
+        await this.#engage(tab.page, trace);
         if (signal?.aborted) throw new PaneError('CANCELLED', 'New tab created; navigation was cancelled.');
         const url = args.steps[0].url;
         if (url) await tab.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 10000 });
@@ -149,7 +156,7 @@ export class PaneSession {
       } else {
         ({ tab, view } = this.#view(args));
         tab.consume(); // Invalidate every client's prior view before any input.
-        await this.#focus?.engage(tab.page);
+        await this.#engage(tab.page, trace);
         if (args.steps[0].op === 'dialog') {
           outcome.mayHaveActed = true;
           await tab.handleDialog(args.steps[0].accept, args.steps[0].text);
@@ -181,7 +188,7 @@ export class PaneSession {
     const { tab, view } = this.#view(args);
     if (tab.dialog) throw new PaneError('DIALOG_OPEN', 'Handle the dialog before capturing.');
     if (args.ref && !view.refs.has(args.ref)) throw new PaneError('STALE_REF', 'Screenshot ref is not in this observation.');
-    await this.#focus?.engage(tab.page);
+    await this.#engage(tab.page, trace);
     const target = args.ref ? tab.page.locator(`aria-ref=${args.ref}`) : tab.page;
     const screenshot = () => target.screenshot({ type: 'jpeg', quality: 65, scale: 'css', timeout: 3000 });
     const data = trace ? await trace.span('imageMs', screenshot) : await screenshot();
@@ -194,7 +201,7 @@ export class PaneSession {
     const { tab, view } = this.#view(args);
     if (tab.dialog) throw new PaneError('DIALOG_OPEN', 'Handle the dialog before reading.');
     if (!view.refs.has(args.ref)) throw new PaneError('STALE_REF', 'Read ref is not in this observation.');
-    await this.#focus?.engage(tab.page);
+    await this.#engage(tab.page, trace);
     const handle = await tab.page.locator(`aria-ref=${args.ref}`).elementHandle({ timeout: 1000 });
     if (!handle) throw new PaneError('STALE_REF', 'Observed element detached.');
     try {

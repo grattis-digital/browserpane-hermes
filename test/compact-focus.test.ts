@@ -5,7 +5,8 @@ import type { Page } from 'playwright-core';
 import { FocusLease, type FocusSession, type FocusTimers } from '../server/compact/focus-lease.ts';
 import { CompactRuntime } from '../server/compact/main.ts';
 import { CompactBrowserFixture as Fixture } from './compact-browser-fixture.ts';
-import type { PaneFocus } from '../server/compact/contract-types.ts';
+import type { PaneFocus, TimingRecord } from '../server/compact/contract-types.ts';
+import { PaneMetrics } from '../server/compact/metrics.ts';
 
 /** Timers that fire only when a test advances the clock. */
 class ManualTimers implements FocusTimers {
@@ -133,18 +134,19 @@ test('a session that opens after the renderer deadline gets no command and is de
 function recorded(t: TestContext) {
   const f = new Fixture(['https://fixture.test/first', 'https://fixture.test/second'], 2);
   t.after(() => f.close());
-  const events: string[] = [];
+  const events: string[] = [], timings: TimingRecord[] = [];
   const focus: PaneFocus = { engage: async page => { events.push(`engage:${f.pages.findIndex(candidate => candidate === page as object)}`); },
     settle: () => { events.push('settle'); } };
   for (const [index, page] of f.pages.entries()) {
     const capture = page._snapshotForAI.bind(page);
     page._snapshotForAI = async options => { events.push(`snapshot:${index}`); return capture(options); };
   }
-  return { f, events, session: f.session({ focus }) };
+  const metrics = new PaneMetrics({ enabled: true, sink: line => { timings.push(JSON.parse(line)); } });
+  return { f, events, timings, session: f.session({ focus, metrics }) };
 }
 
 test('tools engage the tab they work in before touching it, listing engages nothing, and every job settles', async t => {
-  const { f, events, session } = recorded(t);
+  const { f, events, timings, session } = recorded(t);
   await f.call(session, 'pane_tabs');
   assert.deepEqual(events.splice(0), ['settle']);
   const view = await f.call(session, 'pane_view', { tab: 't2' });
@@ -160,6 +162,9 @@ test('tools engage the tab they work in before touching it, listing engages noth
   assert.equal(stale.error?.code, 'STALE_VIEW');
   assert.deepEqual(events.splice(0), ['settle'], 'a failed job settles too');
   assert.deepEqual(f.pages.map(page => page.activations), [0, 0], 'no tab was activated');
+  // The timing record carries the engagement only for calls that engaged.
+  assert.deepEqual(timings.map(record => [record.tool, typeof record.focusMs]), [['pane_tabs', 'undefined'],
+    ['pane_view', 'number'], ['pane_view', 'undefined'], ['pane_act', 'number'], ['pane_act', 'undefined']]);
 });
 
 test('image and read engage their tab before Chromium is asked', async t => {

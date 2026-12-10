@@ -94,7 +94,8 @@ export type PaneObservations = {
 };
 
 export type TraceCounter = 'replays' | 'stateMisses' | 'stateHits' | 'snapshots' | 'snapshotBytes' | 'snapshotNodes';
-export type TraceSpan = 'snapshotMs' | 'projectionMs' | 'guardMs' | 'guardSnapshotMs' | 'inputMs' | 'waitMs' | 'imageMs' | 'readMs';
+export type TraceSpan = 'snapshotMs' | 'projectionMs' | 'guardMs' | 'guardSnapshotMs' | 'inputMs' | 'waitMs' | 'imageMs' | 'readMs'
+  | 'focusMs';
 /** One content-free `bpane_mcp_timing` line. */
 export type TimingRecord = { [Name in TraceCounter | TraceSpan]?: number } & {
   kind: 'bpane_mcp_timing'; v: 1; id: string; tool: string; queueMs?: number; totalMs?: number;
