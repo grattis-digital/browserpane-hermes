@@ -41,6 +41,14 @@ export type PaneBrowser = {
   closeTab(tab: TabAnchor): Promise<void>;
 };
 
+/** Focus emulation for the tabs one tool job works in. Implemented by FocusLease. */
+export type PaneFocus = {
+  /** Before the job captures, reads, screenshots or sends input to this page. */
+  engage(page: Page): Promise<void>;
+  /** When the job has ended, whatever its outcome. */
+  settle(): void;
+};
+
 export type PaneExecutor = {
   run<Result>(work: (signal?: AbortSignal) => Result | PromiseLike<Result>, signal?: AbortSignal): Promise<Result>;
 };
@@ -108,4 +116,6 @@ export type PaneSessionOptions = {
   readonly browser: PaneBrowser; readonly executor: PaneExecutor; readonly observations: PaneObservations;
   readonly ledger: PaneLedger; readonly actions: PaneActions; readonly flow: PaneFlow; readonly lease: string;
   readonly metrics?: PaneTimings | undefined;
+  /** Absent when every tab stays visible for the whole attachment (BPANE_BACKGROUND_TABS=run). */
+  readonly focus?: PaneFocus | undefined;
 };

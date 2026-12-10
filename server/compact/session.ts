@@ -21,11 +21,12 @@ export class PaneSession {
   #closed = false;
   readonly #lease: string;
   readonly #metrics: PaneSessionOptions['metrics'];
+  readonly #focus: PaneSessionOptions['focus'];
 
-  constructor({ browser, executor, observations, ledger, actions, flow, lease, metrics }: PaneSessionOptions) {
+  constructor({ browser, executor, observations, ledger, actions, flow, lease, metrics, focus }: PaneSessionOptions) {
     this.#browser = browser; this.#executor = executor; this.#observations = observations;
     this.#ledger = ledger; this.#actions = actions;
-    this.#flow = flow; this.#lease = lease; this.#metrics = metrics;
+    this.#flow = flow; this.#lease = lease; this.#metrics = metrics; this.#focus = focus;
   }
   listTools(): PaneTool[] { return PaneSchemas.tools(); }
 
@@ -39,7 +40,10 @@ export class PaneSession {
       const mutating = name === 'pane_act' || name === 'pane_flow';
       if (mutating && (args as PaneActArgs | PaneFlowArgs).lease !== this.#lease) throw new PaneError('STALE_SESSION', 'Lease expired. Observe current state after reconnect; do not replay old mutations.');
       let executed = false;
-      const work = () => this.#executor.run(() => { executed = true; trace?.queueDone(); return this.#dispatch(name, args, signal, trace); }, signal);
+      const work = () => this.#executor.run(async () => {
+        executed = true; trace?.queueDone();
+        try { return await this.#dispatch(name, args, signal, trace); } finally { this.#focus?.settle(); }
+      }, signal);
       if (!mutating) result = await work();
       else {
         const signature = createHash('sha256').update(JSON.stringify(this.#canonical(args))).digest('hex');
@@ -100,6 +104,8 @@ export class PaneSession {
   }
 
   async #observe(tab: PaneTab, options: PaneViewArgs = {}, trace?: ToolTrace): Promise<Observation> {
+    // A reprojection of retained state does not touch the page.
+    if (!options.state) await this.#focus?.engage(tab.page);
     const view = await ObservationCapture.run(tab, options, trace, this.#observations);
     this.#remember(tab.id, view, tab.mutation);
     return { ...view, ...tab.metadata() };
@@ -133,6 +139,7 @@ export class PaneSession {
         const anchor = args.tab === undefined ? undefined : this.#view(args).tab;
         this.#browser.assertCanCreate(anchor); outcome.mayHaveActed = true;
         tab = await this.#browser.create(anchor);
+        await this.#focus?.engage(tab.page);
         if (signal?.aborted) throw new PaneError('CANCELLED', 'New tab created; navigation was cancelled.');
         const url = args.steps[0].url;
         if (url) await tab.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 10000 });
@@ -142,6 +149,7 @@ export class PaneSession {
       } else {
         ({ tab, view } = this.#view(args));
         tab.consume(); // Invalidate every client's prior view before any input.
+        await this.#focus?.engage(tab.page);
         if (args.steps[0].op === 'dialog') {
           outcome.mayHaveActed = true;
           await tab.handleDialog(args.steps[0].accept, args.steps[0].text);
@@ -173,6 +181,7 @@ export class PaneSession {
     const { tab, view } = this.#view(args);
     if (tab.dialog) throw new PaneError('DIALOG_OPEN', 'Handle the dialog before capturing.');
     if (args.ref && !view.refs.has(args.ref)) throw new PaneError('STALE_REF', 'Screenshot ref is not in this observation.');
+    await this.#focus?.engage(tab.page);
     const target = args.ref ? tab.page.locator(`aria-ref=${args.ref}`) : tab.page;
     const screenshot = () => target.screenshot({ type: 'jpeg', quality: 65, scale: 'css', timeout: 3000 });
     const data = trace ? await trace.span('imageMs', screenshot) : await screenshot();
@@ -185,6 +194,7 @@ export class PaneSession {
     const { tab, view } = this.#view(args);
     if (tab.dialog) throw new PaneError('DIALOG_OPEN', 'Handle the dialog before reading.');
     if (!view.refs.has(args.ref)) throw new PaneError('STALE_REF', 'Read ref is not in this observation.');
+    await this.#focus?.engage(tab.page);
     const handle = await tab.page.locator(`aria-ref=${args.ref}`).elementHandle({ timeout: 1000 });
     if (!handle) throw new PaneError('STALE_REF', 'Observed element detached.');
     try {
