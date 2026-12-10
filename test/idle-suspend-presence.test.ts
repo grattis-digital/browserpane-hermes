@@ -28,7 +28,8 @@ test('counts the connected clients of the bundle session with the gateway token,
   });
   const presence = new GatewayPresence({ fetchFn, readToken: async () => 'synthetic-token\n' });
   assert.equal(await presence.viewers(), 2);
-  assert.deepEqual(requests.map(request => request.url), ['http://127.0.0.1:8932/api/v1/sessions', `http://127.0.0.1:8932/api/v1/sessions/${bundle}/status`]);
+  assert.deepEqual(requests.map(request => request.url), ['http://127.0.0.1:8932/viewer-presence',
+    'http://127.0.0.1:8932/api/v1/sessions', `http://127.0.0.1:8932/api/v1/sessions/${bundle}/status`]);
   assert(requests.every(request => request.authorization === 'Bearer synthetic-token'));
 });
 
@@ -41,7 +42,7 @@ test('the session list is reused for 30 s, and read again after a failed status 
   let clock = 0;
   const presence = new GatewayPresence({ fetchFn, readToken: async () => 'token', now: () => clock });
   const lists = () => requests.filter(request => request.url.endsWith('/sessions')).length;
-  assert.deepEqual([await presence.viewers(), await presence.viewers(), lists(), requests.length], [1, 1, 1, 3]);
+  assert.deepEqual([await presence.viewers(), await presence.viewers(), lists(), requests.length], [1, 1, 1, 4]);
   clock = 29_999;
   await presence.viewers();
   assert.equal(lists(), 1);
@@ -54,6 +55,28 @@ test('the session list is reused for 30 s, and read again after a failed status 
   assert.equal(await presence.viewers(), 0);
   assert.equal(await presence.viewers(), 0);
   assert.equal(lists(), 4, 'An empty list is never reused: the first bootstrap creates the session');
+});
+
+test('a gateway with the presence route is asked only for viewers that can see or hear', async () => {
+  const replies: Record<string, unknown> = {
+    '/viewer-presence': { viewers: 2, present: 0 },
+    ...sessions({ id: bundle, labels: { application: 'browserpane-hermes' } }),
+    [`/api/v1/sessions/${bundle}/status`]: { browser_clients: 2 },
+  };
+  const { fetchFn, requests } = gateway(replies);
+  let clock = 0;
+  const presence = new GatewayPresence({ fetchFn, readToken: async () => 'token', now: () => clock });
+  assert.equal(await presence.viewers(), 0, 'Two hidden, silent viewers do not keep the browser awake');
+  replies['/viewer-presence'] = { viewers: 2, present: 1 };
+  assert.equal(await presence.viewers(), 1);
+  assert(requests.every(request => request.url.endsWith('/viewer-presence')));
+  replies['/viewer-presence'] = { viewers: 2, present: -1 }; // a reply it cannot use: connected clients instead
+  assert.equal(await presence.viewers(), 2);
+  replies['/viewer-presence'] = { viewers: 2, present: 0 };
+  clock = 29_999;
+  assert.equal(await presence.viewers(), 2, 'The route is not asked again for 30 s after it gave no count');
+  clock = 30_000;
+  assert.equal(await presence.viewers(), 0);
 });
 
 test('no session yet means nobody is connected', async () => {

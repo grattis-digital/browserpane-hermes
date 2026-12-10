@@ -37,8 +37,9 @@ const loopbackGet: PresenceFetch = (url, { headers, signal }) => new Promise((re
  * supervisor writes. Undefined whenever the gateway cannot tell (starting, rotating its certificate, an unexpected
  * reply): the controller then neither rests nor wakes on presence.
  *
- * This is the one place that decides what counts as a present viewer. Today it is every connected client of this
- * bundle's session (`browser_clients` in the gateway's session status), visible or not.
+ * This is the one place that decides what counts as a present viewer: one whose tab is visible, or which was sent
+ * sound in the last seconds (`present` of the gateway's loopback `/viewer-presence`). A gateway without that route
+ * is asked for every connected client of this bundle's session instead (`browser_clients`), visible or not.
  */
 export class GatewayPresence {
   /** The bundle's session normally lives as long as the container; the list is still read again this often. */
@@ -48,6 +49,8 @@ export class GatewayPresence {
   readonly #api: string;
   readonly #now: () => number;
   #sessions: { readonly ids: readonly string[]; readonly at: number } | undefined;
+  /** When `/viewer-presence` last gave no count; it is then not asked again for listMs. */
+  #noRouteAt: number | undefined;
 
   constructor({ fetchFn = loopbackGet, readToken = () => readFile('/tmp/bpane/gateway/token', 'utf8'),
     api = 'http://127.0.0.1:8932', now = () => performance.now() }: GatewayPresenceOptions = {}) {
@@ -58,8 +61,17 @@ export class GatewayPresence {
     try {
       const token = (await this.#readToken()).trim();
       if (!token) return undefined;
-      return await this.#connectedClients(token);
+      return await this.#present(token) ?? await this.#connectedClients(token);
     } catch { return undefined; }
+  }
+
+  /** Viewers that can see or hear the browser; undefined where the gateway has no such route or cannot tell. */
+  async #present(token: string): Promise<number | undefined> {
+    const now = this.#now();
+    if (this.#noRouteAt !== undefined && now - this.#noRouteAt < GatewayPresence.listMs) return undefined;
+    const count = await this.#count(token, '/viewer-presence', 'present').catch(() => undefined);
+    this.#noRouteAt = count === undefined ? now : undefined;
+    return count;
   }
 
   /** Connected clients over the bundle's sessions. The list is reused for a while; any doubt reads it again. */

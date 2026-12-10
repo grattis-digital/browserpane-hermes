@@ -30,8 +30,9 @@ quarter of the idle time, but never more often than every 2 s or less often than
 every 15 s. While the browser rests, it asks every 2 s. The browser rests once
 all of these hold for the whole idle time:
 
-- the gateway reports zero connected viewers (if it cannot answer, the
-  browser stays awake);
+- the gateway reports no present viewer: none whose tab is visible and none
+  that was sent sound in the last seconds (if it cannot answer, the browser
+  stays awake);
 - no MCP tool call has started or ended;
 - no tool call, download or MCP attach is in progress (each holds the browser
   awake while it runs);
@@ -158,9 +159,13 @@ in-page state and add a second, slower wake path.
 - **A viewer reconnecting without a bootstrap** sees the last picture for up to
   about 2 s before the browser runs again. The bundled viewer always asks for a
   bootstrap, so this applies only to a client that reuses a ticket.
-- **Presence is the gateway's count of connected viewer clients.** A viewer tab
-  left open in the background still counts as present and keeps the browser
-  awake. This is the safe direction.
+- **Presence is the gateway's count of viewers that can see or hear.** A viewer
+  tab left open in the background, with no sound playing, does not keep the
+  browser awake. When it is shown again the gateway counts it as present at
+  once, and the presence poll wakes the browser within about 2 s; until then
+  the viewer shows the last picture. A viewer that never says whether it is
+  visible (an older page) counts as visible. See
+  [hidden viewers](OPTIMIZATIONS.md#hidden-viewers-patches-0053-0054).
 - **Extension updates and other background browser work** wait until the next
   wake.
 - **The controller is trusted like the browser.** It runs as the same user as
@@ -168,30 +173,25 @@ in-page state and add a second, slower wake path.
   can keep the browser awake or wake it, never freeze it. See
   [SECURITY.md](SECURITY.md#private-control-interfaces).
 
-## Presence: one function to change
+## Presence: one function
 
 Presence lives in `GatewayPresence.viewers()` in
-`server/idle-suspend/presence.ts`. Today that function asks the gateway on
-loopback 8932, using the gateway's own admin token. It lists the sessions and
-keeps this bundle's session (label `application=browserpane-hermes`, not
-stopped). It then sums `browser_clients` from that session's status. The
-session list is reused for 30 s, so a typical poll is a single request. It
-answers `undefined` (unknown: stay awake) whenever the gateway cannot tell.
+`server/idle-suspend/presence.ts`. It asks the gateway's loopback admin
+listener (8932) for `/viewer-presence` and uses its `present` count: viewers
+whose tab is visible, or which were sent sound in the last 3 s. One request
+per poll.
 
-A presence endpoint that answers `{"viewers": n, "present": m}` replaces exactly
-one line. In `viewers()`,
+A gateway without that route, or a reply without a usable count, makes it ask
+the older way for 30 s before it tries the route again: it lists the sessions
+with the gateway's own admin token, keeps this bundle's session (label
+`application=browserpane-hermes`, not stopped) and sums `browser_clients` from
+that session's status, which counts every connected viewer, visible or not.
+It answers `undefined` (unknown: stay awake) whenever the gateway cannot tell.
 
-```ts
-return await this.#connectedClients(token);
-```
-
-becomes
-
-```ts
-return await this.#count(token, '/PATH/OF/THE/PRESENCE/ENDPOINT', 'present');
-```
-
-`#count` already validates a non-negative integer field.
+The local evidence below was measured with the older count, before the route
+existed; the route itself is covered by the gateway's tests and by
+`test/idle-suspend-presence.test.ts`, and the two together have not been run
+in a container yet.
 
 ## Local evidence
 
