@@ -13,9 +13,16 @@ export type CompactEngine = {
   close(): unknown;
 };
 export type CompactSessionFactory = () => CompactEngine | Promise<CompactEngine>;
+/**
+ * Runs one tool call. The default runs it at once; with BPANE_IDLE_SUSPEND_AFTER_S the gate first wakes a resting
+ * browser and keeps it awake until the call settles. Only tool calls pass it: initialize, tools/list and ping never
+ * wake the browser.
+ */
+export type ToolGate = <Result>(work: () => Promise<Result>) => Promise<Result>;
 export type CompactHttpSessionOptions = {
   readonly createSession: CompactSessionFactory; readonly onInitialized: (id: string, session: CompactHttpSession) => void;
   readonly onDisposed: (session: CompactHttpSession) => void; readonly onError: (error: Error) => void;
+  readonly gate?: ToolGate | undefined;
 };
 type CallExtra = { readonly signal: AbortSignal; readonly requestId: string | number };
 
@@ -28,6 +35,7 @@ export class CompactHttpSession {
   declare readonly requests: Map<unknown, AbortSignal>;
   declare readonly onDisposed: (session: CompactHttpSession) => void;
   declare readonly onError: (error: Error) => void;
+  declare readonly gate: ToolGate;
   declare readonly controller: AbortController;
   declare readonly server: Server;
   declare readonly transport: StreamableHTTPServerTransport;
@@ -35,7 +43,7 @@ export class CompactHttpSession {
   declare engine?: CompactEngine;
   declare cleanup?: Promise<void>;
 
-  constructor({ createSession, onInitialized, onDisposed, onError }: CompactHttpSessionOptions) {
+  constructor({ createSession, onInitialized, onDisposed, onError, gate = work => work() }: CompactHttpSessionOptions) {
     this.activeRequests = 0;
     this.lastUsed = Date.now();
     this.closed = false;
@@ -43,6 +51,7 @@ export class CompactHttpSession {
     this.requests = new Map();
     this.onDisposed = onDisposed;
     this.onError = onError;
+    this.gate = gate;
     this.controller = new AbortController();
     this.server = new Server({ name: 'browserpane-compact', version: '1.0.0' }, { capabilities: { tools: {} } });
     this.transport = new StreamableHTTPServerTransport({
@@ -94,7 +103,10 @@ export class CompactHttpSession {
     signal.throwIfAborted();
     const operation = Promise.resolve().then(() => {
       signal.throwIfAborted();
-      return this.engine!.callTool(request.params.name, request.params.arguments ?? {}, { signal });
+      return this.gate(() => {
+        signal.throwIfAborted(); // the caller may have gone while a resting browser woke
+        return this.engine!.callTool(request.params.name, request.params.arguments ?? {}, { signal });
+      });
     });
     this.operations.add(operation);
     try { return await operation; }

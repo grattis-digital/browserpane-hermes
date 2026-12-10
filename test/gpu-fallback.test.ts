@@ -390,7 +390,8 @@ test('status, readiness and diagnostics cannot take a fallback session for a GPU
   assert.match(readFileSync('server/gpu-status.ts', 'utf8'), /!\/SwiftShader\|llvmpipe\|software\|disabled\/i\.test/);
   const viewer = readFileSync('server/main.ts', 'utf8');
   assert.match(viewer, /const healthBody = GpuFallback\.health\(await GpuFallback\.reason\(\)\);/);
-  assert.match(viewer, /\? 200 : 503\)\.end\(healthBody\);/);
+  // A resting browser (BPANE_IDLE_SUSPEND_AFTER_S) adds its state to the same body; it never replaces the reason.
+  assert.match(viewer, /\? 200 : 503\)\n\s+\.end\(resting \? `\$\{healthBody\} browser=resting` : healthBody\);/);
   assert.match(readFileSync('server/doctor.ts', 'utf8'), /\.\.\.\(fallback \? \{ gpuFallback: fallback \} : \{\}\)/);
   assert.match(readFileSync('runtime/healthcheck.sh', 'utf8'), /if \[ -f \/tmp\/bpane\/gpu-fallback \]; then echo 'BPANE_GPU_FALLBACK rendering=software'; fi/);
   // The watcher of a GPU session is unchanged: losing the GPU later still ends that session.

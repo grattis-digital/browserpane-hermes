@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 // asserted on the source text, as test/listener-status.test.ts does; the behaviour behind each line is unit-tested.
 test('compact MCP exits with its own status when its CDP link is lost, and the wrapper restarts only the engine', async () => {
   const entry = await readFile('server/compact/entry.ts', 'utf8');
-  assert.match(entry, /CompactRuntime\.create\(\{ onDisconnected: \(\) => \{[^}]*process\.exit\(CDP_LOST_EXIT\);\s*\} \}\)/);
+  assert.match(entry, /CompactRuntime\.create\(\{ idleSuspend, onDisconnected: \(\) => \{[^}]*process\.exit\(CDP_LOST_EXIT\);\s*\} \}\)/);
   assert(entry.indexOf('let stopping') < entry.indexOf('CompactRuntime.create'), 'The handler may run before start() returns');
   const runtime = await readFile('server/compact/main.ts', 'utf8');
   assert.match(runtime, /browser\.start\(onDisconnected\)/);
