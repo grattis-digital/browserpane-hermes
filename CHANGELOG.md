@@ -30,6 +30,7 @@ No runtime change. One user, one remote path, one Raspberry Pi 4.
 - Not yet measured on a Raspberry Pi or in GPU mode. The checklist is in
   `docs/IDLE_SUSPEND.md`, and `scripts/check-idle-suspend.ts` repeats the local
   run.
+
 ## Unreleased — background tabs throttle while the MCP engine is attached
 
 - New setting `BPANE_BACKGROUND_TABS`, default `throttle`. The compact MCP
@@ -49,6 +50,7 @@ No runtime change. One user, one remote path, one Raspberry Pi 4.
   with `throttle`, the tool calls in one of them, and each process's idle CPU.
 - Viewer note: the foreground tab now reports focus only when it really has
   it, and the host's page hints use that; see `docs/BROWSER_TUNING.md`.
+
 ## Unreleased — video regions follow the visible tab
 
 - Host (patch 0057): the video hint probe follows the tab the window shows
