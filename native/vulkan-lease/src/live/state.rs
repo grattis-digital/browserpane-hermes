@@ -166,6 +166,8 @@ impl Live<'_> {
         self.current.image = self.pipeline.image_import(&lease);
         self.current.lease = Some(lease);
         self.tail.video = self.video_select(w, h);
+        self.gate
+            .capture(self.desired_video.w != 0, self.video_refusal);
         // The ACK of the packet that carries a video region authorizes the
         // video worker, and the ACK of its repair ends that: both stay gated.
         let chained =

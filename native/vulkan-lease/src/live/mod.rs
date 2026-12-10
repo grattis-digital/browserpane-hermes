@@ -11,6 +11,7 @@ mod park;
 mod state;
 mod stats;
 mod video;
+mod video_gate;
 mod video_worker;
 mod warm;
 pub mod watch;
@@ -64,6 +65,9 @@ pub(crate) struct VideoStats {
     convert_ms: f64,
     encode_ms: f64,
     write_ms: f64,
+    /// Encoder (re)opens, and encodes that failed and ended a region.
+    opens: u32,
+    failures: u32,
 }
 
 /// State shared between the tile thread and the one video worker thread.
@@ -117,4 +121,7 @@ pub(crate) struct Live<'p> {
     video_enabled: bool,
     /// Spacing between tile captures while a video region is steady.
     video_spacing_ms: f64,
+    /// Why the last selection did not use the wanted region.
+    video_refusal: Option<video::Refusal>,
+    gate: video_gate::VideoGate,
 }

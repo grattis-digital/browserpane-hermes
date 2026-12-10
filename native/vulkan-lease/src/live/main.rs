@@ -211,6 +211,8 @@ impl<'p> Live<'p> {
             video_hint_at: 0.0,
             video_enabled,
             video_spacing_ms: video_spacing(),
+            video_refusal: None,
+            gate: super::video_gate::VideoGate::from_env(),
         }
     }
 
@@ -293,6 +295,9 @@ impl<'p> Live<'p> {
         if self.stats.due(now) {
             eprintln!("{}", self.stats.report(now));
         }
+        if self.gate.due(now) {
+            eprintln!("{}", self.gate.report(now));
+        }
         self.outage_turn(now);
         let idle = self.outage.may_send(self.flight.is_empty()) && self.may_capture() && self.dirty;
         let video_steady = self.active_video.w != 0
@@ -366,6 +371,9 @@ pub fn live_main(pipeline: &mut Pipeline, heartbeat: Option<BorrowedFd<'_>>) -> 
     live.reset();
     let video = live.video_join();
     eprintln!("{}", live.stats.report(now_ms()));
+    if let Some(line) = live.gate.closing(now_ms(), &video) {
+        eprintln!("{line}");
+    }
     let Live {
         tail,
         x,
