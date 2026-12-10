@@ -327,6 +327,29 @@ the encoder's next keyframe (`BPANE_H264_GOP`, by default two seconds of
 frames) instead of showing corrupted frames. A larger keyframe interval
 lengthens that pause.
 
+The video region follows the tab the browser window shows. Two settings, both
+in `.env` and both off by default, help when video does not arrive:
+
+- `BPANE_VIDEO_STATS=1` (browser and, in GPU mode, display service; default
+  `0`) logs once a minute what the video hint probe did, and in GPU mode what
+  the host did with each hint and where the capture worker stopped a region
+  short of the encoder, plus one line of each at the end of a session. The
+  lines hold counts and sizes only. Any value other than `1` leaves them off.
+  [GPU_LIVE_TEST.md](GPU_LIVE_TEST.md#where-video-frames-are-lost) explains
+  each field and how to read them in order.
+- `BPANE_CDP_HINT_HOLD_MS` (browser service, `0` to `3000`, default `0`): when
+  the front tab is too busy to answer the probe twice in a row, its last video
+  region is kept for up to this many milliseconds after its last answer
+  instead of being withdrawn at once. A lab setting: a region that moved while
+  the page could not answer stays where it was for that long. `0`, an empty
+  value or a non-number changes nothing; larger values are capped at 3000.
+
+`BPANE_CDP_MIN_VIDEO_WIDTH`, `BPANE_CDP_MIN_VIDEO_HEIGHT` and
+`BPANE_CDP_MIN_VIDEO_AREA_RATIO` in `runtime/host-runtime.env` size the regions
+of the CPU capture path only; GPU mode does not read them.
+`BPANE_VIDEO_CLICK_ARM_MS` in the same file changes nothing: no component of
+this bundle acts on it.
+
 ## Viewer link (QUIC)
 
 Three gateway settings tune the link to the viewer, for remote viewers in

@@ -132,6 +132,17 @@ test('the tile spacing beside a video region is a display-only lab setting that 
   assert.match(worker, /const CAPTURE_SPACING_MS: f64 = 16\.0;/);
   assert.match(worker, /var_os\("BPANE_GPU_VIDEO_TILE_SPACING_MS"\)/);
 });
+test('video accounting is off by default on both ends and the hint hold is a browser-only lab setting', () => {
+  const [browser, display] = readFileSync('compose.gpu.yaml', 'utf8').split('\n  gpu-display:\n');
+  assert(browser !== undefined && display !== undefined, 'Expected a gpu-display service in the GPU layer');
+  assert.match(display, /BPANE_VIDEO_STATS: \$\{BPANE_VIDEO_STATS:-0\}/);
+  const base = readFileSync('compose.yaml', 'utf8');
+  assert.match(base, /BPANE_VIDEO_STATS: \$\{BPANE_VIDEO_STATS:-0\}/);
+  assert.match(base, /BPANE_CDP_HINT_HOLD_MS: \$\{BPANE_CDP_HINT_HOLD_MS:-0\}/);
+  assert.doesNotMatch(display, /BPANE_CDP_HINT_HOLD_MS/);
+  // Only the exact value 1 turns the lines on, in the worker and in the host.
+  assert.match(readFileSync('native/vulkan-lease/src/live/video_gate.rs', 'utf8'), /var_os\("BPANE_VIDEO_STATS"\)\.is_some_and\(\|value\| value == "1"\)/);
+});
 test('the acknowledgement window is a display-only lab setting that defaults to one batch in flight', () => {
   const [browser, display] = readFileSync('compose.gpu.yaml', 'utf8').split('\n  gpu-display:\n');
   assert(browser !== undefined && display !== undefined, 'Expected a gpu-display service in the GPU layer');
