@@ -136,6 +136,17 @@ second), `probe_stats.rs` tests and the updated `hint_retry_tests.rs` with it.
 The native worker's matching `GPU video gate:` line is in
 `native/vulkan-lease/src/live/video_gate.rs`, outside this series.
 
+Patch `0058-viewer-counts-why-video-was-dropped.patch` is frontend-only and
+changes no wire format, setting or decoded frame. `NalReassembler.getStats()`
+counts NAL units completed, abandoned with fragments missing and received
+twice; `SessionVideoDecoderRuntime.getDropReasons()` names why each dropped
+frame was dropped (`beforeKeyframe`, `late`, `lost`, `backlog`) and counts
+decode errors, which do not change `droppedFrames`.
+`BpaneSession.getVideoDropStats()` returns both. It touches only video modules
+and the one session getter, so it applies with or without the viewer's
+session, heartbeat and acknowledgement patches. Backport the new cases in
+`nal.test.ts` and `session-video-decoder-runtime.test.ts` with it.
+
 Patch `0046-urgent-stream-for-cursor-and-audio.patch` changes the gateway and
 the viewer together but no frame format. The gateway sent every reliable frame
 on the one bidirectional stream, so a cursor or audio frame waited behind all
@@ -474,6 +485,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0049 tile groups leave dense tiles out | Host `tiles/group.rs`, `gpu_tail.rs`, `config/`, `tile_loop/mod.rs`; tests in gateway `transport/tile_group_tests.rs` and client `tile-group.test.ts` | In GPU mode `zstd` sends QOI tiles of 1.5 bytes a pixel or more as they are and forwards each run as soon as a command ends it; `zstd-all` groups every tile as `0048` did |
 | 0052 urgent stream falls back to the main stream | Gateway `transport/{egress,egress_lanes}.rs`; client `session-stream-reader-runtime.ts`, `session-runtime-factory.ts`, `session/bpane-session.ts` | A failed, stopped, unread or unopenable urgent stream logs one warning and its frames take the main stream; the viewer cancels streams it stops reading and reconnects when its main stream fails |
 | 0057 video hint follows the active tab and the worker frame size | Host `cdp_video.rs`, `cdp_video/{probe_stats,target_selection_tests,hint_retry_tests}.rs`, `gpu_video.rs`, `gpu_video_tests.rs`, `gpu_output.rs`, `gpu_tail.rs` | The probe follows the visible active tab with or without focus and stops scanning at it; GPU hints name the worker's frame size; opt-in `BPANE_VIDEO_STATS` lines and `BPANE_CDP_HINT_HOLD_MS` |
+| 0058 viewer counts why video was dropped | Client `nal.ts`, `session-video-decoder-runtime.ts`, `session/bpane-session.ts` and their tests | `getVideoDropStats()`: NAL reassembly counts and dropped frames by reason |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback

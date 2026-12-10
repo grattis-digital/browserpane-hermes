@@ -1,0 +1,281 @@
+diff --git a/code/web/bpane-client/js/__tests__/nal.test.ts b/code/web/bpane-client/js/__tests__/nal.test.ts
+--- a/code/web/bpane-client/js/__tests__/nal.test.ts
++++ b/code/web/bpane-client/js/__tests__/nal.test.ts
+@@ -179,6 +179,22 @@
+     }
+     // MAX_PENDING = 32, so oldest should be evicted
+     expect(nal.pendingCount).toBeLessThanOrEqual(32);
++    expect(nal.getStats()).toEqual({ completed: 0, incomplete: 1, duplicates: 0 });
++  });
++
++  it('counts whole, abandoned and repeated NAL units', () => {
++    const nal = new NalReassembler();
++    const single = buildDatagram({ nalId: 1, fragSeq: 0, fragTotal: 1, isKeyframe: true, data: new Uint8Array([0x65]) });
++    expect(nal.push(single)).not.toBeNull();
++    // The same keyframe again, as when it also arrived on the reliable stream.
++    expect(nal.push(single)).toBeNull();
++    for (const fragSeq of [0, 1]) {
++      nal.push(buildDatagram({ nalId: 2, fragSeq, fragTotal: 2, isKeyframe: false, data: new Uint8Array([fragSeq]) }));
++    }
++    // Two fragments, the second numbered past the total: complete in count, not in order.
++    nal.push(buildDatagram({ nalId: 3, fragSeq: 0, fragTotal: 2, isKeyframe: false, data: new Uint8Array([0]) }));
++    expect(nal.push(buildDatagram({ nalId: 3, fragSeq: 5, fragTotal: 2, isKeyframe: false, data: new Uint8Array([5]) }))).toBeNull();
++    expect(nal.getStats()).toEqual({ completed: 2, incomplete: 1, duplicates: 1 });
+   });
+ 
+   it('parses tile info from single-fragment NAL', () => {
+diff --git a/code/web/bpane-client/js/__tests__/session-video-decoder-runtime.test.ts b/code/web/bpane-client/js/__tests__/session-video-decoder-runtime.test.ts
+--- a/code/web/bpane-client/js/__tests__/session-video-decoder-runtime.test.ts
++++ b/code/web/bpane-client/js/__tests__/session-video-decoder-runtime.test.ts
+@@ -450,4 +450,33 @@
+     runtime.decodeNal(delta(43), null, 0, 43);
+     expect(tags()).toEqual([0x88, 43]);
+   });
++
++  it('names why each dropped delta was dropped', () => {
++    const { runtime, incrementDroppedFrame, advance } = create();
++    runtime.decodeNal(delta(1), null, 0, 1); // no keyframe yet: nothing to continue
++    runtime.decodeNal(idr, null, 2000, 2);
++    runtime.decodeNal(delta(4), null, 3000, 4); // 3 is missing
++    advance(101);
++    runtime.decodeNal(delta(5), null, 3100, 5); // 3 never came: 4 and 5 are lost
++    runtime.decodeNal(idr, null, 4000, 6);
++    runtime.decodeNal(delta(1), null, 1000, 7); // older than the keyframe
++    runtime.decodeNal(delta(5), null, 4100, 5); // older than the decoded picture
++    MockVideoDecoder.instances.at(-1)!.decodeQueueSize = 8;
++    runtime.decodeNal(delta(8), null, 4200, 8); // the backlogged decoder is retired
++    expect(runtime.getDropReasons()).toEqual({ beforeKeyframe: 1, late: 2, lost: 2, backlog: 1, decodeErrors: 0 });
++    expect(incrementDroppedFrame).toHaveBeenCalledTimes(6);
++  });
++
++  it('counts decode errors apart from dropped frames', () => {
++    const { runtime, incrementDroppedFrame } = create();
++    runtime.ensureDecoder();
++    vi.spyOn(MockVideoDecoder.instances[0], 'decode').mockImplementationOnce(() => { throw new Error('decode failed'); });
++    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
++    runtime.decodeNal(idr, null, 0, 1);
++    runtime.ensureDecoder();
++    MockVideoDecoder.instances.at(-1)!.errorCallback(new DOMException('failed'));
++    expect(runtime.getDropReasons().decodeErrors).toBe(2);
++    expect(incrementDroppedFrame).not.toHaveBeenCalled();
++    log.mockRestore();
++  });
+ });
+diff --git a/code/web/bpane-client/js/nal.ts b/code/web/bpane-client/js/nal.ts
+--- a/code/web/bpane-client/js/nal.ts
++++ b/code/web/bpane-client/js/nal.ts
+@@ -39,6 +39,16 @@
+   tileInfo: TileInfo | null;
+ }
+ 
++/** What the reassembler did with video datagrams since the session started. */
++export type NalReassemblyStats = {
++  /** NAL units delivered whole. */
++  completed: number;
++  /** NAL units abandoned with fragments missing. */
++  incomplete: number;
++  /** Datagrams of a NAL unit already delivered, e.g. once by datagram and once reliably. */
++  duplicates: number;
++};
++
+ const MAX_PENDING = 32;
+ const MIN_HEADER = 21;
+ const DEDUP_WINDOW = 128;
+@@ -53,6 +63,11 @@
+   private completed = new Set<number>();
+   private completedRing: number[] = new Array(DEDUP_WINDOW).fill(-1);
+   private completedIdx = 0;
++  private readonly stats: NalReassemblyStats = { completed: 0, incomplete: 0, duplicates: 0 };
++
++  getStats(): NalReassemblyStats {
++    return { ...this.stats };
++  }
+ 
+   private markCompleted(nalId: number): void {
+     this.completed.add(nalId);
+@@ -83,7 +98,10 @@
+     const data = payload.subarray(21, dataEnd);
+ 
+     // Deduplicate: skip NALs already delivered (from datagram or reliable)
+-    if (this.completed.has(nalId)) return null;
++    if (this.completed.has(nalId)) {
++      this.stats.duplicates += 1;
++      return null;
++    }
+ 
+     // Parse optional tile info
+     const tileInfo = parseTileInfo(payload, dataEnd);
+@@ -91,6 +109,7 @@
+     // Single-fragment NAL — no reassembly needed
+     if (fragTotal === 1) {
+       this.markCompleted(nalId);
++      this.stats.completed += 1;
+       return { nalId, data, isKeyframe, ptsUs, tileInfo };
+     }
+ 
+@@ -111,17 +130,24 @@
+       let offset = 0;
+       for (let i = 0; i < entry.total; i++) {
+         const part = entry.frags.get(i);
+-        if (!part) return null; // gap — discard
++        if (!part) { // gap — discard
++          this.stats.incomplete += 1;
++          return null;
++        }
+         assembled.set(part, offset);
+         offset += part.length;
+       }
++      this.stats.completed += 1;
+       return { nalId, data: assembled, isKeyframe: entry.isKeyframe, ptsUs: entry.ptsUs, tileInfo: entry.tileInfo };
+     }
+ 
+     // Evict oldest if too many pending
+     if (this.pending.size > MAX_PENDING) {
+       const oldest = this.pending.keys().next().value;
+-      if (oldest !== undefined) this.pending.delete(oldest);
++      if (oldest !== undefined) {
++        this.pending.delete(oldest);
++        this.stats.incomplete += 1;
++      }
+     }
+ 
+     return null;
+diff --git a/code/web/bpane-client/js/session-video-decoder-runtime.ts b/code/web/bpane-client/js/session-video-decoder-runtime.ts
+--- a/code/web/bpane-client/js/session-video-decoder-runtime.ts
++++ b/code/web/bpane-client/js/session-video-decoder-runtime.ts
+@@ -9,6 +9,23 @@
+   encodedVideoChunkCtor?: typeof EncodedVideoChunk;
+   now?: () => number;
+ }
++
++/**
++ * Why the viewer dropped encoded video since the session started. Every reason but
++ * `decodeErrors` is also in the session's `droppedFrames`.
++ */
++export type VideoDropReasons = {
++  /** Deltas with no picture to continue: before the first keyframe or after a reset. */
++  beforeKeyframe: number;
++  /** Deltas older than the picture already decoded or than the last keyframe. */
++  late: number;
++  /** Deltas held behind a missing one that never arrived, or overtaken by a keyframe. */
++  lost: number;
++  /** Deltas dropped when a decoder with a full queue was retired. */
++  backlog: number;
++  /** Decode calls that threw and decoder errors; each waits for the next keyframe. */
++  decodeErrors: number;
++};
+ 
+ interface HeldNal {
+   data: Uint8Array;
+@@ -47,6 +64,7 @@
+   private ppsNal: Uint8Array | null = null;
+   private seiNals: Uint8Array[] = [];
+   private readonly tileInfoByTimestamp = new Map<number, TileInfo | null>();
++  private readonly drops: VideoDropReasons = { beforeKeyframe: 0, late: 0, lost: 0, backlog: 0, decodeErrors: 0 };
+ 
+   constructor(input: SessionVideoDecoderRuntimeInput) {
+     this.onDecodedFrame = input.onDecodedFrame;
+@@ -72,6 +90,15 @@
+     this.held.clear();
+   }
+ 
++  getDropReasons(): VideoDropReasons {
++    return { ...this.drops };
++  }
++
++  private dropped(reason: Exclude<keyof VideoDropReasons, 'decodeErrors'>): void {
++    this.drops[reason] += 1;
++    this.incrementDroppedFrame();
++  }
++
+   ensureDecoder(): void {
+     if (!this.videoDecoder) {
+       this.initDecoder();
+@@ -98,7 +125,7 @@
+       for (const [id, nal] of this.held) {
+         if (((id - following) | 0) >= 0) continue;
+         this.held.delete(id);
+-        if (nal) this.incrementDroppedFrame();
++        if (nal) this.dropped('lost');
+       }
+       this.releaseHeld();
+       return;
+@@ -111,7 +138,7 @@
+     }
+     const ahead = (nalId - this.expectedNalId) | 0;
+     if (ahead < 0) {
+-      if (ordered) this.incrementDroppedFrame(); // Older than the picture already decoded.
++      if (ordered) this.dropped('late'); // Older than the picture already decoded.
+       return;
+     }
+     if (ahead === 0) {
+@@ -137,7 +164,7 @@
+ 
+   /** The missing NAL is lost: keep the last good picture and resume at the next IDR. */
+   private abandonChain(): void {
+-    for (const nal of this.held.values()) if (nal) this.incrementDroppedFrame();
++    for (const nal of this.held.values()) if (nal) this.dropped('lost');
+     this.held.clear();
+     this.expectedNalId = null;
+     this.waitingForKeyframe = true;
+@@ -167,7 +194,7 @@
+     // must never be submitted after the new recovery point.
+     const validPts = Number.isSafeInteger(ptsUs) && ptsUs > 0;
+     if (nalType === 1 && validPts && ptsUs < this.keyframePtsUs) {
+-      this.incrementDroppedFrame();
++      this.dropped('late');
+       return;
+     }
+ 
+@@ -175,7 +202,7 @@
+       this.initDecoder();
+     }
+     if ((!this.decoderConfigured || this.waitingForKeyframe) && nalType !== 5) {
+-      this.incrementDroppedFrame();
++      this.dropped('beforeKeyframe');
+       return;
+     }
+     if (!this.decoderConfigured) {
+@@ -193,7 +220,7 @@
+       this.waitingForKeyframe = true;
+       this.tileInfoByTimestamp.clear();
+       if (nalType !== 5) {
+-        this.incrementDroppedFrame();
++        this.dropped('backlog');
+         return;
+       }
+       // An incoming IDR is already a safe recovery point; never discard it
+@@ -217,6 +244,7 @@
+       if (nalType === 5) this.keyframePtsUs = validPts ? ptsUs : 0;
+       this.waitingForKeyframe = false;
+     } catch (error) {
++      this.drops.decodeErrors += 1;
+       this.tileInfoByTimestamp.delete(timestamp);
+       this.closeDecoder();
+       this.decoderConfigured = false;
+@@ -248,6 +276,7 @@
+       },
+       error: (error: DOMException) => {
+         if (generation !== this.decoderGeneration) return;
++        this.drops.decodeErrors += 1;
+         this.closeDecoder();
+         this.decoderConfigured = false;
+         this.waitingForKeyframe = true;
+diff --git a/code/web/bpane-client/js/session/bpane-session.ts b/code/web/bpane-client/js/session/bpane-session.ts
+--- a/code/web/bpane-client/js/session/bpane-session.ts
++++ b/code/web/bpane-client/js/session/bpane-session.ts
+@@ -280,6 +280,14 @@
+     return this.surfaceRuntime.getVideoPresentationStats();
+   }
+ 
++  /** Video NAL units reassembled or abandoned, and why encoded video was dropped. */
++  getVideoDropStats(): {
++    reassembly: import('../nal.js').NalReassemblyStats;
++    drops: import('../session-video-decoder-runtime.js').VideoDropReasons;
++  } {
++    return { reassembly: this.nalReassembler.getStats(), drops: this.videoDecoderRuntime.getDropReasons() };
++  }
++
+   setCaptureScale(scale: number | undefined): void { this.surfaceRuntime.setCaptureScale(scale); }
+ 
+   /** Keep a fixed physical capture while fitting/centering its CSS container locally. */
