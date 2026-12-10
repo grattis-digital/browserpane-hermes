@@ -1,9 +1,36 @@
 import { readFile } from 'node:fs/promises';
+import { Agent, get } from 'node:http';
 
 type PresenceResponse = { readonly ok: boolean; json(): Promise<unknown> };
 export type PresenceFetch = (url: string, init: { readonly headers: Readonly<Record<string, string>>; readonly signal: AbortSignal }) =>
   Promise<PresenceResponse>;
-export type GatewayPresenceOptions = { readonly fetchFn?: PresenceFetch; readonly readToken?: () => Promise<string>; readonly api?: string };
+export type GatewayPresenceOptions = {
+  readonly fetchFn?: PresenceFetch; readonly readToken?: () => Promise<string>; readonly api?: string;
+  /** Monotonic milliseconds, for how long the session list is reused. */
+  readonly now?: () => number;
+};
+
+const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+/**
+ * One loopback GET with a kept-alive connection. Asked every two seconds while the browser rests, so cheaper than the
+ * global fetch; the reply is a small JSON document and is capped at 1 MiB.
+ */
+const loopbackGet: PresenceFetch = (url, { headers, signal }) => new Promise((resolve, reject) => {
+  const request = get(url, { agent, headers, signal }, response => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    response.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > 1 << 20) request.destroy(new Error('Gateway presence reply too large')); else chunks.push(chunk);
+    });
+    response.on('error', reject);
+    response.on('end', () => {
+      const status = response.statusCode ?? 0;
+      resolve({ ok: status >= 200 && status < 300, json: async () => JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+    });
+  });
+  request.on('error', reject);
+});
 
 /**
  * How many viewers the gateway has connected right now, from its loopback admin API with the token the gateway
@@ -14,13 +41,17 @@ export type GatewayPresenceOptions = { readonly fetchFn?: PresenceFetch; readonl
  * bundle's session (`browser_clients` in the gateway's session status), visible or not.
  */
 export class GatewayPresence {
+  /** The bundle's session normally lives as long as the container; the list is still read again this often. */
+  static readonly listMs = 30_000;
   readonly #fetch: PresenceFetch;
   readonly #readToken: () => Promise<string>;
   readonly #api: string;
+  readonly #now: () => number;
+  #sessions: { readonly ids: readonly string[]; readonly at: number } | undefined;
 
-  constructor({ fetchFn = fetch, readToken = () => readFile('/tmp/bpane/gateway/token', 'utf8'),
-    api = 'http://127.0.0.1:8932' }: GatewayPresenceOptions = {}) {
-    this.#fetch = fetchFn; this.#readToken = readToken; this.#api = api;
+  constructor({ fetchFn = loopbackGet, readToken = () => readFile('/tmp/bpane/gateway/token', 'utf8'),
+    api = 'http://127.0.0.1:8932', now = () => performance.now() }: GatewayPresenceOptions = {}) {
+    this.#fetch = fetchFn; this.#readToken = readToken; this.#api = api; this.#now = now;
   }
 
   async viewers(): Promise<number | undefined> {
@@ -31,21 +62,37 @@ export class GatewayPresence {
     } catch { return undefined; }
   }
 
-  /** The bundle's sessions as GatewayAdmin adopts them: its label, not stopped. Normally exactly one, or none yet. */
+  /** Connected clients over the bundle's sessions. The list is reused for a while; any doubt reads it again. */
   async #connectedClients(token: string): Promise<number | undefined> {
-    const list = await this.#get(token, '/api/v1/sessions');
-    const sessions = list !== null && typeof list === 'object' && 'sessions' in list && Array.isArray(list.sessions) ? list.sessions : undefined;
-    if (sessions === undefined || sessions.length > 64) return undefined;
+    const now = this.#now();
+    if (!this.#sessions || now - this.#sessions.at >= GatewayPresence.listMs) {
+      this.#sessions = undefined;
+      const ids = await this.#bundleSessions(token);
+      if (ids === undefined) return undefined;
+      if (!ids.length) return 0; // none yet: the first bootstrap creates it, and the next call must see it
+      this.#sessions = { ids, at: now };
+    }
     let total = 0;
-    for (const session of sessions) {
-      const id = this.#bundleSession(session);
-      if (id === null) continue;
-      if (id === undefined) return undefined;
-      const count = await this.#count(token, `/api/v1/sessions/${id}/status`, 'browser_clients');
-      if (count === undefined) return undefined;
+    for (const id of this.#sessions.ids) {
+      const count = await this.#count(token, `/api/v1/sessions/${id}/status`, 'browser_clients').catch(() => undefined);
+      if (count === undefined) { this.#sessions = undefined; return undefined; }
       total += count;
     }
     return total;
+  }
+
+  /** The bundle's sessions as GatewayAdmin adopts them: its label, not stopped. Normally exactly one, or none yet. */
+  async #bundleSessions(token: string): Promise<string[] | undefined> {
+    const list = await this.#get(token, '/api/v1/sessions');
+    const sessions = list !== null && typeof list === 'object' && 'sessions' in list && Array.isArray(list.sessions) ? list.sessions : undefined;
+    if (sessions === undefined || sessions.length > 64) return undefined;
+    const ids: string[] = [];
+    for (const session of sessions) {
+      const id = this.#bundleSession(session);
+      if (id === undefined) return undefined;
+      if (id !== null) ids.push(id);
+    }
+    return ids;
   }
 
   /** A non-negative integer field of one loopback reply. */

@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { GatewayPresence, type PresenceFetch } from '../server/idle-suspend/presence.ts';
 
 const bundle = '0f9c2a64-3c1e-4c64-9d8e-7b0b3f2c1a11';
@@ -30,6 +32,30 @@ test('counts the connected clients of the bundle session with the gateway token,
   assert(requests.every(request => request.authorization === 'Bearer synthetic-token'));
 });
 
+test('the session list is reused for 30 s, and read again after a failed status or while there is no session', async () => {
+  const replies: Record<string, unknown> = {
+    ...sessions({ id: bundle, labels: { application: 'browserpane-hermes' } }),
+    [`/api/v1/sessions/${bundle}/status`]: { browser_clients: 1 },
+  };
+  const { fetchFn, requests } = gateway(replies);
+  let clock = 0;
+  const presence = new GatewayPresence({ fetchFn, readToken: async () => 'token', now: () => clock });
+  const lists = () => requests.filter(request => request.url.endsWith('/sessions')).length;
+  assert.deepEqual([await presence.viewers(), await presence.viewers(), lists(), requests.length], [1, 1, 1, 3]);
+  clock = 29_999;
+  await presence.viewers();
+  assert.equal(lists(), 1);
+  clock = 30_000;
+  await presence.viewers();
+  assert.equal(lists(), 2);
+  delete replies[`/api/v1/sessions/${bundle}/status`]; // the gateway restarted with a new session
+  assert.equal(await presence.viewers(), undefined);
+  replies['/api/v1/sessions'] = { sessions: [] };
+  assert.equal(await presence.viewers(), 0);
+  assert.equal(await presence.viewers(), 0);
+  assert.equal(lists(), 4, 'An empty list is never reused: the first bootstrap creates the session');
+});
+
 test('no session yet means nobody is connected', async () => {
   const { fetchFn } = gateway(sessions());
   assert.equal(await new GatewayPresence({ fetchFn, readToken: async () => 'token' }).viewers(), 0);
@@ -57,4 +83,27 @@ test('whenever the gateway cannot tell, presence is unknown rather than zero', a
   }
   const rejecting: PresenceFetch = async () => { throw new Error('connection refused'); };
   assert.equal(await new GatewayPresence({ fetchFn: rejecting, readToken: async () => 'token' }).viewers(), undefined);
+});
+
+test('the built-in loopback client reads the real HTTP replies, and refuses errors and oversized replies', async t => {
+  const seen: (string | undefined)[] = [];
+  let mode: 'ok' | 'error' | 'huge' = 'ok';
+  const server = createServer((request, response) => {
+    seen.push(request.headers.authorization);
+    if (mode === 'error') { response.writeHead(503).end('starting'); return; }
+    if (mode === 'huge') { response.end(`{"sessions":[${'0,'.repeat(600_000)}0]}`); return; }
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify(request.url === '/api/v1/sessions'
+      ? { sessions: [{ id: bundle, labels: { application: 'browserpane-hermes' } }] } : { browser_clients: 3 }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const api = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const presence = () => new GatewayPresence({ api, readToken: async () => 'synthetic-token' });
+  assert.equal(await presence().viewers(), 3);
+  assert(seen.every(value => value === 'Bearer synthetic-token'));
+  mode = 'error';
+  assert.equal(await presence().viewers(), undefined);
+  mode = 'huge';
+  assert.equal(await presence().viewers(), undefined);
 });
