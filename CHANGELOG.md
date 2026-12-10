@@ -80,6 +80,35 @@ No runtime change. One user, one remote path, one Raspberry Pi 4.
   verdict.
 - Rebuild the browser and display images.
 
+## Unreleased — hidden viewers
+
+- Viewer (patch 0053): says when its tab is hidden or shown again, from the
+  browser's visibility event rather than a timer, and connects with
+  `hidden=1` when it starts hidden. On by default (`announceVisibility`);
+  a gateway without 0053 passes the message to the host, which logs
+  `failed to decode message` and ignores it. The bundled page reconnects at
+  once when shown without a connection (Chrome closes a frozen tab's).
+- Gateway (0053): `BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS` (off by default). On,
+  a hidden viewer gets no tiles or video but keeps sound, pointer and input,
+  is exempt from the 15-second heartbeat (its QUIC connection still ends it
+  when it is gone), and gets a full refresh when shown; while no viewer can
+  see the picture the host is told to stop capturing. Off, nothing changes.
+- Host (0054) and Vulkan worker: the CPU tile loop captures nothing while
+  told so, and in GPU mode the worker returns its leases and waits without
+  acknowledgement timeouts or retries. Deploy browser and display images
+  together before turning the setting on in GPU mode: an older worker stops
+  on the new command.
+- `GET http://127.0.0.1:8932/viewer-presence` on the gateway's existing
+  loopback admin listener answers `{"viewers":N,"present":M}`: connected
+  viewers, and those that can see the picture or were sent sound in the last
+  three seconds. Always on, loopback peers only, counts only.
+- Local evidence only (laptop, CPU mode): with the setting on, a hidden
+  viewer received no picture bytes, a CPU-starved hidden viewer that
+  reconnected four to five times in 90 seconds stayed connected, and the
+  picture was current about 0.1 s after showing. `npm run test:hidden`
+  checks it against a disposable container and runs in the viewer harness.
+  See `docs/OPTIMIZATIONS.md`; GPU mode and the Pi are untested.
+
 ## Unreleased — second hardware comparison
 
 No runtime change. One Raspberry Pi 4, wired LAN, single runs.

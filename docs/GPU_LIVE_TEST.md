@@ -701,6 +701,61 @@ for ten seconds (a debugger pause in the viewer tab) should show the park, a
 late-acknowledgement or retry line and the recovery line, with exact pixels
 after.
 
+### Hidden viewers
+
+With `BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS=1` on the browser service (see
+[CONFIGURATION.md](CONFIGURATION.md#hidden-viewers); off by default) the
+gateway sends a hidden viewer no picture, and when no connected viewer can see
+the picture it tells the host, which forwards a picture command (`0x11`,
+second byte `1`, third byte `1` to pause and `0` to resume, the rest zero) to
+the worker. On pause the worker drops all sender state and returns both leases
+as on an acknowledgement timeout, then captures nothing: no batch is awaited,
+so nothing times out, and there is no retry. Damage, late acknowledgements
+and refresh requests do not end the pause; only the resume command does,
+with a full refresh. A pause also ends an outage, so the next timeout starts
+again at 2 s. The loop check that no lease is held covers the pause as it
+covers parking. Each change is logged:
+
+```text
+GPU tail: no viewer can see the picture; paused, nothing captured or awaited
+GPU tail: a viewer can see the picture again; full refresh now
+```
+
+Without the setting the command is never sent. A worker without this change
+stops on it as on any malformed command, which restarts the display
+generation, so deploy the browser and display images together. Evidence is
+unit tests of the worker's state machine and loop model (a paused sender over
+an hour without an answer takes no lease, times nothing out and never
+retries; a pause ends an outage) and the
+worker's Docker build, plus the host's command mapping; not run on hardware.
+Why a hidden viewer led to acknowledgement timeouts, and the local CPU-mode
+measurements, are in "Hidden viewers" in [OPTIMIZATIONS.md](OPTIMIZATIONS.md).
+
+On a Pi in GPU mode, with the setting on and then off, and Chrome on the
+viewer's computer (not headless), a measurement would be:
+
+1. Start the viewer on a page that keeps changing (a playing muted video or an
+   animation), and read `curl -fsS http://127.0.0.1:8932/viewer-presence` in
+   the browser container: `{"viewers":1,"present":1}`.
+2. Hide the viewer for ten minutes, once by switching to another tab and once
+   by minimising the window (and, if possible, by locking the screen), so that
+   Chrome's once-a-minute timer throttling applies after five. Record the
+   presence answer (`"present":0` while hidden and silent), the browser and
+   display containers' CPU (`docker stats`), the bytes the Pi sends (interface
+   counters) and the worker's and gateway's log lines: the two above, `GPU
+   tail: ACK timeout`, `GPU tail: no answer while parked`, `heartbeat timeout,
+   deactivating session`, `browser read error`, `bounded egress lane full`,
+   and the `timeouts=` and `retries=` of `GPU tail stopped:`.
+3. Show the viewer and record the time until the picture shows the page's
+   current state and whether a click and a key press take effect at once.
+4. Repeat with the hidden page playing sound: it should stay connected, keep
+   its sound, count as present and get no picture.
+
+With the setting on, the expectation is zero timeouts, retries, heartbeat
+timeouts and reconnects while hidden, idle worker and host CPU and a full
+refresh on showing; with it off, the reported symptoms, if the trigger was the
+one described there.
+
 ### Stalled GPU device
 
 The recovery above assumes the device still executes jobs. One observed failure

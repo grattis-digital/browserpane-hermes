@@ -140,6 +140,13 @@ A viewer on a link with delay and some loss can try the opt-in
 congestion controller, and a separate stream that keeps the pointer and sound
 from waiting behind page updates. They are tested only on emulated links so far.
 
+The viewer tells the Pi when its tab is hidden. With the opt-in
+[hidden-viewer pause](docs/CONFIGURATION.md#hidden-viewers) a hidden tab keeps
+its sound and input but gets no picture, and the Pi stops capturing while no
+viewer can see it; a [presence endpoint](docs/CONFIGURATION.md#viewer-presence)
+inside the browser container reports how many viewers are connected and
+watching. Tested on a laptop only so far.
+
 **There is no viewer login or MCP authentication layer.** Anyone who can reach
 the viewer can control its logged-in browser. Keep it on a genuinely trusted
 network; never port-forward it to the Internet. MCP, browser debugging, and the

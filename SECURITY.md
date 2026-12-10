@@ -34,6 +34,10 @@ It lives in the browser container's mode-0700 runtime directory. The feature
 stops and continues Chromium's own processes with signals, as the same user.
 It adds no network listener, credential, capability or privilege; see
 [private control interfaces](docs/SECURITY.md#private-control-interfaces).
+The gateway's existing loopback admin listener also answers
+`/viewer-presence` with two counts, without a token, and refuses peers that are
+not loopback; the opt-in hidden-viewer pause adds no listener or credential.
+See [hidden viewers and presence](docs/SECURITY.md#hidden-viewers-and-presence).
 Opt-in compressed tile groups (`BPANE_TILE_GROUP=zstd`) are decompressed by the
 gateway and viewer within fixed bounds and add no listener or credential; see
 [compressed tile groups](docs/SECURITY.md#compressed-tile-groups).

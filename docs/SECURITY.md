@@ -537,6 +537,32 @@ snapshot; neither draws part of it. These are robustness bounds against a
 corrupt frame, not a defence against a compromised host, which can already
 draw anything.
 
+## Hidden viewers and presence
+
+`GET /viewer-presence` is a route on the gateway's existing admin listener,
+which the bundle binds to `127.0.0.1:8932` inside the browser container and
+does not publish; no listener, port or credential is added. The handler also
+checks the connecting address itself and answers `403` to any peer that is not
+loopback (an IPv4-mapped loopback address counts as loopback), so a changed `--api-bind` does not
+expose it. It needs no token, reads nothing from the request and returns only
+`{"viewers":N,"present":M}`. Any process in the browser container can read
+whether someone is watching, Chromium's renderers included in principle; the
+answer carries no CORS headers, so a web page cannot read it from a script.
+This is a supervision signal, not access control.
+
+The viewer's hidden/shown message and `hidden=1` grant nothing: they only stop
+the picture to that viewer under the opt-in pause. A viewer that says it is
+hidden while it is not loses its own picture, and the host's capture only while
+no other viewer can see. Each show asks for a full refresh, which any viewer
+could already ask for with a cache miss; the host's existing snapshot spacing
+applies to it in CPU mode. A hidden viewer is exempt
+from the gateway's 15-second heartbeat while the pause is on; its QUIC
+connection, with keep-alives every 3 s and a 30-second idle timeout, still ends
+it when its browser is gone. A hidden viewer that stays connected keeps its
+input rights, as before. A malformed message is dropped by the gateway and
+never reaches the host or the GPU worker; the host's command to the worker is
+built from a validated message only.
+
 ## Persistent data and shared files
 
 - `browser-data` mounts only into Chromium's container at `/data`; the profile

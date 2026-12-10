@@ -402,6 +402,59 @@ delay and loss" in [OPTIMIZATIONS.md](OPTIMIZATIONS.md)). Turn the settings on
 one at a time, and check the gateway's warnings and the viewer's console,
 before relying on them.
 
+## Hidden viewers
+
+From patch `0053` the viewer tells the gateway when its tab is hidden
+(another tab in front, the window minimised and, where the browser reports
+it, the window covered or the screen locked) and when it is shown again, and it connects with `hidden=1` when it starts hidden. The message
+is sent from the browser's `visibilitychange` event itself, not from a timer.
+What the gateway does with it is a setting, read from the browser container's
+environment like the [link settings](#viewer-link-quic):
+
+| Variable | Values | Default | Effect |
+| --- | --- | --- | --- |
+| `BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS` | `1`/`0` (also `true`/`false`, `on`/`off`, `yes`/`no`) | `0` | A hidden viewer gets no picture (tiles and video); its sound, pointer shape, clipboard and session messages continue and its input still works. The gateway's 15-second heartbeat does not apply to it, because a hidden page may run its own pings only once a minute and may fall behind in answering the gateway's; its QUIC connection decides instead (the gateway sends a keep-alive every 3 s and the connection ends after 30 s without an answer from the viewer's browser). While no connected viewer can see the picture, because all are hidden or none is connected, the host captures nothing: in CPU mode the tile loop looks every 100 ms whether that changed, in GPU mode the capture worker returns its leases and waits, without acknowledgement timeouts or retries. A viewer that is shown again gets a full refresh, and capture resumes. |
+
+Unset, the gateway behaves as before and only counts the hidden viewer as not
+present (below). Viewers that never say they are hidden (built before `0053`,
+or embedded with `announceVisibility: false`) count as visible and are treated
+as before. A viewer from `0053` on, against a gateway without it, has its
+message passed to the host, which logs `failed to decode message` at `warn`
+once per hide or show and ignores it.
+
+In GPU mode the setting needs the capture worker of the same source: the
+picture pause is a new command to the worker, and an older worker stops on an
+unknown command, which restarts the display generation. With the setting off
+the gateway never sends it. Build and deploy the browser and display images
+together, as for every GPU change (see
+[paired components](GPU_LIVE_TEST.md#paired-components)).
+
+What it fixes, what was measured and what was not are in "Hidden viewers" in
+[OPTIMIZATIONS.md](OPTIMIZATIONS.md); the GPU worker's part is in
+[GPU_LIVE_TEST.md](GPU_LIVE_TEST.md#hidden-viewers).
+
+### Viewer presence
+
+The gateway answers, on its existing admin listener inside the browser
+container (loopback, port 8932, never published), whether anyone is watching:
+
+```sh
+docker compose exec browserpane curl -fsS http://127.0.0.1:8932/viewer-presence
+# {"viewers":1,"present":0}
+```
+
+`viewers` is the number of connected viewer connections (a recording client
+counts as one); `present` is how many of them can see the picture, because
+they did not say they are hidden, or were sent sound in the last three
+seconds. A hidden tab that plays sound is therefore present; with the host's
+silence gate (`BPANE_AUDIO_SILENCE_GATE`, on by default) sound is sent only
+while it is audible, and with the gate off every viewer that receives audio
+counts as present. Both are `0` with no viewer. The answer is the same with
+or without the pause setting, needs no token and gives counts only; a peer
+that is not loopback gets `403`. It is meant for local supervision, such as
+suspending the GPU when nobody is watching; reading it once a second costs a
+lock and a sum over the connected viewers.
+
 ## Tile encoding
 
 Changed content that is not video leaves as lossless 64×64 tiles. In CPU

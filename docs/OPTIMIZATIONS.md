@@ -517,6 +517,116 @@ These figures are not Raspberry Pi or GPU-mode measurements. The design, the
 guarded health and GPU watchers, the trade-offs and the Pi checklist are in
 [IDLE_SUSPEND.md](IDLE_SUSPEND.md).
 
+## Hidden viewers (patches 0053, 0054)
+
+A viewer whose Chrome tab was hidden (another tab in front, the window
+minimised, the screen locked) was reported on a Raspberry Pi in GPU mode with
+acknowledgement timeouts of the capture worker and `heartbeat timeout,
+deactivating session` from the gateway, followed by reconnects. A hidden
+viewer should instead cost the Pi close to nothing and be current again soon
+after it is shown.
+
+**What a hidden tab does to the viewer.** Measured with a fresh headless
+Chrome driven over raw CDP (Playwright emulates focus, which keeps its pages
+visible) against a disposable CPU-mode container on a laptop. The viewer was
+hidden by bringing a second tab of its window to the front; minimising the
+window gave the same `hidden` state and the same timer behaviour. Chrome stops
+`requestAnimationFrame` in a hidden page and runs its timers at most once a
+second, and once a minute after five minutes hidden (intensive throttling;
+the tests shorten that grace period with
+`--enable-features=IntensiveWakeUpThrottling:grace_period_seconds/N`).
+Network reads are not throttled, and the viewer reads its stream, decodes
+tiles (in `MessageChannel` tasks), draws them, acknowledges GPU batches and
+answers the gateway's pings from those reads; only its own five-second ping
+runs on a timer, and only video display and recording use animation frames.
+Accordingly, seven minutes hidden with a page that changed every second gave no heartbeat
+timeout and no reconnect: the hidden viewer kept receiving and drawing about
+one batch a second, so it cost the host and the gateway what a visible one
+does.
+
+The symptoms need a hidden page that stops or falls behind:
+
+- **Frozen** (Chrome freezes some hidden tabs, for example with Energy Saver;
+  here `Page.setWebLifecycleState`): Chrome closes the page's WebTransport
+  session at once, the gateway logs `browser read error: not connected`, and
+  the viewer reconnects when the page runs again. Chrome does not freeze a
+  tab that plays sound.
+- **Starved** (a page in the container redrawing the whole screen on every
+  frame, and the hidden viewer's CPU slowed twentyfold through CDP, standing
+  in for a background tab on a busy computer): the viewer cannot keep up, the
+  gateway's queue for it fills (`bounded egress lane full; closing viewer for
+  snapshot reconnect`), it reconnects, and that repeats: four reconnects in 90
+  seconds hidden, and 3.1 s from showing the tab to its first batch.
+
+In GPU mode the same stall has two further effects, read from the code and
+not reproduced: the worker waits for each batch's acknowledgement, so a viewer
+that falls behind makes it time out after 5 s, park and retry; and the
+gateway's pings travel on the same stream behind the tile bytes the viewer has
+not read, so no answer comes back, while after five minutes hidden the
+viewer's own ping runs once a minute, and 15 seconds without any frame from
+the viewer end its session. What makes a hidden viewer on the user's desktop
+fall behind (lower priority of background tabs, a loaded or sleeping
+computer, a locked screen) was not established. Throttled timers and stopped
+animation frames do not by themselves stop the acknowledgements: the viewer
+does not use them for that.
+
+**Design.** A hidden viewer needs no picture but may need its sound, so it
+stays connected and says that it is hidden (`ViewerVisibility`, control tag
+`0x0D`, from patch `0053`), from the `visibilitychange` event, never from a
+timer, and again when it is shown; it connects with `hidden=1` when it starts
+hidden. A clean disconnect would have stopped its sound. With
+`BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS=1` (see
+[CONFIGURATION.md](CONFIGURATION.md#hidden-viewers); off by default) the
+gateway drops tiles and video for a hidden viewer, so there is nothing for it
+to fall behind on, and exempts it from its heartbeat, so neither its
+throttled pings nor a page that stalls ends it; the QUIC connection still ends
+a viewer that is gone. When no
+viewer can see the picture it tells the host, which stops its tile capture
+(CPU mode, patch `0054`) or forwards a picture command that makes the worker
+return its leases and wait without timeouts or retries (GPU mode). A viewer
+shown again gets a full refresh. The gateway counts connected and present
+viewers for a [presence endpoint](CONFIGURATION.md#viewer-presence) whatever
+the setting.
+
+The setting stays off by default although the hidden viewer's reconnect loop
+and the worker's timeouts are faults: with it on, a hidden viewer's picture
+pauses and the host stops capturing when nobody looks, which is a behaviour
+change for anything that relies on capture without a visible viewer, and in
+GPU mode it needs a worker that knows the new command.
+
+**Local evidence** (laptop, Docker, CPU mode, one run each, synthetic pages;
+`scripts/check-hidden-viewer.ts` and scripts of the same kind):
+
+| Case | Setting | Picture bytes while hidden | Reconnects while hidden | Heartbeat timeouts | Show to current picture |
+| --- | --- | --- | --- | --- | --- |
+| Counter changing 4×/s, 40 s hidden | unset | 212 kB (168 batches) | 0 | 0 | 518 ms |
+| Counter changing 4×/s, 40 s hidden | on | 0 (442 bytes of other frames) | 0 | 0 | 96 ms |
+| Full-screen redraw, viewer CPU ÷20, 90 s hidden | before `0053` | n/a | 4 | 0 | 3.1 s (first batch) |
+| Full-screen redraw, viewer CPU ÷20, 90 s hidden | unset | n/a | 5 | 0 | 4.1 s (first batch) |
+| Full-screen redraw, viewer CPU ÷20, 90 s hidden | on | 0 (918 bytes of other frames) | 0 | 0 | 108 ms (first batch) |
+| Frozen for 45 s of 90 s hidden | on | 0 | 1 (Chrome closed it) | 0 | 111 ms (first batch) |
+
+"Show to current picture" is the time from bringing the tab to the front until
+a pixel of the viewer showed the colour the page had been given while hidden.
+Hidden for 330 s with the setting on, timers throttled to once a minute after
+10 s: no picture bytes (3.6 kB of other frames), no reconnect or timeout, and
+the picture current 0.54 s after showing. That viewer still sent 198 frames
+while hidden, its own pings and its answers to the gateway's, so its
+heartbeat did not depend on the exemption there; the exemption is for a page
+that stops answering. In the frozen case the viewer reconnected after the
+freeze, still hidden and with `hidden=1`, and the host stayed paused until it
+was shown. A hidden tab playing a tone kept receiving sound (281 kB in 30 s)
+and no picture, stayed connected and counted as present. A click sent right
+after showing reached the page in 0.1 to 0.5 s, which includes the check's
+polling. The host logged
+`no viewer can see the picture: tile capture paused` and `... resumed` at
+`info` (the gateway's own lines are hidden by its fixed `warn` level). The
+check (also run by `scripts/test-viewer.ts`, with the setting on) and the unit
+tests (gateway egress over real QUIC, presence and pause, viewer messages,
+worker model) are the regression tests. GPU mode was not run: the worker's
+pause is covered by its unit tests and Docker build only. Nothing here was measured on a Raspberry Pi; see
+[GPU_LIVE_TEST.md](GPU_LIVE_TEST.md#hidden-viewers) for what to measure there.
+
 ## Historical Raspberry Pi evidence
 
 These are development measurements from the precursor implementation, not a

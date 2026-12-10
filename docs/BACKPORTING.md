@@ -103,6 +103,48 @@ the viewer reads, stops, drops or never reads the urgent stream), the new
 cases in `egress_lanes_tests.rs`, `session-stream-reader-runtime.test.ts` and
 `session.test.ts` with it.
 
+Patch `0053-viewer-visibility-pauses-the-picture.patch` follows `0052` and adds
+one control message, `ViewerVisibility { hidden }` (tag `0x0D`, one byte `0` or
+`1`; `0x0A` to `0x0C` belong to protocol negotiation, and the gateway reads a
+first control frame of `0x0A` as a hello). The viewer (`BpaneSession`, option
+`announceVisibility`, default on) sends it from `visibilitychange` when the
+page's visibility changed since it last said so, never as the connection's
+first frame (a ping goes first if nothing else has), and adds `hidden=1` to
+its connect URL when it starts hidden (`SessionTransportConnectOptions.hidden`;
+older gateways ignore unknown parameters). The gateway reads the message in
+`transport/ingress.rs` before any other handling and never forwards a
+viewer's copy to the host; a malformed one from an unvalidated legacy viewer
+is dropped. `transport/negotiation.rs` accepts it without a capability.
+`session_hub/presence.rs` keeps one `ViewerPresence` per client (hidden, time
+of the last audio frame queued for it, whether the pause applies) and the
+hub's view of the host's pause; `membership.rs` registers and removes it and
+skips the join repaint of a viewer that joins hidden under the pause.
+`session_registry.rs` sums the counts for `GET /viewer-presence` (`api/presence.rs`,
+merged in `api/router.rs`; `api.rs` serves with connect info so the handler can
+refuse non-loopback peers). With `--pause-hidden-viewers`
+(`BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS`, `config/gateway.rs`, passed through
+`app/builders/runtime.rs`), `transport/egress.rs` drops tile and video frames
+for a hidden viewer, `transport/session.rs` exempts its connection from the
+heartbeat (ending the exemption restarts the timeout), the hub sends the
+host `ViewerVisibility { hidden: true }` when no connected viewer can see the
+picture and `false` when one can again, and a viewer that is shown gets a
+full refresh. Without the setting the gateway sends the host nothing new and
+only counts. Backport the protocol tests in `frame/tests/control.rs`, the
+gateway's `session_hub/tests/presence.rs`, `transport/egress_hidden_tests.rs`
+(a real loopback QUIC connection to a synthetic host), the request, ingress,
+session, API and configuration cases and the `page visibility` cases of the
+viewer's `session.test.ts` with it.
+
+Patch `0054-host-pauses-capture-while-no-viewer-sees.patch` is the host's half
+and needs `0053`'s message. `message_dispatch` stores the gateway's
+`ViewerVisibility` in an `AtomicBool` that `session.rs` shares with the CPU
+tile thread; `tile_loop/pause.rs` makes the loop end an active H.264 region,
+capture nothing and look again every 100 ms while it is set, and on resume
+forget its previous frame and force a full refresh. In GPU mode `gpu_tail.rs`
+maps the message to the worker's picture command `0x11`; the worker side is
+tracked source in `native/vulkan-lease/src/live/{state,park,main}.rs`, not a
+patch, and must ship with it. Backport the `gpu_tail.rs` command tests with
+it.
 Patch `0057-video-hint-follows-the-active-tab-and-the-worker-frame-size.patch`
 changes the host only; no frame format, listener or default changes. Two fixes
 make the documented video path engage:
@@ -484,6 +526,8 @@ Paths below are relative to upstream `code/`. Host means
 | 0048 opt-in compressed tile groups | Protocol `types.rs`, `frame/{tile,tile_group}.rs`, `frame/tile/decode.rs`; host `tiles/group.rs`, `tile_loop/{mod,emit}.rs`, `gpu_tail.rs`, `config/`; gateway `transport/{tile_group,egress,negotiation,request,session_task,link_bench}.rs`; client `render/tile-group.ts`, `session-frame-router-runtime.ts`, `session-transport-runtime.ts` | `BPANE_TILE_GROUP=zstd` groups each batch's draw commands into zstd frames; viewers offer them, the gateway expands them for any viewer that did not |
 | 0049 tile groups leave dense tiles out | Host `tiles/group.rs`, `gpu_tail.rs`, `config/`, `tile_loop/mod.rs`; tests in gateway `transport/tile_group_tests.rs` and client `tile-group.test.ts` | In GPU mode `zstd` sends QOI tiles of 1.5 bytes a pixel or more as they are and forwards each run as soon as a command ends it; `zstd-all` groups every tile as `0048` did |
 | 0052 urgent stream falls back to the main stream | Gateway `transport/{egress,egress_lanes}.rs`; client `session-stream-reader-runtime.ts`, `session-runtime-factory.ts`, `session/bpane-session.ts` | A failed, stopped, unread or unopenable urgent stream logs one warning and its frames take the main stream; the viewer cancels streams it stops reading and reconnects when its main stream fails |
+| 0053 viewer visibility pauses the picture | Protocol `types.rs`, `frame/control.rs`; gateway `session_hub{,/presence,/membership,/types}.rs`, `session_registry.rs`, `api{,/presence,/router}.rs`, `config/gateway.rs`, `app/builders/runtime.rs`, `transport/{ingress,egress,negotiation,request,session,session_task}.rs`; client `protocol.ts`, `bpane-types.ts`, `session-transport-runtime.ts`, `session/bpane-session.ts` | The viewer says when its page is hidden or shown; opt-in, the gateway then sends a hidden viewer no picture, exempts it from the heartbeat and pauses the host while nobody can see; a loopback endpoint counts connected and present viewers |
+| 0054 host pauses capture while no viewer sees | Host `message_dispatch/mod.rs`, `session.rs`, `tile_loop/{mod,pause,run,h264_region}.rs`, `gpu_tail.rs` | CPU tile capture stops while the gateway reports no viewer that can see; in GPU mode the message becomes the worker's picture command |
 | 0057 video hint follows the active tab and the worker frame size | Host `cdp_video.rs`, `cdp_video/{probe_stats,target_selection_tests,hint_retry_tests}.rs`, `gpu_video.rs`, `gpu_video_tests.rs`, `gpu_output.rs`, `gpu_tail.rs` | The probe follows the visible active tab with or without focus and stops scanning at it; GPU hints name the worker's frame size; opt-in `BPANE_VIDEO_STATS` lines and `BPANE_CDP_HINT_HOLD_MS` |
 | 0058 viewer counts why video was dropped | Client `nal.ts`, `session-video-decoder-runtime.ts`, `session/bpane-session.ts` and their tests | `getVideoDropStats()`: NAL reassembly counts and dropped frames by reason |
 
