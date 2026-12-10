@@ -517,6 +517,29 @@ the slowest picture at 0.26–0.70 s against about 0.1 s for a typical one. A
 second without idle time therefore happens in both modes on a still page;
 what distinguishes the stalled runs is that it repeats for every picture.
 
+A later window caught the stall with the probe. Four paced GPU runs at
+1920×1080 and 30 Hz, one after the other on the same images:
+
+| Run | Pictures (`generateMs`) | Slowest picture | Idle callbacks in 2 s | Of those by timeout |
+| --- | --- | --- | --- | --- |
+| 1 | 49.3 s | 6.1 s | 2 | 2 |
+| 2 | 37.4 s | 2.8 s | 2 | 2 |
+| 3 | 3.5 s | 0.30 s | 33 | 0 |
+| 4 | 3.7 s | 0.43 s | 24 | 1 |
+
+In the stalled runs the still page was given no idle period at all: both
+callbacks of the two seconds came by their one-second timeout. That is the
+state before the first picture, so the stall is a condition of the session,
+not of the pictures, and work that waits for idle time then proceeds only on
+its timeouts, about a second at a time, which is what 36 pictures in 37 to
+49 s amount to. Key press to pixel times, update rates and every pixel
+comparison of those two runs were like the other two, so the display path
+itself was not slow. The two stalled runs were the first two of the window
+and differed in `BPANE_BACKGROUND_TABS` (`run`, then `throttle`), as did the
+two that followed, so that setting is not the cause. What puts a session into
+this state is still open; with the probe a stalled session can now be told
+in two seconds, which makes it practical to trace only those.
+
 ## Keeping the GPU awake between inputs
 
 The Pi's V3D device uses runtime power management: the kernel suspends it a
@@ -755,6 +778,14 @@ With the setting on, the expectation is zero timeouts, retries, heartbeat
 timeouts and reconnects while hidden, idle worker and host CPU and a full
 refresh on showing; with it off, the reported symptoms, if the trigger was the
 one described there.
+
+A first run on one Raspberry Pi 4 in GPU mode with the setting on covered only
+the case of no viewer at all: when the pilot's viewer left and returned, the
+worker logged `no viewer can see the picture; paused, nothing captured or
+awaited` and `a viewer can see the picture again; full refresh now`, its
+closing line had `timeouts=0 retries=0`, and the pixel comparison after the
+return matched. The four steps above, with a hidden tab of a desktop Chrome,
+are not run yet.
 
 ### Stalled GPU device
 
@@ -1294,6 +1325,18 @@ this source:
   Small effect.
 - Full-screen video, audio/video synchronization and a viewer that reports
   whether its decoder is hardware-backed are untouched.
+
+A first run of the pilot's video workload on one Raspberry Pi 4, in CPU mode
+(the pilot has no hardware encoder device), found the region: the minute's
+line was `video hint probe: polls=607 video=175 other=432 retries=0
+failures=0 … switches=1 staleGaps=0`, and in the 30 s window the viewer
+dropped nothing (`droppedFrames`, every drop reason and incomplete NAL units
+all 0). The page painted 33.5 frames a second and its video element presented
+24.2, while the viewer was sent and decoded 61.6 frames a second and committed
+56.4: in CPU mode the encoder ran at about twice the rate of the video it
+carried. Matching it to the region's own rate would save encoder time on the
+device; not built. The GPU hint path, the worker's gate line and the hardware
+encoder were not part of that run.
 
 ## Security and validation
 

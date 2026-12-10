@@ -254,9 +254,34 @@ used the build just before the cheaper presence poll.
   succeeded in 472 ms together. The resume took 65 ms.
 - The container did not restart.
 
+## First run on a Raspberry Pi
+
+One Raspberry Pi 4 on a wired LAN, a disposable render-pilot session at
+1920×1080 with a 10 s idle time, once in CPU mode and once in GPU mode
+(`restCheck`, see `scripts/render-pilot/README.md`). After its workloads the
+pilot's viewer left for 36 s and returned.
+
+| | CPU mode | GPU mode |
+| --- | --- | --- |
+| Processes frozen | 11 | 13 |
+| Docker health and `/healthz` while resting | healthy, `browser=resting` | healthy, `browser=resting` |
+| Rested before the viewer returned | 27 s | 26 s |
+| Resume (`resumeMs`, `reason=viewer`) | 52 ms | 34 ms |
+| Returning viewer connected at its size | 247 ms | 218 ms |
+| Full pixel comparison after the return | matched | matched |
+
+In GPU mode the pilot's GPU status check passed after the return, the V3D
+device kept completing jobs, and the capture worker logged its pause and its
+full refresh with no acknowledgement timeout.
+
+That is one run per mode with a still page and a short rest. It does not cover
+a page that is drawing when it is frozen, rests of many minutes, a wake by a
+tool call on the device, repeated cycles, or the persistent profile; the
+checklist below still applies to those.
+
 ## Raspberry Pi checklist
 
-Not yet run on a Pi, in CPU or GPU mode. Use a disposable test session, not the
+Beyond that first run, nothing here was run on a Pi. Use a disposable test session, not the
 live profile. Run the steps once in CPU mode, then again with the GPU layer.
 Run every `docker compose` command with the same Compose files that started the
 session. Check each step in order:

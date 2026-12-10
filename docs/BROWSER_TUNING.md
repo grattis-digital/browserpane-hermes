@@ -356,6 +356,21 @@ list that the host takes as the active tab; engaging the foreground tab does,
 as the old attach did. Whether the viewer behaves the same with a person at
 it needs the Pi check below.
 
+### On the device
+
+One Raspberry Pi 4 on a wired LAN, GPU mode at 1920×1080, the render pilot
+twice with `run` and twice with `throttle`, alternating. The pilot has one tab
+and clicks into its page before it measures, so this shows only that the
+viewer's input and picture paths are no slower with `throttle` once the page
+has focus; it says nothing about the CPU that background tabs save there.
+
+| | `run` | `throttle` |
+| --- | --- | --- |
+| Key press to pixel, median per phase (ms) | 68, 76, 87, 81 and 71, 83, 87, 81 | 64, 80, 85, 82 and 72, 80, 86, 83 |
+| Batches per second: layers, canvas, repaint, scroll | 16.8, 7.5, 6.3, 18.0 and 16.2, 7.5, 6.3, 17.4 | 15.7, 7.2, 6.3, 18.4 and 16.3, 7.6, 5.9, 18.4 |
+
+Every pixel comparison passed in all four runs.
+
 ### Rerunning
 
 `npm run test:background-tabs [image]` creates three disposable containers of

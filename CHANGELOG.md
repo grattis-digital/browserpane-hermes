@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — first hardware runs of the idle-cost round
+
+No runtime change. One Raspberry Pi 4, wired LAN, single runs.
+
+- Idle rest: in CPU and in GPU mode the browser rested, stayed healthy, and
+  was back 52 and 34 ms after the viewer returned, with a matching picture;
+  see `docs/IDLE_SUSPEND.md`.
+- Background tabs: `throttle` and `run` gave the same key press to pixel times
+  and update rates in the pilot; see `docs/BROWSER_TUNING.md`.
+- The idle probe caught the stall of page work that waits for idle time: in
+  two of four GPU runs a still page got no idle period at all; see
+  `docs/GPU_LIVE_TEST.md`.
+- The render pilot gained `backgroundTabs`, `pauseHiddenViewers`, `videoStats`,
+  `hintHoldMs`, `idleSuspendS` and `restCheck`.
+
 ## Unreleased — remote trial of the link settings
 
 No runtime change. One user, one remote path, one Raspberry Pi 4.
