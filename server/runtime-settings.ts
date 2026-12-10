@@ -26,6 +26,23 @@ export class RuntimeSettings {
     return path;
   }
 
+  /**
+   * Seconds without a viewer or an MCP tool call before Chromium is frozen; 0 (unset, empty or `0`) never freezes it.
+   * Only the compact MCP engine wakes the browser for a tool call, so the Playwright backend refuses the setting.
+   */
+  static idleSuspendSeconds(env: Environment): number {
+    const value = env.BPANE_IDLE_SUSPEND_AFTER_S ?? '';
+    if (value === '' || value === '0') return 0;
+    const seconds = /^[1-9][0-9]{1,4}$/.test(value) ? Number(value) : Number.NaN;
+    if (!(seconds >= 10 && seconds <= 86400)) {
+      throw new ConfigurationError('BPANE_IDLE_SUSPEND_AFTER_S', 'must be 0 (off) or whole seconds from 10 to 86400');
+    }
+    if ((env.BPANE_MCP_MODE ?? 'compact') !== 'compact') {
+      throw new ConfigurationError('BPANE_IDLE_SUSPEND_AFTER_S', 'requires BPANE_MCP_MODE=compact, whose tool calls wake the browser');
+    }
+    return seconds;
+  }
+
   static fromEnvironment(env: Environment): Readonly<RuntimeConfiguration> {
     const origin = this.#httpsOrigin(env.VIEWER_ORIGIN, 'VIEWER_ORIGIN', env.BPANE_PIPELINE_TEST === '1');
     const gateway = this.#httpsOrigin(env.GATEWAY_URL, 'GATEWAY_URL');
