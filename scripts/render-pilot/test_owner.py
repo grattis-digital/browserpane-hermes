@@ -10,10 +10,12 @@ from run import RenderServer
 class OwnerTests(unittest.TestCase):
     def test_diagnostics_and_damage_readback_require_explicit_boolean_flags(self):
         self.assertEqual(RenderOwner.features_from({}), {key: False for key in
-            ("damageReadback", "damageAnalysis", "captureTimings", "nativeDamageTrace", "stockGpuTrace", "stockGpuWorkloads", "heavyWorkloads")})
+            ("damageReadback", "damageAnalysis", "captureTimings", "nativeDamageTrace", "stockGpuTrace", "stockGpuWorkloads", "heavyWorkloads",
+             "videoWorkload")})
         self.assertEqual(RenderOwner.features_from({"damageReadback": True})["damageReadback"], True)
         for value in ("1", 1, None, [], {}):
-            for key in ("captureTimings", "damageAnalysis", "damageReadback", "nativeDamageTrace", "stockGpuTrace", "stockGpuWorkloads", "heavyWorkloads"):
+            for key in ("captureTimings", "damageAnalysis", "damageReadback", "nativeDamageTrace", "stockGpuTrace", "stockGpuWorkloads", "heavyWorkloads",
+                        "videoWorkload"):
                 with self.assertRaises(AssertionError):
                     RenderOwner.features_from({key: value})
 
@@ -35,6 +37,15 @@ class OwnerTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "Heavy workloads cannot mix", msg=extra):
                 RenderOwner.features_from({"heavyWorkloads": True, **extra})
             self.assertFalse(RenderOwner.features_from(extra)["heavyWorkloads"])
+
+    def test_video_workload_is_opt_in_and_rejects_tracing_and_timing_logs(self):
+        self.assertFalse(RenderOwner.features_from({})["videoWorkload"])
+        for extra in ({}, {"heavyWorkloads": True}, {"stockGpuWorkloads": True}):
+            self.assertTrue(RenderOwner.features_from({"videoWorkload": True, **extra})["videoWorkload"])
+        for extra in ({"captureTimings": True}, {"nativeDamageTrace": True},
+                      {"stockGpuTrace": True, "stockGpuWorkloads": True}):
+            with self.assertRaisesRegex(AssertionError, "video workload cannot mix", msg=extra):
+                RenderOwner.features_from({"videoWorkload": True, **extra})
 
     def test_rendering_experiments_accept_only_qualified_flags_and_resources(self):
         self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60,

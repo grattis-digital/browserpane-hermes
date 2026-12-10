@@ -464,6 +464,52 @@ change: not their duration within the owner's 15-minute deadline, not their
 memory or GPU-process behaviour, and not whether the browser reports
 presentation times under either display.
 
+## Video workload
+
+`videoWorkload: true` (a JSON boolean, default false, recorded in the owner
+record and in the report's `owner.features`) appends one phase after every
+other workload of the run, which therefore run exactly as they do without it.
+One viewer key press (`v`) starts a synthetic video in the token-checked tab: a
+960 × 540 `<video>` at a fixed position, fed by a canvas stream that the page
+paints 30 times a second with a frame number, a moving square and a changing
+hue. After it has played for a second the controller reads the counters at
+both ends, waits 30 seconds, reads them again and stops the video with `b`. A
+page-side deadline stops it after two minutes if the controller disappears.
+Nothing is requested from a network.
+
+The report's `videoWorkload` holds `before` and `after` (the viewer's own
+counters: `getSessionStats().video`, `getVideoPresentationStats()` and, where
+the viewer has patch 0058, `getVideoDropStats()`), `pageBefore` and
+`pageAfter` (frames the page painted and frames its video element
+presented), `counts` (the differences over the window, with any counter one
+side lacks as `null`), `perSecond`, the owner's resource deltas and a fixed
+`scope` text. It holds no verdict and no target: it says how many frames each
+end counted, not whether the host chose the video path. That is the host's
+and the display's decision and is in their logs; with `BPANE_VIDEO_STATS=1`
+the lines `video hint probe:`, `GPU video hints:` and `GPU video gate:` say
+why (see `docs/GPU_LIVE_TEST.md`, "Where video frames are lost"). In `cpu`
+mode the region needs `BPANE_H264_MODE=video_tiles` (the bundle's value); in
+`gpu-tail` mode it needs the video layer (`compose.gpu-video.yaml`). Without either the
+video is carried as tiles and the viewer's video counters stay at zero.
+
+`videoWorkload` can be combined with `heavyWorkloads`, `stockGpuWorkloads`,
+`frameSize` and the rendering experiments; it is rejected together with
+`captureTimings`, `stockGpuTrace` and `nativeDamageTrace`, whose logs or traces
+would cover the half minute of video. Copy `video-fixture.ts`, `cdp.ts`,
+`fixture.ts` and `owner.py` into the owned `code/` directory; a directory
+without them stops the run when the phase begins, with a message that names
+the files to copy.
+
+- One run is one sample. Thirty seconds of a synthetic picture say nothing
+  about a site's player, its codec or its frame rate, and the pace of a
+  canvas stream on a loaded Pi is not measured by this change.
+
+`node scripts/render-pilot/video-fixture-check.ts` runs the fixture in a fresh
+local headless Chrome on `about:blank` and checks the page logic only: single
+trusted start, the element's size and position, painted and presented frames,
+no requests, and that stopping removes everything. It uses no remote host and
+no capture pipeline.
+
 ## Network and lifecycle boundary
 
 Only the exact two selected original destination IP/ports enter the owned

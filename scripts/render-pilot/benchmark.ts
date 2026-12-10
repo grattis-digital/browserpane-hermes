@@ -16,6 +16,7 @@ import { StockInputSummary, type InputBreakdown } from './stock-input-summary.ts
 import { PilotTab } from './single-tab.ts';
 import { HeavyWorkloads, type HeavyPhase } from './heavy-workloads.ts';
 import { PageWorkloads, type PageReport } from './page-workloads.ts';
+import { VideoWorkload, type VideoPhase } from './video-workload.ts';
 import { FrameSize } from './frame-size.ts';
 
 // The config file and every owner reply are untrusted JSON: any field of a non-nullish value can be read as unknown.
@@ -31,6 +32,7 @@ type Report = { date: string; phases: Phase[]; passed: boolean; scope: string; a
   owner?: unknown; samplePauseMs?: number; frameSize?: string; diagnosticOnly?: boolean; tabState?: unknown; remoteGpu?: Fields; remoteGpuAfter?: Fields;
   viewerVersion?: string; errors?: string[]; viewerConsole?: string[]; downloads?: string[]; geometry?: FixtureState; viewerRenderer?: unknown;
   coldOracle?: OracleMatch; controlRoundTripBefore?: RoundTrip; controlRoundTripAfter?: RoundTrip; stockWorkloads?: StockPhase[]; heavyWorkloads?: HeavyPhase[]; pageWorkloads?: PageReport;
+  videoWorkload?: VideoPhase;
   idle?: { resources: ResourceDelta; pipeline: PipelineObservation }; nativeDamageTrace?: Fields; nativeDamageOracle?: OracleMatch;
   gpuLifecycle?: { width: number; height: number }[]; gpuResizeOracle?: OracleMatch; gpuReconnectOracle?: OracleMatch;
   captureTimings?: ReturnType<typeof CaptureTimingSummary.parse>; readback?: ReturnType<typeof ReadbackDiagnostics.parse>;
@@ -183,6 +185,11 @@ try {
     // The page workloads follow the four heavy ones, so those run exactly as they did without them.
     report.pageWorkloads = PageWorkloads.report();
     await PageWorkloads.run(page, rpc, { token: ready.token, tabState: report.tabState, frame }, report.pageWorkloads);
+  }
+  if (ready.features.videoWorkload) {
+    // After every other workload, so they run exactly as they did without it. Filled in place like the others.
+    report.videoWorkload = VideoWorkload.report();
+    await VideoWorkload.run(page, rpc, { token: ready.token, tabState: report.tabState }, report.videoWorkload);
   }
   if (ready.features.nativeDamageTrace) {
     report.nativeDamageTrace = fields(await rpc.call('native-damage-trace'));
