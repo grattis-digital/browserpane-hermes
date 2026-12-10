@@ -1,0 +1,239 @@
+diff --git a/code/apps/bpane-host/src/gpu_tail.rs b/code/apps/bpane-host/src/gpu_tail.rs
+index 5743c8e..a170940 100644
+--- a/code/apps/bpane-host/src/gpu_tail.rs
++++ b/code/apps/bpane-host/src/gpu_tail.rs
+@@ -142,11 +142,29 @@ async fn forward(tiles: &mpsc::Sender<Frame>, frame: Frame) -> anyhow::Result<()
+     Ok(())
+ }
+ 
++/// The worker command that pauses (third byte 1) or resumes (0) capture.
++const COMMAND_PICTURE: u8 = 0x11;
++
+ fn command(frame: &Frame) -> anyhow::Result<Option<[u8; 16]>> {
++    let mut bytes = [0u8; 16];
++    // Sent by the gateway only under its hidden-viewer pause: no viewer can
++    // see the picture, or one can again. Paused, the worker drops what is in
++    // flight, captures nothing and waits for no acknowledgement; resumed, its
++    // next packet is a full refresh.
++    if frame.channel == ChannelId::Control && frame.payload.first() == Some(&0x0D) {
++        let Ok(Message::Control(ControlMessage::ViewerVisibility { hidden })) =
++            Message::from_frame(frame)
++        else {
++            return Ok(None); // the host's decoder reports it
++        };
++        bytes[0] = COMMAND_PICTURE;
++        bytes[1] = 1;
++        bytes[2] = u8::from(hidden);
++        return Ok(Some(bytes));
++    }
+     if frame.channel != ChannelId::Tiles {
+         return Ok(None);
+     }
+-    let mut bytes = [0u8; 16];
+     match TileMessage::decode(&frame.payload)? {
+         TileMessage::GpuAck { .. } => bytes[..15].copy_from_slice(&frame.payload),
+         TileMessage::CacheMiss { .. } => {
+@@ -237,6 +255,18 @@ mod tests {
+             [9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+         );
+         assert!(command(&TileMessage::BatchEnd { frame_seq: 2 }.to_frame()).is_err());
++        for (hidden, flag) in [(true, 1), (false, 0)] {
++            let picture = ControlMessage::ViewerVisibility { hidden }.to_frame();
++            assert_eq!(
++                command(&picture).unwrap().unwrap(),
++                [0x11, 1, flag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
++            );
++        }
++        let resize = ControlMessage::ResolutionRequest {
++            width: 640,
++            height: 480,
++        };
++        assert_eq!(command(&resize.to_frame()).unwrap(), None);
+         let mut bad = ack;
+         let mut payload = bad.payload.to_vec();
+         payload.push(0);
+diff --git a/code/apps/bpane-host/src/message_dispatch/mod.rs b/code/apps/bpane-host/src/message_dispatch/mod.rs
+index c048dff..6a03056 100644
+--- a/code/apps/bpane-host/src/message_dispatch/mod.rs
++++ b/code/apps/bpane-host/src/message_dispatch/mod.rs
+@@ -38,6 +38,7 @@ pub async fn run(
+     scroll_tx: &std::sync::mpsc::Sender<(i16, i16)>,
+     text_input_tx: &std::sync::mpsc::Sender<std::time::Instant>,
+     cache_miss_tx: &std::sync::mpsc::Sender<(u32, u16, u16, u64)>,
++    picture_paused: &std::sync::atomic::AtomicBool,
+ ) -> anyhow::Result<()> {
+     let mut ping_seq: u32 = 0;
+     let mut ping_timer = tokio::time::interval(std::time::Duration::from_secs(5));
+@@ -71,6 +72,11 @@ pub async fn run(
+                 match msg {
+                     Some(frame) => {
+                         match Message::from_frame(&frame) {
++                            // From the gateway: no viewer can see the picture
++                            // (`true`), or one can again. The tile loop reads it.
++                            Ok(Message::Control(ControlMessage::ViewerVisibility { hidden })) => {
++                                picture_paused.store(hidden, std::sync::atomic::Ordering::Relaxed);
++                            }
+                             Ok(Message::Control(ctrl)) => {
+                                 handle_control_ffmpeg(ctrl, &to_gateway, cmd_tx).await;
+                             }
+diff --git a/code/apps/bpane-host/src/session.rs b/code/apps/bpane-host/src/session.rs
+index ac2e08c..df86a32 100644
+--- a/code/apps/bpane-host/src/session.rs
++++ b/code/apps/bpane-host/src/session.rs
+@@ -247,6 +247,9 @@ pub async fn run_ffmpeg_session(
+     let (scroll_tx, scroll_rx) = std::sync::mpsc::channel::<(i16, i16)>();
+     let (text_input_tx, text_input_rx) = std::sync::mpsc::channel::<std::time::Instant>();
+     let (cache_miss_tx, cache_miss_rx) = std::sync::mpsc::channel::<(u32, u16, u16, u64)>();
++    // Set while the gateway says no viewer can see the picture.
++    let picture_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
++    let picture_paused_for_tiles = picture_paused.clone();
+ 
+     // Tile capture thread
+     let (tile_tx, mut tile_rx) = mpsc::channel::<Frame>(256);
+@@ -285,7 +288,7 @@ pub async fn run_ffmpeg_session(
+                 text_input_rx,
+                 cache_miss_rx,
+             ) {
+-                thread.run();
++                thread.with_picture_pause(picture_paused_for_tiles).run();
+             }
+         }))
+     };
+@@ -313,6 +316,7 @@ pub async fn run_ffmpeg_session(
+         &scroll_tx,
+         &text_input_tx,
+         &cache_miss_tx,
++        &picture_paused,
+     )
+     .await;
+ 
+diff --git a/code/apps/bpane-host/src/tile_loop/h264_region.rs b/code/apps/bpane-host/src/tile_loop/h264_region.rs
+index 2e4e5c2..6521b4f 100644
+--- a/code/apps/bpane-host/src/tile_loop/h264_region.rs
++++ b/code/apps/bpane-host/src/tile_loop/h264_region.rs
+@@ -28,6 +28,19 @@ fn end_h264_region(
+ }
+ 
+ impl super::TileCaptureThread {
++    /// Turns the encoder off and gives up the video region while the
++    /// picture is paused; the next update after it starts from nothing.
++    pub(super) fn stop_h264_for_pause(&mut self, now: std::time::Instant) {
++        end_h264_region(
++            &mut self.region_committer,
++            &mut self.h264_enabled,
++            &mut self.last_h264_toggle_at,
++            &self.tiles_active,
++            &self.cmd_tx,
++            now,
++        );
++    }
++
+     /// Update the FFmpeg capture region and H.264 enable/disable state.
+     pub(crate) fn update_h264_region(
+         &mut self,
+diff --git a/code/apps/bpane-host/src/tile_loop/mod.rs b/code/apps/bpane-host/src/tile_loop/mod.rs
+index e89bfba..d88b6e9 100644
+--- a/code/apps/bpane-host/src/tile_loop/mod.rs
++++ b/code/apps/bpane-host/src/tile_loop/mod.rs
+@@ -12,6 +12,7 @@ mod dirty_set;
+ mod emit;
+ pub(crate) mod frame_types;
+ mod h264_region;
++mod pause;
+ mod resize;
+ mod readback;
+ mod readback_choice;
+@@ -151,6 +152,9 @@ pub struct TileCaptureThread {
+     pub(crate) scroll_rx: std::sync::mpsc::Receiver<(i16, i16)>,
+     pub(crate) text_input_rx: std::sync::mpsc::Receiver<std::time::Instant>,
+     pub(crate) cache_miss_rx: std::sync::mpsc::Receiver<(u32, u16, u16, u64)>,
++    /// Set while the gateway says no viewer can see the picture (pause.rs).
++    pub(crate) picture_paused: Arc<AtomicBool>,
++    pub(crate) picture_was_paused: bool,
+ 
+     // ── Timing ───────────────────────────────────────────────────────
+     pub(crate) last_capture: std::time::Instant,
+@@ -323,6 +327,8 @@ impl TileCaptureThread {
+             scroll_rx,
+             text_input_rx,
+             cache_miss_rx,
++            picture_paused: Arc::new(AtomicBool::new(false)),
++            picture_was_paused: false,
+             last_capture: now,
+             last_resize_check: now - std::time::Duration::from_secs(1),
+         })
+diff --git a/code/apps/bpane-host/src/tile_loop/pause.rs b/code/apps/bpane-host/src/tile_loop/pause.rs
+new file mode 100644
+index 0000000..9ecc1fd
+--- /dev/null
++++ b/code/apps/bpane-host/src/tile_loop/pause.rs
+@@ -0,0 +1,55 @@
++//! No capture while the gateway says no viewer can see the picture.
++//!
++//! Only a gateway with its hidden-viewer pause on says so; otherwise the flag
++//! never changes and the loop runs as before. Paused, the loop reads no
++//! pixels, encodes nothing and turns the H.264 encoder off; it wakes ten
++//! times a second to see whether the picture is wanted again, and reads the
++//! damage events that arrived meanwhile so that they do not queue up. The
++//! first capture after it is a full one; the gateway asks for a full refresh
++//! for the viewer that wanted the picture again as well.
++
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use tracing::info;
++
++/// How often a paused loop looks whether the picture is wanted again.
++const PAUSED_POLL: Duration = Duration::from_millis(100);
++
++impl super::TileCaptureThread {
++    /// Shares the flag the gateway's messages set (`message_dispatch`).
++    pub(crate) fn with_picture_pause(mut self, paused: Arc<AtomicBool>) -> Self {
++        self.picture_paused = paused;
++        self
++    }
++
++    /// `true` while the picture is paused: the loop then captures nothing
++    /// this turn, after waiting [`PAUSED_POLL`].
++    pub(super) fn picture_pause_turn(&mut self) -> bool {
++        if self.picture_paused.load(Ordering::Relaxed) {
++            if !self.picture_was_paused {
++                self.picture_was_paused = true;
++                self.stop_h264_for_pause(Instant::now());
++                info!("no viewer can see the picture: tile capture paused");
++            }
++            std::thread::sleep(PAUSED_POLL);
++            if let Some(damage) = self.damage.as_mut() {
++                // Read and drop what changed; the full capture covers it.
++                damage.poll();
++                damage.force_refresh();
++            }
++            return true;
++        }
++        if self.picture_was_paused {
++            self.picture_was_paused = false;
++            // Nothing captured while paused was sent: begin with a full capture.
++            self.prev_frame = None;
++            if let Some(damage) = self.damage.as_mut() {
++                damage.force_refresh();
++            }
++            info!("a viewer can see the picture again: tile capture resumed");
++        }
++        false
++    }
++}
+diff --git a/code/apps/bpane-host/src/tile_loop/run.rs b/code/apps/bpane-host/src/tile_loop/run.rs
+index 5a99e55..3757b58 100644
+--- a/code/apps/bpane-host/src/tile_loop/run.rs
++++ b/code/apps/bpane-host/src/tile_loop/run.rs
+@@ -90,6 +90,9 @@ impl super::TileCaptureThread {
+             if self.tile_tx.is_closed() {
+                 return;
+             }
++            if self.picture_pause_turn() {
++                continue;
++            }
+             // ── Frame timing ─────────────────────────────────────
+             let frame_interval = select_capture_frame_interval(
+                 self.base_frame_interval,
