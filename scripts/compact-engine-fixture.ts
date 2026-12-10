@@ -14,6 +14,7 @@ import { ActionSteps } from '../server/compact/action-steps.ts';
 import { ActionRunner } from '../server/compact/action-runner.ts';
 import { FlowRunner } from '../server/compact/flow-runner.ts';
 import { PaneSession } from '../server/compact/session.ts';
+import { FocusLease } from '../server/compact/focus-lease.ts';
 import type { TabState } from '../server/compact/tab-state.ts';
 import type {
   ActOutcome, ActionStep, FlowOutcome, FlowStage, Observation, PaneContent, PaneToolName, PaneViewArgs, ReadData, TabRecord,
@@ -65,6 +66,7 @@ export class CompactEngineFixture {
   #context: BrowserContext | undefined;
   #browser: SharedBrowser | undefined;
   #executor: SerialExecutor | undefined;
+  #focus: FocusLease | undefined;
   #actions!: ActionRunner;
   readonly #sessions: FixtureSession[] = [];
   #counter = 0;
@@ -85,10 +87,15 @@ export class CompactEngineFixture {
     await this.#context.route('**/*', route => route.abort('blockedbyclient'));
     const [port] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n');
     assert.match(port!, /^\d+$/); // String.prototype.split always returns at least one element.
+    // As in the product (server/compact/main.ts): unset means throttle, which attaches without focus emulation and
+    // engages it per tool job. BPANE_BACKGROUND_TABS=run checks the emulation on every page instead.
+    const throttle = (process.env.BPANE_BACKGROUND_TABS || 'throttle') === 'throttle';
+    process.env.BPANE_PLAYWRIGHT_FOCUS_EMULATION = throttle ? 'off' : 'on';
     const connection = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
     // A CDP attachment exposes the browser's default context; without one start() below still throws, as before.
-    this.#browser = new SharedBrowser(connection, connection.contexts()[0]!, forwardDownload,
-      join(this.#temporary, 'shared'), maxTabs);
+    const context = connection.contexts()[0]!;
+    this.#browser = new SharedBrowser(connection, context, forwardDownload, join(this.#temporary, 'shared'), maxTabs);
+    this.#focus = throttle ? new FocusLease({ open: page => context.newCDPSession(page) }) : undefined;
     this.#browser.start(); this.#executor = new SerialExecutor();
     this.#actions = new ActionRunner(this.#browser, new ActionSteps(this.#browser, new SharedUploads(join(this.#temporary, 'shared'))), () => performance.now());
     return this;
@@ -106,7 +113,7 @@ export class CompactEngineFixture {
     const session = { lease, request: 0, engine: new PaneSession({ browser: this.#browser!, executor: this.#executor!,
       actions: this.#actions, observations,
       flow: new FlowRunner({ browser: this.#browser!, actions: this.#actions, observations }),
-      ledger: new RequestLedger(), lease }) };
+      ledger: new RequestLedger(), lease, focus: this.#focus }) };
     this.#sessions.push(session); return session;
   }
 
@@ -171,6 +178,7 @@ export class CompactEngineFixture {
     const errors: unknown[] = [], attempt = async (work: () => Promise<unknown>): Promise<void> => { try { await work(); } catch (error) { errors.push(error); } };
     for (const session of this.#sessions) await attempt(() => session.engine.close());
     this.#executor?.close();
+    this.#focus?.close();
     await attempt(async () => { await this.#browser?.disconnect(); });
     // The launcher oracle observes dialogs handled by a separate CDP client.
     // Pinned Playwright retains those now-stale Dialog objects in this context;
