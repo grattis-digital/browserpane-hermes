@@ -48,12 +48,15 @@ class OwnerTests(unittest.TestCase):
                 RenderOwner.features_from({"videoWorkload": True, **extra})
 
     def test_rendering_experiments_accept_only_qualified_flags_and_resources(self):
-        self.assertEqual(RenderOwner.lab_from({}), {"chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60,
+        self.assertEqual(RenderOwner.lab_from({}), {"backgroundTabs": "throttle", "pauseHiddenViewers": False, "idleSuspendS": 0,
+                                                    "videoStats": False, "hintHoldMs": 0,
+                                                    "chromiumFlags": [], "cpuShares": 128, "niceLimit": False, "refreshHz": 60,
                                                     "presentPacing": "off", "presentHoldMs": 100, "tailVariant": "lean",
                                                     "keepWarmMs": 0, "ackWindow": 1, "tileHistory": False,
                                                     "tileCodec": "zstd", "tileGroup": False,
                                                     "linkCongestion": "cubic", "linkUrgentStream": False})
-        chosen = {"chromiumFlags": ["--gpu-rasterization-msaa-sample-count=0", "--num-raster-threads=3",
+        chosen = {"backgroundTabs": "run", "pauseHiddenViewers": True, "idleSuspendS": 10, "videoStats": True, "hintHoldMs": 1500,
+                  "chromiumFlags": ["--gpu-rasterization-msaa-sample-count=0", "--num-raster-threads=3",
                                     "--default-tile-width=512", "--default-tile-height=512", "--enable-zero-copy"],
                   "cpuShares": 1024, "niceLimit": True, "refreshHz": 60, "presentPacing": "off", "presentHoldMs": 100,
                   "tailVariant": "lean", "keepWarmMs": 0, "ackWindow": 1, "tileHistory": False,
@@ -203,6 +206,13 @@ class OwnerTests(unittest.TestCase):
         for config in ({"mode": "gpu-tail", "tileCodec": "qoi"}, {"mode": "cpu", "tileCodec": "png"}, {"mode": "cpu", "tileCodec": None},
                        {"mode": "cpu", "tileGroup": "zstd"}, {"mode": "cpu", "tileGroup": 1},
                        {"mode": "cpu", "tileGroup": "zstd-all"}, {"mode": "cpu", "tileGroup": "ALL"}):
+            with self.subTest(config=config), self.assertRaises(AssertionError):
+                RenderOwner.lab_from(config)
+
+    def test_idle_cost_and_video_settings_are_bounded(self):
+        for config in ({"backgroundTabs": "off"}, {"backgroundTabs": True}, {"pauseHiddenViewers": 1}, {"idleSuspendS": 5},
+                       {"idleSuspendS": 121}, {"idleSuspendS": True}, {"idleSuspendS": 10.0}, {"videoStats": "1"},
+                       {"hintHoldMs": -1}, {"hintHoldMs": 3001}, {"hintHoldMs": "0"}):
             with self.subTest(config=config), self.assertRaises(AssertionError):
                 RenderOwner.lab_from(config)
 

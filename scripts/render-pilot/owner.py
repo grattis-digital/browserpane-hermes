@@ -100,6 +100,8 @@ class RenderOwner:
         history = config.get("tileHistory", False)
         codec, group = config.get("tileCodec", "zstd"), config.get("tileGroup", False)
         congestion, urgent = config.get("linkCongestion", "cubic"), config.get("linkUrgentStream", False)
+        tabs, pause, rest = config.get("backgroundTabs", "throttle"), config.get("pauseHiddenViewers", False), config.get("idleSuspendS", 0)
+        video_stats, hint_hold = config.get("videoStats", False), config.get("hintHoldMs", 0)
         assert type(flags) is list and len(flags) <= 8 and all(type(flag) is str for flag in flags), "Chromium flags must be a short list"
         assert all(any(re.fullmatch(pattern, flag) for pattern in cls.LAB_FLAGS) for flag in flags), "Unqualified Chromium flag"
         assert len({flag.split("=")[0] for flag in flags}) == len(flags), "Repeated Chromium flag"
@@ -133,6 +135,20 @@ class RenderOwner:
         # The gateway's link settings towards the viewer, in either mode.
         assert congestion in ("cubic", "bbr", "new-reno"), "linkCongestion must be cubic, bbr or new-reno"
         assert type(urgent) is bool, "linkUrgentStream must be a boolean"
+        # What tabs the MCP engine is not working in do while it is attached.
+        assert tabs in ("throttle", "run"), "backgroundTabs must be throttle or run"
+        # Whether the gateway stops the picture for viewers that say they are hidden.
+        assert type(pause) is bool, "pauseHiddenViewers must be a boolean"
+        # Seconds without a present viewer or tool call after which the browser rests; 0 never rests.
+        assert type(rest) is int and (rest == 0 or 10 <= rest <= 120), "idleSuspendS must be 0 or a whole number from 10 to 120"
+        # Per-minute counts of the video hint path, and how long a busy page's last video hint is repeated.
+        assert type(video_stats) is bool, "videoStats must be a boolean"
+        assert type(hint_hold) is int and 0 <= hint_hold <= 3000, "hintHoldMs must be a whole number from 0 to 3000"
+        return {"backgroundTabs": tabs, "pauseHiddenViewers": pause, "idleSuspendS": rest, "videoStats": video_stats, "hintHoldMs": hint_hold,
+                **cls.rendering_lab(flags, shares, nice, refresh, pacing, hold, variant, warm, window, history, codec, group, congestion, urgent)}
+
+    @staticmethod
+    def rendering_lab(flags, shares, nice, refresh, pacing, hold, variant, warm, window, history, codec, group, congestion, urgent):
         return {"chromiumFlags": flags, "cpuShares": shares, "niceLimit": nice, "refreshHz": refresh,
                 "presentPacing": pacing, "presentHoldMs": hold, "tailVariant": variant, "keepWarmMs": warm,
                 "ackWindow": window, "tileHistory": history, "tileCodec": codec, "tileGroup": group,
@@ -277,7 +293,8 @@ class RenderOwner:
                 "-e", "BPANE_GPU_TAIL_VARIANT=" + self.lab["tailVariant"],
                 "-e", "BPANE_GPU_KEEP_WARM_MS=" + str(self.lab["keepWarmMs"]),
                 "-e", "BPANE_GPU_ACK_WINDOW=" + str(self.lab["ackWindow"]),
-                "-e", "BPANE_GPU_TILE_HISTORY=" + str(int(self.lab["tileHistory"]))])
+                "-e", "BPANE_GPU_TILE_HISTORY=" + str(int(self.lab["tileHistory"])),
+                "-e", "BPANE_VIDEO_STATS=" + str(int(self.lab["videoStats"]))])
             self.ready("display")
             extra = [*self.gpu(), "--ipc=container:" + self.containers["display"], "--mount", "type=volume,src=" + self.volume + ",dst=/tmp/.X11-unix"]
         else:
@@ -304,6 +321,11 @@ class RenderOwner:
             "-e", "BPANE_TILE_GROUP=" + {False: "off", True: "zstd", "all": "zstd-all"}[self.lab["tileGroup"]],
             "-e", "BPANE_GATEWAY_QUIC_CONGESTION=" + self.lab["linkCongestion"],
             "-e", "BPANE_GATEWAY_QUIC_URGENT_STREAM=" + str(int(self.lab["linkUrgentStream"])),
+            "-e", "BPANE_BACKGROUND_TABS=" + self.lab["backgroundTabs"],
+            "-e", "BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS=" + str(int(self.lab["pauseHiddenViewers"])),
+            "-e", "BPANE_IDLE_SUSPEND_AFTER_S=" + str(self.lab["idleSuspendS"]),
+            "-e", "BPANE_VIDEO_STATS=" + str(int(self.lab["videoStats"])),
+            "-e", "BPANE_CDP_HINT_HOLD_MS=" + str(self.lab["hintHoldMs"]),
             "-e", "BPANE_RENDER_PILOT=" + self.token, "-e", "BPANE_PIPELINE_TEST=1",
             "-e", "BPANE_STOCK_GPU_TRACE=" + str(int(self.features["stockGpuTrace"])),
             "-e", "BPANE_STOCK_GPU_WORKLOADS=" + str(int(self.features["stockGpuWorkloads"])),
@@ -334,6 +356,20 @@ class RenderOwner:
                 self.execute("test", "!", "-e", "/tmp/bpane/gpu-fallback")
             except RuntimeError as error:
                 raise AssertionError("gpu-tail browser runs the software fallback; nothing was measured") from error
+
+    def rest(self):
+        # What the idle rest looks like from outside, without waking the browser: Docker's health verdict, the
+        # health page (it ends in browser=resting while Chromium is frozen) and the controller's two log lines.
+        assert self.lab["idleSuspendS"], "The rest check needs idleSuspendS"
+        self.owned("browser")
+        health = json.loads(self.docker("inspect", "--format", "{{json .State.Health.Status}}", self.containers["browser"]))
+        page = subprocess.run(["docker", "exec", self.containers["browser"], "curl", "-sS", "--max-time", "3",
+            "http://127.0.0.1:8090/healthz"], text=True, capture_output=True, timeout=10)
+        logs = subprocess.run(["docker", "logs", "--tail=2000", self.containers["browser"]], text=True, capture_output=True, timeout=10, check=True)
+        lines = [line[:300] for line in (logs.stdout + logs.stderr).splitlines() if "BPANE_BROWSER_SUSPENDED" in line or "BPANE_BROWSER_RESUMED" in line]
+        return {"health": health, "healthz": page.stdout[-200:], "healthzExit": page.returncode,
+                "suspended": sum("BPANE_BROWSER_SUSPENDED" in line for line in lines),
+                "resumed": sum("BPANE_BROWSER_RESUMED" in line for line in lines), "lines": lines[-8:]}
 
     def execute(self, *args, timeout=20):
         self.owned("browser")

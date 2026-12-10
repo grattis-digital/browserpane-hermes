@@ -35,6 +35,8 @@ class RenderServer:
             logs = output.stdout + output.stderr
             assert len(logs) <= 2 * 1024 * 1024, "Timing log response bound"
             return logs
+        if op == "rest":
+            return owner.rest()
         if op in ("install", "inspect", "gpu"):
             return json.loads(owner.execute("node", "/pilot/cdp.ts", json.dumps({"op": op, "token": owner.token})))
         if op == "native-damage-trace":

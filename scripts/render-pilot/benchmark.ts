@@ -33,6 +33,7 @@ type Report = { date: string; phases: Phase[]; passed: boolean; scope: string; a
   viewerVersion?: string; errors?: string[]; viewerConsole?: string[]; downloads?: string[]; geometry?: FixtureState; viewerRenderer?: unknown;
   coldOracle?: OracleMatch; controlRoundTripBefore?: RoundTrip; controlRoundTripAfter?: RoundTrip; stockWorkloads?: StockPhase[]; heavyWorkloads?: HeavyPhase[]; pageWorkloads?: PageReport;
   videoWorkload?: VideoPhase;
+  rest?: { idleSuspendS: number; awayMs: number; resting: Fields; returnMs: number; oracle: OracleMatch; after: Fields };
   idle?: { resources: ResourceDelta; pipeline: PipelineObservation }; nativeDamageTrace?: Fields; nativeDamageOracle?: OracleMatch;
   gpuLifecycle?: { width: number; height: number }[]; gpuResizeOracle?: OracleMatch; gpuReconnectOracle?: OracleMatch;
   captureTimings?: ReturnType<typeof CaptureTimingSummary.parse>; readback?: ReturnType<typeof ReadbackDiagnostics.parse>;
@@ -220,6 +221,27 @@ try {
       && document.querySelector<HTMLCanvasElement>('#screen canvas')?.width === width, frame.width, { timeout: 45000 });
     await page.waitForTimeout(2400);
     report.gpuReconnectOracle = await RenderOracle.checkpoint(page, rpc, frame);
+  }
+  const idleSuspendS = fields(ready.lab).idleSuspendS;
+  if (config.restCheck === true) {
+    // The viewer leaves for longer than the idle time: the browser must rest and stay healthy, and when the viewer
+    // returns it must run again with a correct picture. Nothing here touches Chromium while it rests: the owner's
+    // `rest` reads health and logs only, and `sample` reads the host's counters.
+    assert(integer(idleSuspendS) && idleSuspendS >= 10, 'restCheck needs idleSuspendS');
+    const left = Date.now();
+    await page.goto('about:blank');
+    for (let waited = 0; waited < idleSuspendS + 25; waited += 5) { await page.waitForTimeout(5000); await rpc.call('sample'); }
+    const resting = fields(await rpc.call('rest')), awayMs = Date.now() - left, back = Date.now();
+    await page.goto(ready.url, { timeout: 20000 });
+    await page.locator('#resolution').selectOption(frame.name);
+    await page.locator('#density').selectOption('1');
+    await page.waitForFunction(({ width, height }) => window.browserpaneSession?.connected
+      && document.querySelector<HTMLCanvasElement>('#screen canvas')?.width === width
+      && document.querySelector<HTMLCanvasElement>('#screen canvas')?.height === height, frame, { timeout: 45000 });
+    const returnMs = Date.now() - back;
+    await page.waitForTimeout(2400);
+    report.rest = { idleSuspendS, awayMs, resting, returnMs, oracle: await RenderOracle.checkpoint(page, rpc, frame), after: fields(await rpc.call('rest')) };
+    console.log(JSON.stringify({ stage: 'rest-checked', resting: report.rest.resting, returnMs }));
   }
   report.remoteGpuAfter = fields(await rpc.call('gpu'));
   PilotTab.assertSame(report.tabState, report.remoteGpuAfter.tabState);

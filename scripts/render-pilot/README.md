@@ -147,6 +147,22 @@ leave the screen and sends them as cache references when they return, see
 [the tile history](../../docs/GPU_CACHE_ENCODING.md#tile-history). It needs a
 display image built from a tree that has the setting; the browser image is
 unaffected.
+`backgroundTabs` (`"throttle"` default, or `"run"`) sets `BPANE_BACKGROUND_TABS`,
+`pauseHiddenViewers` (`false` default) sets `BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS`,
+`videoStats` (`false` default) sets `BPANE_VIDEO_STATS` on the browser and the
+display, and `hintHoldMs` (0 default, to 3000) sets `BPANE_CDP_HINT_HOLD_MS`;
+see [CONFIGURATION.md](../../docs/CONFIGURATION.md).
+`idleSuspendS` (0 default, or 10 to 120) sets `BPANE_IDLE_SUSPEND_AFTER_S`. The
+pilot's viewer stays connected through every workload, so the browser does not
+rest during them. With `restCheck: true` in the local config (it needs
+`idleSuspendS`), the viewer then leaves for the idle time plus 25 seconds and
+returns: the report's `rest` holds what the owner saw while the viewer was away
+(`resting`: Docker's health verdict, the end of the health page, and the
+counts and last lines of `BPANE_BROWSER_SUSPENDED` and
+`BPANE_BROWSER_RESUMED`), the time until the returning viewer was connected at
+its size (`returnMs`), a full pixel oracle after the return, and the same
+owner record again (`after`). It gives no verdict of its own beyond that
+oracle; see [IDLE_SUSPEND.md](../../docs/IDLE_SUSPEND.md).
 Change one setting per pair of runs and keep images and workload identical.
 
 `samplePauseMs` (local config only, 0 default, at most 2000) adds idle time
