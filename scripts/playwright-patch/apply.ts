@@ -4,6 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AttachPagesPatch } from './attach.ts';
+import { FocusEmulationPatch } from './focus.ts';
 import { InjectedSnapshotPatch } from './injected.ts';
 import { SnapshotProtocolPatch } from './protocol.ts';
 import type { SnapshotPatchChange, SnapshotPatchFile } from './protocol.ts';
@@ -36,7 +37,7 @@ export class PlaywrightSnapshotPatch {
     assert.equal(pkg.version, '1.59.0-alpha-1771104257000', 'Requalify scoped snapshots before changing Playwright');
     const files: SnapshotPatchFile[] = [...SnapshotProtocolPatch.files(), { path: 'lib/generated/injectedScriptSource.js',
       sha256: '21b38d8d209a656d72d19a19e88794a54ca207ad619efa28125e620b3029727c', injected: true, changes: InjectedSnapshotPatch.changes() },
-      ...AttachPagesPatch.files()];
+      ...AttachPagesPatch.files(), ...FocusEmulationPatch.files()];
     const digest = (source: string) => createHash('sha256').update(source).digest('hex');
     const planned: { path: string; output: string }[] = [];
     // Validate every file before changing any dependency bytes.

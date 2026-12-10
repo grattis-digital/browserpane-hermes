@@ -112,3 +112,27 @@ test('without a timeout the upstream wait is unchanged: a stuck page holds the a
     await connection.close();
   } finally { await browser.close(); }
 });
+
+test('page set-up enables focus emulation unless the engine asked Playwright to leave it to the engine', async () => {
+  const attach = async (setting: string | undefined): Promise<string[]> => {
+    const browser = await StuckPageBrowser.start();
+    const previous = process.env.BPANE_PLAYWRIGHT_FOCUS_EMULATION;
+    if (setting === undefined) delete process.env.BPANE_PLAYWRIGHT_FOCUS_EMULATION;
+    else process.env.BPANE_PLAYWRIGHT_FOCUS_EMULATION = setting;
+    try {
+      browser.release();
+      const connection = await chromium.connectOverCDP(browser.url, { timeout: 4000 });
+      assert.equal(connection.contexts()[0]?.pages().length, 1);
+      await connection.close();
+      return browser.pageCommands;
+    } finally {
+      if (previous === undefined) delete process.env.BPANE_PLAYWRIGHT_FOCUS_EMULATION;
+      else process.env.BPANE_PLAYWRIGHT_FOCUS_EMULATION = previous;
+      await browser.close();
+    }
+  };
+  for (const setting of [undefined, 'on']) assert((await attach(setting)).includes('Emulation.setFocusEmulationEnabled'), String(setting));
+  const off = await attach('off');
+  assert(off.includes('Page.enable'), 'the page was still set up');
+  assert(!off.includes('Emulation.setFocusEmulationEnabled'));
+});
