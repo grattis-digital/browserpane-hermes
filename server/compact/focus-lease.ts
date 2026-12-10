@@ -92,14 +92,17 @@ export class FocusLease implements PaneFocus {
 
   async #enable(page: Page): Promise<FocusSession | undefined> {
     let session: FocusSession | undefined;
+    const opening = this.#open(page);
     try {
-      session = await RendererDeadline.race(this.#open(page));
+      session = await RendererDeadline.race(opening);
       // Chromium counts the tab as captured in the browser process, then forwards the command to the renderer.
       await RendererDeadline.race(session.send('Emulation.setFocusEmulationEnabled', { enabled: true }));
       return session;
     } catch {
       // A closed, crashed or stuck tab: the tool reports its own outcome. A session that was opened is still
-      // returned, so that its release detaches it if the command lands late.
+      // returned, so that its release detaches it if the command lands late; one that opens after the deadline
+      // never received the command and is detached as soon as it arrives.
+      if (!session) void opening.then(late => late.detach()).catch(() => {});
       return session;
     }
   }

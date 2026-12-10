@@ -112,6 +112,23 @@ test('a tab whose renderer does not answer is not a tool failure, and its late s
   await failing.engage(wrap(new FocusPage())); assert.equal(failing.engaged, 1);
 });
 
+test('a session that opens after the renderer deadline gets no command and is detached at once', async t => {
+  let open!: () => void; // assigned synchronously by the Promise executor below
+  const opened = new Promise<void>(resolve => { open = resolve; });
+  const { focus, page } = lease(t, async target => {
+    await opened;
+    return { send: async () => { target.commands.push(true); }, detach: async () => { target.detached++; } };
+  });
+  const tab = new FocusPage();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const engaged = focus.engage(page(tab));
+  await settled(); t.mock.timers.tick(3000);
+  await engaged;
+  t.mock.timers.reset();
+  open(); await settled(); await settled();
+  assert.deepEqual(tab.commands, []); assert.equal(tab.detached, 1);
+});
+
 /** Records the order of engagements, settlements and browser work for one session. */
 function recorded(t: TestContext) {
   const f = new Fixture(['https://fixture.test/first', 'https://fixture.test/second'], 2);
