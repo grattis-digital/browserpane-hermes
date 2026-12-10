@@ -13,6 +13,9 @@ use crate::tail::{Previous, TAIL_OUTPUT_BYTES};
 const COMMAND_RESET: u8 = 0x09;
 const COMMAND_ACK: u8 = 0x0e;
 const COMMAND_VIDEO_HINT: u8 = 0x10;
+/// From the host, for the gateway: third byte 1 when no viewer can see the
+/// picture, 0 when one can again (see `park.rs`).
+const COMMAND_PICTURE: u8 = 0x11;
 
 impl Live<'_> {
     /// Destroys a held image and returns its lease to the driver.
@@ -53,6 +56,13 @@ impl Live<'_> {
         }
         if command[0] == COMMAND_VIDEO_HINT {
             return self.video_hint(command);
+        }
+        if command[0] == COMMAND_PICTURE {
+            if command[2] > 1 || command[3..15].iter().any(|byte| *byte != 0) {
+                return false;
+            }
+            self.picture(command[2] == 0);
+            return true;
         }
         if command[0] == COMMAND_RESET {
             if command[2..15].iter().any(|byte| *byte != 0) {
@@ -109,6 +119,23 @@ impl Live<'_> {
             }
         }
         true
+    }
+
+    /// Pauses the sender while no viewer can see the picture, and resumes it
+    /// with a full refresh when one can again.
+    fn picture(&mut self, wanted: bool) {
+        if !wanted && self.outage.pause() {
+            // Nothing in flight is awaited any more, and every lease returns.
+            self.reset();
+            eprintln!(
+                "GPU tail: no viewer can see the picture; paused, nothing captured or awaited"
+            );
+        } else if wanted && self.outage.unpause() {
+            // Damage noted while paused does not count as waiting.
+            self.dirty = false;
+            self.mark_dirty();
+            eprintln!("GPU tail: a viewer can see the picture again; full refresh now");
+        }
     }
 
     /// Makes the newest packet what the next one is encoded against and

@@ -171,6 +171,15 @@ impl Model {
         }
     }
 
+    /// As `Live::picture`: paused, everything is dropped.
+    fn picture(&mut self, wanted: bool) {
+        if !wanted && self.outage.pause() {
+            self.reset();
+        } else if wanted {
+            self.outage.unpause();
+        }
+    }
+
     fn acknowledge(&mut self, serial: u32, now: f64) {
         match self.flight.acknowledge(serial, false) {
             Verdict::Applied(_) => {
@@ -224,4 +233,54 @@ fn a_late_acknowledgement_brings_the_reference_back_with_a_refresh() {
     assert_eq!(model.outage.confirmed(6200.0), None);
     model.turn(6200.0);
     assert_eq!(model.sent, [0.0, 6000.0, 6200.0]);
+}
+
+#[test]
+fn a_paused_sender_captures_nothing_times_nothing_out_and_never_retries() {
+    let mut model = Model::new();
+    model.turn(0.0);
+    assert_eq!(model.sent, [0.0]);
+    // The viewer hides before packet 1 is acknowledged.
+    model.picture(false);
+    assert!(model.flight.is_empty() && !model.current && !model.reference);
+    // An hour without an answer: no timeout, no retry, no capture.
+    for step in 1..360_000 {
+        model.turn(f64::from(step) * 10.0);
+        assert!(!model.current && !model.reference, "a lease while paused");
+    }
+    assert_eq!(model.sent, [0.0]);
+    assert!(model.delays.is_empty());
+    assert!(model.outage.paused() && !model.outage.parked());
+    assert_eq!(
+        (model.outage.total_timeouts, model.outage.total_retries),
+        (0, 0)
+    );
+    // A late acknowledgement or a refresh request does not end the pause.
+    model.acknowledge(1, 3_600_000.0);
+    assert!(model.outage.paused() && !model.outage.resume());
+    assert_eq!(model.outage.confirmed(3_600_000.0), None);
+    // Shown again: a refresh at once, under a fresh timeout.
+    model.picture(true);
+    model.turn(3_600_010.0);
+    assert_eq!(model.sent, [0.0, 3_600_010.0]);
+    model.acknowledge(2, 3_600_050.0);
+    assert!(model.reference);
+}
+
+#[test]
+fn pausing_ends_an_outage_and_the_next_one_starts_from_the_first_delay() {
+    let mut outage = Outage::default();
+    let (now, delay) = time_out(&mut outage, 0.0);
+    outage.check(None, now + delay);
+    let (now, delay) = time_out(&mut outage, now + delay);
+    assert_eq!(delay, 4000.0);
+    assert!(outage.pause() && !outage.pause());
+    assert!(!outage.parked() && !outage.may_send(true));
+    // Neither the old delay nor a stale packet brings it back.
+    assert_eq!(outage.check(Some(0.0), now + 100_000.0), None);
+    assert!(outage.unpause() && !outage.unpause());
+    assert!(outage.may_send(true) && outage.may_send(false));
+    let (_, delay) = time_out(&mut outage, now + 200_000.0);
+    assert_eq!(delay, RETRY_FIRST_MS);
+    assert_eq!((outage.total_timeouts, outage.total_retries), (3, 1));
 }

@@ -17,6 +17,14 @@
 //! packet written since the first timeout ends the outage; the next one
 //! starts from the first delay again. A receiver that is gone closes the
 //! stream, which ends the worker whether it is parked or not.
+//!
+//! Apart from that, the gateway may say that no viewer can see the picture
+//! (`BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS`: every viewer's page is hidden, or
+//! none is connected). The caller then drops all sender state as for a reset
+//! and the worker is paused: nothing is captured, nothing waits for an
+//! acknowledgement and nothing is retried, for as long as that lasts. Any
+//! outage in progress ends with it. When a viewer can see the picture again,
+//! the next packet is a full refresh and acknowledgements are timed afresh.
 
 /// A packet unacknowledged for this long parks the sender.
 pub(crate) const ACK_TIMEOUT_MS: f64 = 5000.0;
@@ -33,6 +41,8 @@ enum State {
     Parked { until: f64 },
     /// Resumed: one full refresh at a time, until one is acknowledged.
     Retrying,
+    /// No viewer can see the picture: nothing is captured or timed.
+    Paused,
 }
 
 /// What [`Outage::check`] asks of the caller.
@@ -79,6 +89,9 @@ impl Outage {
     /// Advances to `now`, given when the oldest unacknowledged packet was
     /// written, if any.
     pub(crate) fn check(&mut self, oldest_sent_at: Option<f64>, now: f64) -> Option<Event> {
+        if self.state == State::Paused {
+            return None;
+        }
         if oldest_sent_at.is_some_and(|sent_at| now - sent_at > ACK_TIMEOUT_MS) {
             return Some(self.park(now));
         }
@@ -128,7 +141,7 @@ impl Outage {
     /// Returns how long it lasted from its first timeout and how many
     /// timeouts it had, if there was one.
     pub(crate) fn confirmed(&mut self, now: f64) -> Option<(f64, u32)> {
-        if self.state == State::Clear {
+        if matches!(self.state, State::Clear | State::Paused) {
             return None;
         }
         self.state = State::Clear;
@@ -139,6 +152,30 @@ impl Outage {
         matches!(self.state, State::Parked { .. })
     }
 
+    /// No viewer can see the picture. Ends any outage; `false` if it was
+    /// paused already. The caller drops all sender state.
+    pub(crate) fn pause(&mut self) -> bool {
+        if self.state == State::Paused {
+            return false;
+        }
+        self.state = State::Paused;
+        true
+    }
+
+    /// A viewer can see the picture again: acknowledgements are timed
+    /// afresh. `false` if it was not paused.
+    pub(crate) fn unpause(&mut self) -> bool {
+        if self.state != State::Paused {
+            return false;
+        }
+        self.state = State::Clear;
+        true
+    }
+
+    pub(crate) fn paused(&self) -> bool {
+        self.state == State::Paused
+    }
+
     /// Whether a packet may be captured, given whether any is unacknowledged:
     /// never while parked, and after resuming only one at a time.
     pub(crate) fn may_send(&self, flight_empty: bool) -> bool {
@@ -146,6 +183,7 @@ impl Outage {
             State::Clear => true,
             State::Parked { .. } => false,
             State::Retrying => flight_empty,
+            State::Paused => false,
         }
     }
 }

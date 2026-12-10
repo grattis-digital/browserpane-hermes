@@ -269,7 +269,7 @@ impl<'p> Live<'p> {
             }
             None => {}
         }
-        if self.outage.parked() {
+        if self.outage.parked() || self.outage.paused() {
             require!(!self.current.image.is_held() && !self.acknowledged.image.is_held());
         }
     }
