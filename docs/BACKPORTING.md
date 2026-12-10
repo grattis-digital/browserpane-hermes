@@ -103,6 +103,39 @@ the viewer reads, stops, drops or never reads the urgent stream), the new
 cases in `egress_lanes_tests.rs`, `session-stream-reader-runtime.test.ts` and
 `session.test.ts` with it.
 
+Patch `0057-video-hint-follows-the-active-tab-and-the-worker-frame-size.patch`
+changes the host only; no frame format, listener or default changes. Two fixes
+make the documented video path engage:
+
+- The CDP video probe now follows the DevTools-active target whenever it is
+  visible, with or without `document.hasFocus()`, and a target scan returns it
+  as soon as it is connected instead of probing every target. Before, a
+  focused background tab won the scan: Chromium keeps focus emulation per page
+  and clears it when any DevTools client that set it detaches, so after an
+  automation client re-attached, the tab in the window could report no focus
+  while background tabs still did. The probe then switched between the two at
+  every poll and never published a hint. A target other than the active one is
+  rescanned for focus as before; the active one never is. A hidden active
+  target still falls back to a visible one.
+- GPU hint commands name the frame size of the worker's last tile grid
+  (`GpuOutput::screen`) instead of the host's session arguments or the last
+  requested resolution; the worker uses a hint only for frames of the size it
+  names. Before the first grid the old size is used.
+
+It also adds `BPANE_VIDEO_STATS=1` (per-minute `video hint probe:` and
+`GPU video hints:` lines and a closing `GPU video hints:` line, counts only;
+off unless exactly `1`) and `BPANE_CDP_HINT_HOLD_MS` (0 to 3000, default 0),
+which repeats the active tab's last visible, unambiguous video hint while its
+probes fail, for that long after its last answer. Both live in the new
+`cdp_video/probe_stats.rs` and `TailVideo` in `gpu_video.rs`.
+`connect_visible_target_stream` and `evaluate_page_hint_with_retry` take one
+more argument each. Backport `cdp_video/target_selection_tests.rs` (a fake
+DevTools endpoint with an unfocused active tab and focused background tabs;
+it fails without the first fix), the new `gpu_tail.rs` tests (fail without the
+second), `probe_stats.rs` tests and the updated `hint_retry_tests.rs` with it.
+The native worker's matching `GPU video gate:` line is in
+`native/vulkan-lease/src/live/video_gate.rs`, outside this series.
+
 Patch `0046-urgent-stream-for-cursor-and-audio.patch` changes the gateway and
 the viewer together but no frame format. The gateway sent every reliable frame
 on the one bidirectional stream, so a cursor or audio frame waited behind all
@@ -440,6 +473,7 @@ Paths below are relative to upstream `code/`. Host means
 | 0048 opt-in compressed tile groups | Protocol `types.rs`, `frame/{tile,tile_group}.rs`, `frame/tile/decode.rs`; host `tiles/group.rs`, `tile_loop/{mod,emit}.rs`, `gpu_tail.rs`, `config/`; gateway `transport/{tile_group,egress,negotiation,request,session_task,link_bench}.rs`; client `render/tile-group.ts`, `session-frame-router-runtime.ts`, `session-transport-runtime.ts` | `BPANE_TILE_GROUP=zstd` groups each batch's draw commands into zstd frames; viewers offer them, the gateway expands them for any viewer that did not |
 | 0049 tile groups leave dense tiles out | Host `tiles/group.rs`, `gpu_tail.rs`, `config/`, `tile_loop/mod.rs`; tests in gateway `transport/tile_group_tests.rs` and client `tile-group.test.ts` | In GPU mode `zstd` sends QOI tiles of 1.5 bytes a pixel or more as they are and forwards each run as soon as a command ends it; `zstd-all` groups every tile as `0048` did |
 | 0052 urgent stream falls back to the main stream | Gateway `transport/{egress,egress_lanes}.rs`; client `session-stream-reader-runtime.ts`, `session-runtime-factory.ts`, `session/bpane-session.ts` | A failed, stopped, unread or unopenable urgent stream logs one warning and its frames take the main stream; the viewer cancels streams it stops reading and reconnects when its main stream fails |
+| 0057 video hint follows the active tab and the worker frame size | Host `cdp_video.rs`, `cdp_video/{probe_stats,target_selection_tests,hint_retry_tests}.rs`, `gpu_video.rs`, `gpu_video_tests.rs`, `gpu_output.rs`, `gpu_tail.rs` | The probe follows the visible active tab with or without focus and stops scanning at it; GPU hints name the worker's frame size; opt-in `BPANE_VIDEO_STATS` lines and `BPANE_CDP_HINT_HOLD_MS` |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback
