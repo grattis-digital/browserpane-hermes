@@ -355,9 +355,10 @@ this bundle acts on it.
 Three gateway settings tune the link to the viewer, for remote viewers in
 particular. They are read from the browser container's environment, for example
 an `environment:` entry in a Compose override; nothing in the bundle sets them,
-and unset they keep the previous behaviour. All three are local, synthetic
-results so far; see "Viewer link under delay and loss" in
-[OPTIMIZATIONS.md](OPTIMIZATIONS.md) for what was and was not measured.
+and unset they keep the previous behaviour. They were measured on emulated
+links, in LAN runs on one Raspberry Pi 4 and in one remote session; see
+"Viewer link under delay and loss" in [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for
+what was and was not measured.
 
 | Variable | Values | Default | Effect |
 | --- | --- | --- | --- |

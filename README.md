@@ -135,17 +135,9 @@ UDP connection. An HTTP reverse proxy or tunnel alone does not carry that stream
 Docker-published ports need Docker-aware firewall rules: UFW rules alone may not
 filter them as expected. See [security and firewall guidance](docs/SECURITY.md).
 
-A viewer on a link with delay and some loss can try the opt-in
-[viewer-link settings](docs/CONFIGURATION.md#viewer-link-quic): another
-congestion controller, and a separate stream that keeps the pointer and sound
-from waiting behind page updates. They are tested only on emulated links so far.
-
-The viewer tells the Pi when its tab is hidden. With the opt-in
-[hidden-viewer pause](docs/CONFIGURATION.md#hidden-viewers) a hidden tab keeps
-its sound and input but gets no picture, and the Pi stops capturing while no
-viewer can see it; a [presence endpoint](docs/CONFIGURATION.md#viewer-presence)
-inside the browser container reports how many viewers are connected and
-watching. Tested on a laptop only so far.
+A viewer on a slow or remote link, and a Pi that should stay quiet while nobody
+is watching, have their own optional settings; see
+[tuning for remote viewers and an idle Pi](#tuning-for-remote-viewers-and-an-idle-pi).
 
 **There is no viewer login or MCP authentication layer.** Anyone who can reach
 the viewer can control its logged-in browser. Keep it on a genuinely trusted
@@ -365,6 +357,8 @@ The worker crops and converts the video region on GPU into the Pi's hardware
 encoder; surrounding UI stays lossless. Video has an independent bounded
 cadence capped at 30 fps, not a guaranteed delivered frame rate. Hardware
 encoder failure restores lossless tiles, not a hidden CPU video encoder.
+The region is looked for in the tab that is visible in the window.
+`BPANE_VIDEO_STATS=1` logs what each stage did when a video does not engage it.
 See [video setup, device identity and acceptance checks](docs/GPU_LIVE_TEST.md#optional-pi-4-hardware-video-regions).
 
 **Source playback decoding is separate.** GPU compositing does not mean that
@@ -432,6 +426,62 @@ project name and volumes unchanged. Do **not** use `down -v`.
 If the decoder candidate changes Chromium versions, use a compatible profile
 backup when reverting; browser profile downgrades are not guaranteed safe.
 
+## Tuning for remote viewers and an idle Pi
+
+Everything in this section is optional. Unset, the bundle behaves as before,
+with one exception: background tabs are throttled by default. The settings were
+developed against one Raspberry Pi 4. The linked documents give the figures and
+say for each whether it comes from a local synthetic run, from single runs on
+that device, or from one person's remote session; none of them is a general
+performance claim.
+
+| Setting | Default | What it does | Measured so far |
+| --- | --- | --- | --- |
+| `BPANE_TILE_GROUP=zstd` | off | Sends the tile commands of each update in compressed groups. Pixels are unchanged; in GPU mode photo-like tiles stay outside the groups. | On the Pi 4 about half the bytes on text-like synthetic workloads at the same update rates. [Tile encoding](docs/TILE_ENCODING.md) |
+| `BPANE_GATEWAY_QUIC_URGENT_STREAM=1` | off | Pointer shape and sound travel on their own stream and no longer wait behind a page's tiles. | Emulated links, LAN runs on the Pi 4, one remote session. [Viewer link](docs/CONFIGURATION.md#viewer-link-quic) |
+| `BPANE_GATEWAY_QUIC_CONGESTION` | `cubic` | Congestion controller for what the gateway sends. | `bbr` helped on emulated lossy links but coincided with second-long pauses in the one remote session that tried it; it is not recommended for interactive use. [Evidence](docs/OPTIMIZATIONS.md) |
+| `BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS=1` | off | A viewer whose tab is hidden keeps its sound and input but gets no picture, and nothing is captured while no viewer can see. Showing the tab brings a full fresh picture. | Laptop runs; on the Pi 4 only the case of no viewer at all. [Hidden viewers](docs/CONFIGURATION.md#hidden-viewers) |
+| `BPANE_BACKGROUND_TABS` | `throttle` | While the compact MCP engine is attached, tabs it is not working in are hidden and throttled like background tabs of any browser. `run` restores the earlier behaviour, in which every tab kept running. | Local runs; on the Pi 4 no change in viewer input times or update rates. [Background tabs](docs/BROWSER_TUNING.md#background-tabs) |
+| `BPANE_IDLE_SUSPEND_AFTER_S` | `0` (off) | After that many seconds with no viewer watching or listening and no MCP tool call, Chromium is frozen and uses no CPU. A viewer or a tool call wakes it. | Local runs; one run each in CPU and GPU mode on the Pi 4. [Idle suspend](docs/IDLE_SUSPEND.md) |
+| `BPANE_VIDEO_STATS=1` | off | Logs one line a minute of what each stage of the video-region path did, to see where a video stops short of the encoder. Counts only. | Diagnostic. [Where video frames are lost](docs/GPU_LIVE_TEST.md#where-video-frames-are-lost) |
+
+`BPANE_BACKGROUND_TABS`, `BPANE_IDLE_SUSPEND_AFTER_S` and `BPANE_VIDEO_STATS`
+are read from `.env`. The other four are read from the browser container's
+environment, so they go into a Compose override that you pass together with
+the other files:
+
+```yaml
+services:
+  browserpane:
+    environment:
+      BPANE_TILE_GROUP: zstd
+      BPANE_GATEWAY_QUIC_URGENT_STREAM: "1"
+      BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS: "1"
+```
+
+Things to know before switching them on:
+
+- **Use images from one checkout.** The viewer, gateway, host and, in GPU mode,
+  the display container exchange new messages for tile groups and for the
+  hidden-viewer pause. Rebuild and recreate them together, then reload the
+  viewer page.
+- **A resting browser does not run its pages.** Timers stop, a site may end a
+  login session on its side, and an upload with nobody watching waits for the
+  next wake. Memory is not freed. Scheduled agent jobs wake the browser with
+  their first tool call.
+- **Returning to a hidden viewer tab** shows the last picture until the fresh
+  one arrives; if the browser was resting, that can take about two seconds.
+- **The GPU mode has more lab settings** for refresh rate, present pacing, the
+  acknowledgement window and the tile history; see [GPU mode](docs/GPU.md) and
+  the [live-test guide](docs/GPU_LIVE_TEST.md).
+
+Known open points, so that nobody has to rediscover them: in GPU mode with
+present pacing a session sometimes gives pages no idle time, which slows page
+work that waits for it (see
+[idle work under pacing](docs/GPU_LIVE_TEST.md#idle-work-under-pacing)); and
+with the video region engaged and every display refresh encoded, a remote
+viewer can still see a few lost frames whose cause is not yet located.
+
 ## Performance, correctness, and upstream backports
 
 The fork carries capture scheduling, buffer reuse, tile/subtile caches, scroll
@@ -446,6 +496,9 @@ Synthetic component timings, host processing time and actual input-to-photon
 latency are different measurements. No universal FPS or bandwidth claim follows
 from a component benchmark. The [render pilot](scripts/render-pilot/README.md)
 uses one disposable browser and synthetic fixtures, never a live profile.
+The viewer decodes tiles ahead of drawing and draws them from a WebGL atlas
+where the browser allows it; the GPU worker resumes by itself after a viewer
+stopped answering, and the viewer reconnects after a failed stream read.
 
 [Scoped MCP observations](docs/MCP_SCOPED_OBSERVATIONS.md) bound accessibility
 traversal and response size while retaining Playwright's input safeguards.
@@ -476,8 +529,8 @@ not prevent memory exhaustion or replay interrupted agent actions. Compact MCP
 serializes individual calls; [whole-research-job admission](docs/MCP_WORKLOAD_ADMISSION_PLAN.md)
 is a separate planned safeguard, not an active feature.
 Optional [idle suspend](docs/IDLE_SUSPEND.md) (`BPANE_IDLE_SUSPEND_AFTER_S`) lets
-Chromium rest, frozen and using no CPU, while no viewer is connected and the
-agent makes no tool calls. The next viewer or tool call wakes it.
+Chromium rest, frozen and using no CPU, while no viewer is watching or listening
+and the agent makes no tool calls. The next viewer or tool call wakes it.
 
 The pipelines are tailored to this bundle: patch replay, wrapper/client/native
 regressions, Compose and exposure checks, real container smoke tests, MCP and
