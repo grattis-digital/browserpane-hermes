@@ -1338,6 +1338,24 @@ carried. Matching it to the region's own rate would save encoder time on the
 device; not built. The GPU hint path, the worker's gate line and the hardware
 encoder were not part of that run.
 
+The GPU path was then read from one user's session on that device, in GPU mode
+with the hardware encoder, a 1280×800 frame at 30 Hz and a video in an
+ordinary embedded player (an 828×642 region), with the MCP engine attached.
+Before patch 0057 the same kind of session had ended with `videoFrames=0`.
+In the steady minutes: `video hint probe: polls=520 video=520 … failures=0
+staleGaps=0`; `GPU video hints: ticks=601 sent=601 hidden=0 noVideo=0 …
+sizeFrom=worker accessUnits=1790 bytes=17473111`, that is 29.8 encoded
+pictures a second at about 2.3 Mbit/s; and `GPU video gate: hints=600
+cleared=0 used=396 disabled=0 failed=0 stale=0 size=0 bounds=0`, with the tile
+path beside the region at 6.6 captures a second. The first minute of the page
+had six failed probes and two stale gaps, the longest 4.1 s. About 30 % of the
+four cores were idle and no thread was at a full core. The user still saw a
+few lost frames; with every refresh of the 30 Hz display encoded and nothing
+refused on the device, what is left is the video's own rate against that
+refresh, Chromium's software decoding, and the unreliable delivery to the
+viewer, none of which these lines count. The viewer's `getVideoDropStats()`
+and the page's own dropped-frame count are the next readings.
+
 ## Security and validation
 
 The new `/tmp/.X11-unix/bpane-gpu-tail.sock` is private to the existing X11 volume.

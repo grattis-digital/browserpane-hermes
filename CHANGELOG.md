@@ -14,6 +14,10 @@ No runtime change. One Raspberry Pi 4, wired LAN, single runs.
   `docs/GPU_LIVE_TEST.md`.
 - The render pilot gained `backgroundTabs`, `pauseHiddenViewers`, `videoStats`,
   `hintHoldMs`, `idleSuspendS` and `restCheck`.
+- Video in GPU mode with the hardware encoder, read from one session: the
+  region stayed engaged at 29.8 encoded pictures a second with nothing refused
+  on the device, where it had not engaged before patch 0057; see
+  `docs/GPU_LIVE_TEST.md`.
 
 ## Unreleased — remote trial of the link settings
 
