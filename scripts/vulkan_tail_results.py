@@ -9,16 +9,21 @@ STEPS = (
     ("cache-miss", 5, 0, 2), ("cache-recovery", 5, 0, 0), ("motion-disabled", 0, 8, 0),
     ("solid", 2, 0, 0), ("solid-unchanged", 2, 0, 0),
     ("solid-last-pixel", 8, 0, 0), ("solid-repair", 2, 0, 0), ("reconnect", 0, 0, 3),
+    ("banded", 12, 0, 0), ("tile-scroll", 13, 0, 0), ("tile-scroll-back", 12, 0, 0),
 )
 DIMENSIONS = ((1280, 720), (1365, 767), (1920, 1080))
+# The default stage list first.
+VARIANTS = ("lean", "base", "split", "dense")
 
 
-def summary(result, *, software=False, validation=False):
+def summary(result, *, software=False, validation=False, variant="lean"):
     assert result["schema"] == 1 and result["mode"] == "vulkan-gpu-tail"
+    # The stage list that ran; every one must pass the same evidence.
+    assert variant in VARIANTS and result["variant"] == variant
     assert result["software"] is software and result["validation"] is validation
     assert result["intermediateReadbacks"] == result["senderRawPixelCopies"] == 0
     assert result["validationErrors"] == result["pixelErrors"] == 0
-    assert (result["accepted"], result["dropped"], result["cacheMisses"]) == (57, 3, 3)
+    assert (result["accepted"], result["dropped"], result["cacheMisses"]) == (66, 3, 3)
     assert len(result["steps"]) == len(STEPS) * len(DIMENSIONS)
     output = []
     for index, step in enumerate(result["steps"]):
@@ -52,6 +57,10 @@ def summary(result, *, software=False, validation=False):
             assert step["fills"] == 1 and step["qoi"] == 0 and step["outputBytes"] == 24
         if step["name"] == "scroll":
             assert step["scroll"] and step["skipped"] > step["qoi"]
+        if step["name"].startswith("tile-scroll"):
+            # One tile under a static band: taken as a scroll, most tiles reused in place.
+            assert step["scroll"] == (64 if step["name"] == "tile-scroll" else -64)
+            assert step["skipped"] > step["qoi"] + step["refs"]
         if step["flags"] & 8:
             assert step["scroll"] == 0
         if step["action"] == 1:

@@ -71,6 +71,24 @@ an error, not a successful zero-test filter. Cache volumes named
 `browserpane-pipeline-cargo` and `browserpane-pipeline-target` are retained for
 subsequent builds; no user/production X11 socket or profile is used.
 
+`scripts/link-bench.sh` runs the gateway's ignored viewer-link benchmark in the
+same toolchain image and cache volumes: a synthetic host sends recorded-size GPU
+tile batches through the real gateway path to a scripted WebTransport viewer
+that acknowledges each batch, with a small cursor frame sent during the first
+batch of every page and another while idle. Each network profile (`lan`,
+`wan30`, `wan30-loss`, `wan30-slow`, `wan80`, `wan80-loss`; `BPANE_LINK_BENCH_PROFILES`)
+is applied with `tc netem` to the container's own loopback, once per congestion
+controller (`BPANE_LINK_BENCH_CONTROLLERS`). The container has no network and
+only `NET_ADMIN` added, which acts on its own namespace; the host kernel must
+provide the netem queueing discipline. `BPANE_LINK_BENCH_URGENT=1` tests the
+urgent stream, and `SHOWS`, `BATCHES`, `TILES`, `BATCH_BYTES`, `WINDOW`,
+`GAP_MS`, `PROBE_AFTER` and `INITIAL_WINDOW` (each prefixed
+`BPANE_LINK_BENCH_`) change the load. It prints one `LINK_BENCH` JSON line per
+run: page, acknowledgement and probe latencies, CPU per page and QUIC path
+statistics. Its viewer is not a browser (its receive windows, 6 MB per stream
+and 15 MB per connection, are an assumption about Chromium's), and the numbers
+describe loopback in a container, not a real network or device.
+
 ## Real rendering and persistent-runtime checks
 
 ```sh
@@ -82,6 +100,7 @@ npm run test:runtime
 node scripts/test-runtime.ts browserpane-hermes:test playwright
 npm run test:mcp
 node scripts/test-viewer.ts browserpane-hermes:test
+node scripts/check-idle-suspend.ts browserpane-hermes:test
 docker build --tag browserpane-hermes-agent:test ./hermes
 python3 hermes/check-container.py --image browserpane-hermes-agent:test
 node scripts/test-compose.ts browserpane-hermes:test browserpane-hermes-agent:test
@@ -136,6 +155,19 @@ The display check covers local density, fixed sizes, ownership, odd geometry and
 keyboard input. Reports/screenshots contain synthetic fixtures and go into ignored
 `test-results/`. Neither script may target a production browser or shared profile.
 
+The harness starts its container with `BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS=1` and
+then runs `check-hidden-viewer.ts` (`npm run test:hidden -- <container>`, by
+default the harness's container). It launches its own headless Chrome over raw
+CDP, because Playwright keeps its pages visible, hides the viewer behind a second
+tab for `BPH_HIDDEN_SECONDS` (40 by default) with Chrome's once-a-minute timer
+throttling starting after 10 s, and checks that the viewer stays on its one
+connection, that nothing times out in the container's log, the presence answers,
+that a hidden viewer gets no picture with the pause (and keeps getting it
+without), and that the picture and a click are current soon after showing. It
+accepts only a running container labelled `browserpane.test=pipeline` with
+`BPANE_PIPELINE_TEST=1`, no mounts and loopback-only ports, opens one token-marked
+fixture tab in it and closes only that tab.
+
 Scroll setup requires one genuine viewer click witnessed by the owned page, with
 content focus and no scroll displacement. Each wheel sequence then waits for its
 matching host Ping/Pong acknowledgement before the existing settled-pixel checks.
@@ -145,6 +177,20 @@ do not replay gestures, force page scrolling, or replace the movement/pixel
 assertions. Their recorded wait times are diagnostics, not a latency benchmark.
 Both scroll and display child oracles run even if one fails; any failure still
 fails the overall job and retains its original cause.
+
+`check-idle-suspend.ts` owns a separate tmpfs-only container named
+`browserpane-idle-suspend-check`, or the name given as its second argument. It
+publishes fixed loopback ports 38090/TCP and 34433/UDP and refuses an existing
+container of that name. With a 10-second `BPANE_IDLE_SUSPEND_AFTER_S` it checks:
+
+- rest, with the container's CPU use before and during it;
+- health while resting;
+- that discovery does not wake the browser;
+- each wake path: a tool call, concurrent calls with a bootstrap, the real
+  viewer page, and a viewer that reuses its ticket;
+- a stop while the browser rests.
+
+It prints one JSON report and removes the container after checking its labels.
 
 The Hermes integration uses a labelled no-WAN fixture network, real gateway and
 deterministic fake MCP service. It verifies discovery/tool exclusions and

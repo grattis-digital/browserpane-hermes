@@ -5,10 +5,13 @@
 
 use crate::state::{self, ScreenPrivate};
 use crate::xorg::{self, FALSE, TRUE, x_bool};
-use crate::{RENDER_NODE, TEST_SOFTWARE, present, sys};
+use crate::{RENDER_NODE, TEST_SOFTWARE, config, present, sys};
 use bpane_gpu_dummy::clock::PresentClock;
 use bpane_gpu_dummy::geometry::geometry;
-use bpane_gpu_dummy::policy::renderer_is_v3d;
+use bpane_gpu_dummy::pacing::{PARK_AFTER_HOLDS, Pacer};
+use bpane_gpu_dummy::policy::{
+    AUTO_FULL_RATE_MAX_PIXELS, AUTO_LARGE_MODE_HZ, Refresh, renderer_is_v3d,
+};
 use core::ffi::{CStr, c_int};
 use core::ptr::null_mut;
 use std::fs::{File, OpenOptions};
@@ -128,6 +131,42 @@ unsafe fn configure_visual(scrn: sys::ScrnInfoPtr) -> bool {
     }
 }
 
+/// The opt-in lab settings, logged; `None` if one is set to an undocumented
+/// value, which fails `PreInit` instead of running with a guess.
+fn lab_settings(index: c_int) -> Option<(Option<Pacer>, Refresh)> {
+    let Ok(refresh) = config::refresh() else {
+        let marker =
+            c"BPANE_GPU_REFRESH_INVALID: BPANE_GPU_REFRESH_HZ must be auto or a whole rate from 10 to 60";
+        xorg::log_always(index, sys::X_ERROR, marker);
+        return None;
+    };
+    let Ok(pacing) = config::pacing() else {
+        let marker =
+            c"BPANE_PRESENT_PACING_INVALID: pacing must be 0 or 1, its hold time 20 to 500 ms";
+        xorg::log_always(index, sys::X_ERROR, marker);
+        return None;
+    };
+    let advertised = match refresh {
+        Refresh::Native => None,
+        Refresh::Fixed(hz) => Some(format!("advertised_hz={hz}")),
+        Refresh::BySize => Some(format!(
+            "advertised_hz=auto full_rate_max_pixels={AUTO_FULL_RATE_MAX_PIXELS} \
+             large_mode_hz={AUTO_LARGE_MODE_HZ}"
+        )),
+    };
+    if let Some(advertised) = advertised {
+        let text = format!("BPANE_GPU_REFRESH {advertised} present_clock_hz={REFRESH_HZ}");
+        xorg::log_text(index, sys::X_INFO, text);
+    }
+    if let Some(pacing) = pacing {
+        let hold = pacing.hold_ms();
+        let text =
+            format!("BPANE_PRESENT_PACING_READY hold_ms={hold} park_after={PARK_AFTER_HOLDS}");
+        xorg::log_text(index, sys::X_INFO, text);
+    }
+    Some((pacing.map(Pacer::new), refresh))
+}
+
 pub(crate) unsafe extern "C" fn pre_init(scrn: sys::ScrnInfoPtr, flags: c_int) -> sys::Bool {
     // SAFETY: Xorg passes the live ScrnInfoRec that Probe allocated.
     let (entities, index) = unsafe { ((*scrn).numEntities, (*scrn).scrnIndex) };
@@ -141,7 +180,10 @@ pub(crate) unsafe extern "C" fn pre_init(scrn: sys::ScrnInfoPtr, flags: c_int) -
     let Some(clock) = PresentClock::new(present::now_us(), u32::from(REFRESH_HZ)) else {
         return FALSE;
     };
-    let private = state::install(clock);
+    let Some((pacer, refresh)) = lab_settings(index) else {
+        return FALSE;
+    };
+    let private = state::install(clock, pacer, refresh);
     // SAFETY: `scrn` is live; `private` was just installed and is released only
     // by `free_screen`, which Xorg also calls when PreInit fails.
     let private = unsafe {

@@ -41,6 +41,14 @@ export type PaneBrowser = {
   closeTab(tab: TabAnchor): Promise<void>;
 };
 
+/** Focus emulation for the tabs one tool job works in. Implemented by FocusLease. */
+export type PaneFocus = {
+  /** Before the job captures, reads, screenshots or sends input to this page. */
+  engage(page: Page): Promise<void>;
+  /** When the job has ended, whatever its outcome. */
+  settle(): void;
+};
+
 export type PaneExecutor = {
   run<Result>(work: (signal?: AbortSignal) => Result | PromiseLike<Result>, signal?: AbortSignal): Promise<Result>;
 };
@@ -86,7 +94,8 @@ export type PaneObservations = {
 };
 
 export type TraceCounter = 'replays' | 'stateMisses' | 'stateHits' | 'snapshots' | 'snapshotBytes' | 'snapshotNodes';
-export type TraceSpan = 'snapshotMs' | 'projectionMs' | 'guardMs' | 'guardSnapshotMs' | 'inputMs' | 'waitMs' | 'imageMs' | 'readMs';
+export type TraceSpan = 'snapshotMs' | 'projectionMs' | 'guardMs' | 'guardSnapshotMs' | 'inputMs' | 'waitMs' | 'imageMs' | 'readMs'
+  | 'focusMs';
 /** One content-free `bpane_mcp_timing` line. */
 export type TimingRecord = { [Name in TraceCounter | TraceSpan]?: number } & {
   kind: 'bpane_mcp_timing'; v: 1; id: string; tool: string; queueMs?: number; totalMs?: number;
@@ -108,4 +117,6 @@ export type PaneSessionOptions = {
   readonly browser: PaneBrowser; readonly executor: PaneExecutor; readonly observations: PaneObservations;
   readonly ledger: PaneLedger; readonly actions: PaneActions; readonly flow: PaneFlow; readonly lease: string;
   readonly metrics?: PaneTimings | undefined;
+  /** Absent when every tab stays visible for the whole attachment (BPANE_BACKGROUND_TABS=run). */
+  readonly focus?: PaneFocus | undefined;
 };

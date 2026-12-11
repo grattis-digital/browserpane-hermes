@@ -1,0 +1,158 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tail-common.glsl"
+layout(local_size_x=16,local_size_y=16) in;
+// tail-classify with the passes over a changed tile shortened for the frame in
+// which most tiles change. Every decision and stored value is tail-classify's;
+// the uniformity pass takes four pixels a step without a per-pixel branch and
+// the fingerprint pass two, which is as many as keep four threads on V3D.
+shared uint changed,nonuniform,hx,hy,found;
+shared uint list[4],mismatch[4];
+uvec3 bits(ivec2 q) { return floatBitsToUint(imageLoad(newFrame,q).rgb); }
+uint any3(uvec3 d) { return d.x|d.y|d.z; }
+// pixel() for a texel of eight-bit channels: the same bytes without the clamp
+// and rounding of packUnorm4x8.
+uint packed(ivec2 q) {
+    uvec3 c=uvec3(imageLoad(newFrame,q).rgb*255.0+0.5);
+    return c.r|c.g<<8|c.b<<16|0xff000000u;
+}
+// One pixel's fingerprint term: zero for a position outside a partial tile,
+// whose load repeats the edge pixel.
+uint term(ivec2 corner,uvec2 offset,uvec2 size) {
+    uint h=mix32(packed(corner+ivec2(min(offset,size-1u)))^mix32(offset.y*64u+offset.x));
+    return offset.x<size.x && offset.y<size.y?h:0u;
+}
+void main() {
+    uint lane=gl_LocalInvocationIndex,tile=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uvec2 start=gl_WorkGroupID.xy*64u,size=min(uvec2(64),uvec2(p.width,p.height)-start),id=uvec2(lane&15u,lane>>4);
+    uint target=p.writeBank*512u+tile;
+    bool ack=acknowledged(),stableVideo=false,intersects=false,repair=false;
+    if ((p.video.z|p.previousVideo.z)!=0u) {
+        stableVideo=p.video.z>0u && ack && all(equal(p.video,p.previousVideo));
+        intersects=p.video.z>0u && all(lessThan(start,p.video.xy+p.video.zw)) &&
+            all(greaterThan(start+size,p.video.xy));
+        bool covered=p.video.z>0u && all(greaterThanEqual(start,p.video.xy)) &&
+            all(lessThanEqual(start+size,p.video.xy+p.video.zw));
+        if (covered && stableVideo) {
+            if (lane==0u) { set_metadata(target,uvec4(0)); set_work(tile,uvec4(LEAVES,0,0,0)); }
+            return; // Entirely video-owned: no QOI, fingerprint or raw readback.
+        }
+        repair=!stableVideo && p.previousVideo.z>0u && all(lessThan(start,p.previousVideo.xy+p.previousVideo.zw)) &&
+            all(greaterThan(start+size,p.previousVideo.xy));
+    }
+    // Video owns pixels, not whole grid cells. A tile crossing a stable region
+    // compares only its lossless remainder, pixel by pixel, below.
+    bool masked=stableVideo && intersects;
+    if (ack && !repair && !masked && verdict[tile]!=p.serial) {
+        if (lane==0u) {
+            // The ACK snapshot advances but suppressed video pixels do not.
+            // Such a tile is no longer an exact cache source for later refs.
+            bool inherits=int(control.x)==0 && !intersects;
+            set_work(tile,uvec4(inherits?0u:LEAVES,0,0,0));
+            set_metadata(target,inherits?metadata[p.readBank*512u+tile]:uvec4(0));
+        }
+        return;
+    }
+    if (lane==0u) {
+        changed=masked?0u:1u; nonuniform=0u;
+        // A refresh defines every verdict before a later packet reads one.
+        if (!ack) verdict[tile]=0u;
+    }
+    barrier();
+    uvec3 first=bits(ivec2(start));
+    uint localChanged=0u,localSolid=0u;
+    if (masked) {
+        int dy=int(control.x);
+        for (uint y=0u;y<64u;y+=16u) for (uint x=0u;x<64u;x+=16u) {
+            uvec2 offset=id+uvec2(x,y),q=start+offset;
+            if (offset.x>=size.x || offset.y>=size.y) continue;
+            uvec3 value=bits(ivec2(q));
+            localSolid|=uint(value!=first);
+            ivec2 source=ivec2(q)+ivec2(0,dy);
+            // Motion inside the crop must not resend the boundary tile.
+            bool videoPixel=all(greaterThanEqual(q,p.video.xy)) && all(lessThan(q,p.video.xy+p.video.zw));
+            if (!videoPixel) localChanged|=uint(source.y<0 || source.y>=int(p.height) || value!=floatBitsToUint(
+                imageLoad(oldFrame,clamp(source,ivec2(0),ivec2(p.width-1u,p.height-1u))).rgb));
+        }
+    } else {
+        // A lane past the edge of a partial tile repeats the tile's edge pixel.
+        ivec2 q=ivec2(start+id),limit=ivec2(start+size)-1;
+        ivec4 xs=min(ivec4(q.x)+ivec4(0,16,32,48),ivec4(limit.x));
+        for (int y=0;y<64;y+=16) {
+            int row=min(q.y+y,limit.y);
+            localSolid|=any3(bits(ivec2(xs.x,row))^first)|any3(bits(ivec2(xs.y,row))^first);
+            localSolid|=any3(bits(ivec2(xs.z,row))^first)|any3(bits(ivec2(xs.w,row))^first);
+        }
+    }
+    atomicOr(changed,localChanged); atomicOr(nonuniform,localSolid);
+    barrier();
+    if (lane==0u) {
+        hx=0u; hy=0u; // Apart from the two above: see set_work.
+        set_metadata(target,uvec4(0));
+        // Only a masked tile can be unchanged here, and it inherits no token.
+        // None of the three keeps the acknowledged tile's token.
+        set_work(tile,changed==0u?uvec4(LEAVES,0,0,0):nonuniform==0u?uvec4(1u|LEAVES,pixel(imageLoad(newFrame,ivec2(start))),0,0)
+            :uvec4(3u|LEAVES,tile+1u,p.serial,0));
+    }
+    barrier();
+    if (changed==0u || nonuniform==0u) return;
+    // Fingerprints are useful only for nonuniform changed tiles. Unchanged
+    // tiles inherit ACK metadata; moved framebuffer-only pixels carry no token.
+    uint xh=0u,sum=0u;
+    for (uint k=0u;k<8u;k++) {
+        uvec2 offset=id+uvec2((k&1u)*32u,(k>>1)*16u);
+        uint h=term(ivec2(start),offset,size); xh^=h; sum+=h;
+        h=term(ivec2(start),offset+uvec2(16u,0u),size); xh^=h; sum+=h;
+    }
+    // The second word is the sum of every term times a constant: the terms
+    // are summed here and the sum is multiplied once.
+    atomicXor(hx,xh); atomicAdd(hy,sum); barrier();
+    if (lane==0u) {
+        uvec2 fingerprint=uvec2(hx,hy*0x9e3779b9u)^uvec2(mix32(size.x),mix32(size.y));
+        metadata[target].xy=fingerprint;
+        // The lookup and the acknowledged bank do not change in this stage,
+        // so the candidates are known before any comparison: the first four
+        // that have this size and fingerprint.
+        uint count=0u;
+        if (ack) for (uint way=0u;way<probes();way++) {
+            uint candidate=probe(fingerprint.x,way);
+            if (candidate==EMPTY || count==4u) continue;
+            uvec4 m=entry(candidate);
+            if (any(notEqual(entry_extent(candidate,m),size)) ||
+                ((p.flags&4u)==0u && any(notEqual(m.xy,fingerprint)))) continue;
+            list[count]=candidate; mismatch[count]=0u; count++;
+        }
+        found=count;
+    }
+    barrier();
+    ivec2 q=ivec2(id),limit=ivec2(size)-1;
+    for (uint k=0u;k<4u;k++) {
+        if (k>=found) break;
+        uint candidate=list[k];
+        uint local=0u;
+        if (candidate<512u) {
+            ivec2 oldStart=ivec2(origin(candidate));
+            for (int y=0;y<64;y+=16) for (int x=0;x<64;x+=16) {
+                ivec2 at=min(q+ivec2(x,y),limit);
+                uvec3 d=bits(ivec2(start)+at)^floatBitsToUint(imageLoad(oldFrame,oldStart+at).rgb);
+                local|=d.x|d.y|d.z;
+            }
+        } else {
+            // A retired tile: the same exact comparison, against the bytes
+            // the atlas kept of it.
+            for (int y=0;y<64;y+=16) for (int x=0;x<64;x+=16) {
+                ivec2 at=min(q+ivec2(x,y),limit);
+                local|=pixel(imageLoad(newFrame,ivec2(start)+at))^atlas[cell(candidate-512u,at)];
+            }
+        }
+        atomicOr(mismatch[k],local); barrier();
+        if (mismatch[k]==0u) {
+            if (lane==0u) {
+                uvec2 token=entry(candidate).zw;
+                metadata[target].zw=token; set_work(tile,uvec4(2u|LEAVES,token,0));
+            }
+            return;
+        }
+    }
+    if (lane==0u) metadata[target].zw=uvec2(tile+1u,p.serial);
+}

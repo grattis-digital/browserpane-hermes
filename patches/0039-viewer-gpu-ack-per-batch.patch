@@ -1,0 +1,200 @@
+diff --git a/code/web/bpane-client/js/__tests__/gpu-frame-ack.test.ts b/code/web/bpane-client/js/__tests__/gpu-frame-ack.test.ts
+index 0a6cd8a..472e0c7 100644
+--- a/code/web/bpane-client/js/__tests__/gpu-frame-ack.test.ts
++++ b/code/web/bpane-client/js/__tests__/gpu-frame-ack.test.ts
+@@ -19,9 +19,51 @@
+   });
+   it('ignores stale completions when a new snapshot supersedes an old batch', () => {
+     const sender = vi.fn(), ack = new GpuFrameAck(); ack.setSender(sender);
+-    ack.begin(99n, 2); ack.begin(99n, 3); ack.finish(2);
++    ack.begin(99n, 2); ack.begin(99n, 3); ack.supersede(); ack.finish(2);
+     expect(sender).not.toHaveBeenCalled(); ack.finish(3); expect(sender).toHaveBeenCalledTimes(1);
++    ack.supersede(); expect(sender).toHaveBeenCalledTimes(1);
+   });
++  const sent = (sender: ReturnType<typeof vi.fn>) => sender.mock.calls.map(([payload]) => [payload[2], payload[10], payload[14]]);
++  it('acknowledges two leases in flight, each by its own completion and in order', () => {
++    const sender = vi.fn(), ack = new GpuFrameAck(); ack.setSender(sender);
++    ack.begin(99n, 2); ack.begin(99n, 3);
++    expect(ack.isPending(2) && ack.isPending(3)).toBe(true);
++    ack.finish(2); expect(sent(sender)).toEqual([[99, 2, 0]]);
++    expect(ack.isPending(2)).toBe(false); expect(ack.isPending(3)).toBe(true);
++    ack.finish(3); ack.finish(2); ack.finish(3);
++    expect(sent(sender)).toEqual([[99, 2, 0], [99, 3, 0]]);
++  });
++  it('rejects the older of two leases without acknowledging the newer one', () => {
++    const sender = vi.fn(), ack = new GpuFrameAck(); ack.setSender(sender);
++    ack.begin(99n, 2); ack.begin(99n, 3); ack.finish(2, true);
++    expect(sent(sender)).toEqual([[99, 2, 1]]);
++    expect(ack.isPending(3)).toBe(true);
++    ack.finish(2); expect(sender).toHaveBeenCalledTimes(1);
++  });
++  it('cannot acknowledge a lease that a later completion has passed', () => {
++    const sender = vi.fn(), ack = new GpuFrameAck(); ack.setSender(sender);
++    ack.begin(99n, 2); ack.begin(99n, 3); ack.finish(3);
++    ack.finish(2); ack.finish(2, true);
++    expect(sent(sender)).toEqual([[99, 3, 0]]);
++  });
++  it('drops the leases of another stream and of a sequence that does not advance', () => {
++    const sender = vi.fn(), ack = new GpuFrameAck(); ack.setSender(sender);
++    ack.begin(99n, 5); ack.begin(100n, 5);
++    ack.finish(5); expect(sent(sender)).toEqual([[100, 5, 0]]);
++    ack.finish(5); expect(sender).toHaveBeenCalledTimes(1);
++    ack.begin(100n, 9); ack.begin(100n, 8);
++    expect(ack.isPending(9)).toBe(false);
++    ack.finish(9); ack.finish(8);
++    expect(sent(sender)).toEqual([[100, 5, 0], [100, 8, 0]]);
++  });
++  it('remembers a bounded number of unfinished leases', () => {
++    const sender = vi.fn(), ack = new GpuFrameAck(); ack.setSender(sender);
++    for (let seq = 1; seq <= 6; seq++) ack.begin(99n, seq);
++    expect([1, 2, 3, 4, 5, 6].map((seq) => ack.isPending(seq))).toEqual([false, false, true, true, true, true]);
++    ack.finish(1); ack.finish(2); expect(sender).not.toHaveBeenCalled();
++    ack.finish(6); expect(sent(sender)).toEqual([[99, 6, 0]]);
++    expect([3, 4, 5].some((seq) => ack.isPending(seq))).toBe(false);
++  });
+   it('fails closed without an ACK route or on invalid leases', () => {
+     const ack = new GpuFrameAck(); expect(() => ack.begin(1n, 1)).toThrow();
+     ack.setSender(() => {});
+diff --git a/code/web/bpane-client/js/__tests__/tile-compositor.test.ts b/code/web/bpane-client/js/__tests__/tile-compositor.test.ts
+index a924040..adbb37b 100644
+--- a/code/web/bpane-client/js/__tests__/tile-compositor.test.ts
++++ b/code/web/bpane-client/js/__tests__/tile-compositor.test.ts
+@@ -114,6 +114,69 @@
+       expect(send.mock.calls[0][0][14]).toBe(0);
+     });
+ 
++    it('acknowledges two GPU leases in flight separately and in order', async () => {
++      const send = vi.fn();
++      compositor.setGpuAckHandler(send);
++      compositor.processCommand({ type: 'gpu-begin', epoch: 7n, frameSeq: 8 });
++      compositor.processCommand({ type: 'grid-config', config: grid });
++      compositor.processCommand({ type: 'fill', col: 0, row: 0, rgba: 0xff });
++      compositor.processCommand({ type: 'batch-end', frameSeq: 8 });
++      // The second batch arrives before the first one is drawn.
++      compositor.processCommand({ type: 'gpu-begin', epoch: 7n, frameSeq: 9 });
++      compositor.processCommand({ type: 'fill', col: 1, row: 0, rgba: 0xff });
++      compositor.processCommand({ type: 'batch-end', frameSeq: 9 });
++      expect(send).not.toHaveBeenCalled();
++      await vi.advanceTimersByTimeAsync(0);
++      expect(send.mock.calls.map(([payload]) => [payload[10], payload[14]])).toEqual([[8, 0], [9, 0]]);
++      expect(ctx.fillRect).toHaveBeenCalledTimes(2);
++    });
++
++    it('rejects the older of two GPU leases on a cache miss and neither draws nor acknowledges the newer', async () => {
++      const send = vi.fn();
++      const onMiss = vi.fn();
++      compositor.setGpuAckHandler(send);
++      compositor.setCacheMissHandler(onMiss);
++      compositor.processCommand({ type: 'gpu-begin', epoch: 7n, frameSeq: 8 });
++      compositor.processCommand({ type: 'grid-config', config: grid });
++      compositor.processCommand({ type: 'fill', col: 0, row: 0, rgba: 0xff });
++      compositor.processCommand({ type: 'batch-end', frameSeq: 8 });
++      await vi.advanceTimersByTimeAsync(0);
++      compositor.processCommand({ type: 'gpu-begin', epoch: 7n, frameSeq: 9 });
++      compositor.processCommand({ type: 'cache-hit', col: 0, row: 0, hash: 999n });
++      compositor.processCommand({ type: 'batch-end', frameSeq: 9 });
++      compositor.processCommand({ type: 'gpu-begin', epoch: 7n, frameSeq: 10 });
++      compositor.processCommand({ type: 'fill', col: 1, row: 0, rgba: 0xff });
++      compositor.processCommand({ type: 'batch-end', frameSeq: 10 });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(send.mock.calls.map(([payload]) => [payload[10], payload[14]])).toEqual([[8, 0], [9, 1]]);
++      expect(onMiss).toHaveBeenCalledTimes(1);
++      expect(ctx.fillRect).toHaveBeenCalledTimes(1);
++      // The snapshot that repairs it is drawn and acknowledged like any other.
++      compositor.processCommand({ type: 'gpu-begin', epoch: 7n, frameSeq: 11 });
++      compositor.processCommand({ type: 'grid-config', config: grid });
++      compositor.processCommand({ type: 'fill', col: 1, row: 0, rgba: 0xff });
++      compositor.processCommand({ type: 'batch-end', frameSeq: 11 });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(send.mock.calls.map(([payload]) => [payload[10], payload[14]])).toEqual([[8, 0], [9, 1], [11, 0]]);
++      expect(ctx.fillRect).toHaveBeenCalledTimes(2);
++    });
++
++    it('does not acknowledge a GPU batch that a snapshot cancelled before it was drawn', async () => {
++      const send = vi.fn();
++      compositor.setGpuAckHandler(send);
++      compositor.processCommand({ type: 'gpu-begin', epoch: 7n, frameSeq: 8 });
++      compositor.processCommand({ type: 'grid-config', config: grid });
++      compositor.processCommand({ type: 'fill', col: 0, row: 0, rgba: 0xff });
++      compositor.processCommand({ type: 'batch-end', frameSeq: 8 });
++      compositor.processCommand({ type: 'gpu-begin', epoch: 7n, frameSeq: 9 });
++      compositor.processCommand({ type: 'grid-config', config: grid });
++      compositor.processCommand({ type: 'fill', col: 1, row: 0, rgba: 0xff });
++      compositor.processCommand({ type: 'batch-end', frameSeq: 9 });
++      await vi.advanceTimersByTimeAsync(0);
++      expect(send.mock.calls.map(([payload]) => [payload[10], payload[14]])).toEqual([[9, 0]]);
++      expect(ctx.fillRect).toHaveBeenCalledTimes(1);
++    });
++
+     it('rejects a GPU lease when there is no drawable surface', async () => {
+       const send = vi.fn();
+       compositor.setGpuAckHandler(send);
+diff --git a/code/web/bpane-client/js/render/gpu-frame-ack.ts b/code/web/bpane-client/js/render/gpu-frame-ack.ts
+index 4492050..1c85c19 100644
+--- a/code/web/bpane-client/js/render/gpu-frame-ack.ts
++++ b/code/web/bpane-client/js/render/gpu-frame-ack.ts
+@@ -1,6 +1,13 @@
+-/** One GPU lease at a time. ACK means complete ordered drawing, not scanout. */
++/**
++ * GPU leases in arrival order. ACK means complete ordered drawing, not scanout.
++ * A sender may write a second delta while the first is still being drawn, so
++ * each batch is acknowledged by its own completion; a snapshot retires the
++ * batches before it. Leases that can no longer complete are not remembered.
++ */
++const MAX_PENDING = 4;
++
+ export class GpuFrameAck {
+-  private pending: { epoch: bigint; frameSeq: number } | null = null;
++  private pending: { epoch: bigint; frameSeq: number }[] = [];
+   private send: ((payload: Uint8Array) => void) | null = null;
+ 
+   public setSender(send: ((payload: Uint8Array) => void) | null): void { this.send = send; }
+@@ -9,20 +16,29 @@
+     if (epoch <= 0n || epoch > 0xffffffffffffffffn || !Number.isInteger(frameSeq)
+       || frameSeq <= 0 || frameSeq > 0xffffffff) throw new Error('Invalid GPU lease');
+     if (!this.send) throw new Error('GPU lease acknowledgement unavailable');
+-    this.pending = { epoch, frameSeq };
++    // Another stream, or a sequence that does not advance, ends what came before.
++    this.pending = this.pending.filter((lease) => lease.epoch === epoch && lease.frameSeq < frameSeq);
++    this.pending.push({ epoch, frameSeq });
++    if (this.pending.length > MAX_PENDING) this.pending.shift();
+   }
+ 
+-  public reset(): void { this.pending = null; }
++  /** A snapshot replaces every batch before the one that carries it. */
++  public supersede(): void { this.pending.splice(0, Math.max(0, this.pending.length - 1)); }
+ 
+-  public isPending(frameSeq: number): boolean { return this.pending?.frameSeq === frameSeq; }
++  public reset(): void { this.pending = []; }
+ 
++  public isPending(frameSeq: number): boolean { return this.pending.some((lease) => lease.frameSeq === frameSeq); }
++
+   public finish(frameSeq: number, rejected = false): void {
+-    if (!this.pending || this.pending.frameSeq !== frameSeq) return;
++    const at = this.pending.findIndex((lease) => lease.frameSeq === frameSeq);
++    if (at < 0) return;
+     const payload = new Uint8Array(15), view = new DataView(payload.buffer);
+     payload[0] = 0x0E; payload[1] = 1;
+-    view.setBigUint64(2, this.pending.epoch, true);
++    view.setBigUint64(2, this.pending[at].epoch, true);
+     view.setUint32(10, frameSeq, true); payload[14] = Number(rejected);
+     if (!this.send) throw new Error('GPU lease acknowledgement disconnected');
+-    this.send(payload); this.pending = null;
++    this.send(payload);
++    // Batches complete in arrival order: an older lease was skipped for good.
++    this.pending.splice(0, at + 1);
+   }
+ }
+diff --git a/code/web/bpane-client/js/tile-compositor.ts b/code/web/bpane-client/js/tile-compositor.ts
+index a66e3e6..950ca7e 100644
+--- a/code/web/bpane-client/js/tile-compositor.ts
++++ b/code/web/bpane-client/js/tile-compositor.ts
+@@ -228,6 +228,8 @@
+       case 'grid-config':
+         // Invalidate any in-flight async decode work and reset drawing state.
+         this.tileBatchSequencer.invalidate();
++        // The batches it cancels are never drawn, so they are never acknowledged.
++        this.gpuAck.supersede();
+         // GridConfig permits the fresh epoch to render, but is only a header.
+         // Keep the watchdog until its complete batch has actually been applied.
+         this.awaitingSnapshot = false;

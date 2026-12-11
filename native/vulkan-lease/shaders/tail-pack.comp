@@ -5,6 +5,7 @@ layout(local_size_x=256) in;
 uint part(uint value,uint byte) { return (value>>(8u*byte))&255u; }
 uint tile_byte(uint tile,uint at) {
     uvec4 w=work[tile]; uint n=frame_size(tile),col=tile%columns(),row=tile/columns();
+    w.x&=255u;
     if (at==0u) return 11u;
     if (at<5u) return part(n-5u,at-1u);
     if (at==5u) return w.x==1u?3u:w.x==2u?2u:4u;
@@ -19,6 +20,9 @@ void stream_byte(uint at,uint value) { atomicOr(outputWords[16u+at/4u],(value&25
 void le(uint at,uint value,uint count) { for (uint i=0u;i<count;i++) stream_byte(at+i,part(value,i)); }
 void main() {
     uint tile=gl_WorkGroupID.x,lane=gl_LocalInvocationIndex,n=frame_size(tile),start=offsets[tile];
+    // Nothing reads the history or the atlas after classification, so the
+    // tile this packet retires is written here.
+    if ((work[tile].x&RETIRED)!=0u) retain(tile,lane);
     if (n>0u) for (uint word=start/4u+lane;word<(start+n+3u)/4u;word+=256u) {
         uint value=0u;
         for (uint b=0u;b<4u;b++) {

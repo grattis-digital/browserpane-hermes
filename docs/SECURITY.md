@@ -15,6 +15,42 @@ policy; the browser's display-generation watchdog restarts its session. This is
 recovery, not isolation from shared-kernel GPU faults or a guarantee that unsaved
 in-memory page state survives. See [recovery limits](GPU_LIVE_TEST.md#capture-failure-recovery).
 
+The display also reads the V3D driver's world-readable `gpu_stats` attribute in
+sysfs, found through the already mapped render node's device number, to notice
+a device whose job queues stopped completing work. This is a read of kernel
+counters only: no device is opened, nothing is written, and no mapping,
+privilege, listener or mount is added. The counters describe every client of
+the shared GPU, so the display learns that other workloads exist, not what they
+draw. See [stalled device](GPU_LIVE_TEST.md#stalled-gpu-device).
+
+The browser container of the GPU layer makes the same read at every start, with
+a copy of the checker built into its image, and on a stalled device starts the
+CPU pipeline instead (`BPANE_GPU_STALL_FALLBACK`, on by default). What this
+changes, and what it does not:
+
+- No network listener, published port, credential, mount, device mapping,
+  group or capability is added or removed. The Compose files differ by one
+  environment variable.
+- In a fallback session the browser container runs a dummy X server of its own,
+  as the CPU service does. Its Unix socket, number 98, lies in the X11 volume
+  the pair already shares, so the display container could connect to it, as
+  the browser can connect to the display's. The two were already mutually
+  trusted X11 peers; the parked display starts no X client. The fallback
+  session opens neither GPU node, although both stay mapped.
+- The fallback is slower software rendering of the same pages with the same
+  profile, sandbox, seccomp profile and policies. It is not a reduced-trust or
+  increased-trust mode.
+- Nothing but the kernel's counters selects it: there is no setting, file or
+  request that forces a GPU-configured container into software rendering. A
+  process that can already write kernel state or replace files inside the
+  container is beyond this boundary anyway.
+- The session says what it is: a log token, the `/healthz` body, Docker's
+  health log and `doctor.js`. The health body is also served below the viewer's
+  base path, to the clients that can already control the browser; it now tells
+  them that rendering fell back, and nothing about pages, users or the host.
+- A count of failed GPU starts is kept in a file in the browser container's
+  writable layer. It holds one small number.
+
 The optional `compose.gpu-video.yaml` extends the trusted display service's
 kernel-driver surface with one explicitly selected `bcm2835-codec-encode` node.
 Do not map all `/dev/video*`, DMA heaps or `/dev` wholesale. The service remains
@@ -161,6 +197,26 @@ can trigger repeated recovery. No MCP mutation is automatically replayed.
 | Gateway admin HTTP | Loopback TCP8932 | None |
 | Chromium CDP | Loopback TCP9222 | None |
 | Legacy CDP proxy | Disabled | None |
+| Idle-suspend controller (opt-in) | Unix socket `/tmp/bpane/idle-suspend.sock`, in the UID10000 mode-0700 runtime directory | None |
+
+The idle-suspend controller exists only when `BPANE_IDLE_SUSPEND_AFTER_S` is
+above 0. It runs as UID10000, like Chromium, and needs no capability to signal
+Chromium.
+
+- **What it signals.** It sends `SIGSTOP`/`SIGCONT` only to the process named in
+  the browser wrapper's PID file, after checking that the process is Chromium,
+  and to that process's descendants. It never signals a process group.
+- **Presence.** It reads the gateway admin token that the viewer server already
+  uses, and calls the read-only session list and status on loopback 8932.
+- **Its socket.** The socket accepts one fixed request line of at most 64 bytes
+  per connection, within 5 s, from at most 64 connections. There are three
+  requests: hold, wake and status. There is no request that freezes the
+  browser. Any process of the browser user can therefore keep the browser awake
+  or wake it, and nothing more.
+- **Sandboxed renderers** cannot reach the socket.
+
+Freezing is an availability and resource control, not isolation. A frozen page
+keeps its memory and its open connections.
 
 The MCP Host allowlist accepts the Compose service name and loopback health/test
 clients, not arbitrary host headers. It is not bearer authentication. Docker
@@ -249,6 +305,15 @@ test containers. Only the host runner has Docker authority; test images have no
 operator credentials or live profiles. Fixed-fixture approval must never be reused
 for arbitrary user workflows. Raw reports and their isolated failure logs stay
 private; cleanup validates exact ownership and removes only test resources.
+
+The viewer-link settings (`BPANE_GATEWAY_QUIC_*`, see
+[CONFIGURATION.md](CONFIGURATION.md)) add no listener, port or credential. The
+optional urgent stream is a second stream inside an already authenticated viewer
+connection; it carries only the cursor and audio frames that viewer already
+receives on the main stream, after the same per-viewer policy checks. The link
+benchmark (`scripts/link-bench.sh`) runs in a disposable toolchain container
+with no network, all capabilities dropped except `NET_ADMIN` for `tc` on its own
+loopback, a read-only source mount and synthetic frames only.
 
 Optional `BPANE_MCP_TIMINGS=1` records only tool/phase names, monotonic durations,
 counts, result size and stable error code in the already bounded container log.
@@ -368,6 +433,10 @@ complete GPU reads before release. Already exported FDs cannot be revoked by
 device cgroups or X11 disconnect. Retained client imports may keep GPU memory
 alive after server cleanup; three slots bound the server pool, not hostile-client
 memory retention. Do not expose this socket to unrelated clients or workloads.
+With the opt-in `BPANE_GPU_PRESENT_PACING=1` the capture owner's acquisitions also
+time other clients' present completion: it can delay each of their frames by at
+most the configured hold time (20 to 500 ms) and cannot stop them; a consumer that
+never attaches, stops acquiring or disconnects delays nothing.
 The finite probe uses synthetic pixels and keeps full-frame CPU oracles outside
 measurement; it never attaches to a live browser. The default CPU Compose does not select the driver. The explicit GPU Compose
 selects its live target, enabling leases and the Vulkan worker together.
@@ -441,12 +510,58 @@ The opt-in [GPU cache/encoding tail](GPU_CACHE_ENCODING.md) keeps the same devic
 and ownership restrictions, with a 180-second workload deadline. Its trusted
 consumer retains at most an ACK image and pending image. Cache tokens require
 exact pixel verification and receiver acknowledgement; rejection never promotes
-pending metadata. No public endpoint or production viewer ACK handling is added.
+pending metadata. With the opt-in [tile history](GPU_CACHE_ENCODING.md#tile-history)
+(`BPANE_GPU_TILE_HISTORY=1`) the worker also keeps up to 1024 tiles of earlier
+screen content in its own GPU memory until they are overwritten, a full refresh
+empties their index or the worker exits; they are never mapped, read back or
+written anywhere, and the viewer already caches the same tiles. The setting
+adds no listener, credential, file or privilege. No public endpoint or production viewer ACK handling is added.
 The final-byte transport test uses an unnamed local socket pair, not a listener.
 Optional wire evidence contains only synthetic fixtures, is created exclusively
 in the owned container's tmpfs, is capped at 32 MiB and is exported into the
 private pilot directory. It must not be confused with consent to record a user's
 display or profile. GPU fault isolation and production recovery remain unproven.
+
+## Compressed tile groups
+
+`BPANE_TILE_GROUP=zstd` or `zstd-all` (off by default) adds no listener,
+credential, file or privilege. The viewer's offer, `tile_group=zstd` on its connect URL, is not a
+credential and grants nothing. Groups come
+from the trusted host and are decompressed by the gateway, for viewers that
+did not offer them, and by the viewer. Both bound what one group may cost: at
+most 4096 commands and 16 MiB decompressed, the declared size checked against
+the zstd frame before the viewer allocates, members limited to the four draw
+commands and no group inside a group. A group that fails any check closes
+that viewer's connection at the gateway or makes the viewer request a
+snapshot; neither draws part of it. These are robustness bounds against a
+corrupt frame, not a defence against a compromised host, which can already
+draw anything.
+
+## Hidden viewers and presence
+
+`GET /viewer-presence` is a route on the gateway's existing admin listener,
+which the bundle binds to `127.0.0.1:8932` inside the browser container and
+does not publish; no listener, port or credential is added. The handler also
+checks the connecting address itself and answers `403` to any peer that is not
+loopback (an IPv4-mapped loopback address counts as loopback), so a changed `--api-bind` does not
+expose it. It needs no token, reads nothing from the request and returns only
+`{"viewers":N,"present":M}`. Any process in the browser container can read
+whether someone is watching, Chromium's renderers included in principle; the
+answer carries no CORS headers, so a web page cannot read it from a script.
+This is a supervision signal, not access control.
+
+The viewer's hidden/shown message and `hidden=1` grant nothing: they only stop
+the picture to that viewer under the opt-in pause. A viewer that says it is
+hidden while it is not loses its own picture, and the host's capture only while
+no other viewer can see. Each show asks for a full refresh, which any viewer
+could already ask for with a cache miss; the host's existing snapshot spacing
+applies to it in CPU mode. A hidden viewer is exempt
+from the gateway's 15-second heartbeat while the pause is on; its QUIC
+connection, with keep-alives every 3 s and a 30-second idle timeout, still ends
+it when its browser is gone. A hidden viewer that stays connected keeps its
+input rights, as before. A malformed message is dropped by the gateway and
+never reaches the host or the GPU worker; the host's command to the worker is
+built from a validated message only.
 
 ## Persistent data and shared files
 

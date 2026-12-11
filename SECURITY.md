@@ -29,6 +29,18 @@ shared session, the host rate-limits full-screen snapshots requested over the
 wire, and the gateway completes incoming handshakes concurrently under a
 deadline so one stalled connection cannot keep viewers out. These bound
 accidents and resource use; none is access control or rate limiting. See [deployment boundaries](docs/SECURITY.md).
+Opt-in idle suspend (`BPANE_IDLE_SUSPEND_AFTER_S`) adds one private Unix socket.
+It lives in the browser container's mode-0700 runtime directory. The feature
+stops and continues Chromium's own processes with signals, as the same user.
+It adds no network listener, credential, capability or privilege; see
+[private control interfaces](docs/SECURITY.md#private-control-interfaces).
+The gateway's existing loopback admin listener also answers
+`/viewer-presence` with two counts, without a token, and refuses peers that are
+not loopback; the opt-in hidden-viewer pause adds no listener or credential.
+See [hidden viewers and presence](docs/SECURITY.md#hidden-viewers-and-presence).
+Opt-in compressed tile groups (`BPANE_TILE_GROUP=zstd`) are decompressed by the
+gateway and viewer within fixed bounds and add no listener or credential; see
+[compressed tile groups](docs/SECURITY.md#compressed-tile-groups).
 The inherited, automatically updated AdBlock extension is also trusted browser
 code, not a substitute for sandboxing or access control; see its
 [trust and resource boundary](docs/SECURITY.md#managed-extension-and-temporary-storage).
@@ -42,6 +54,8 @@ reports private; a synthetic hardware pass does not qualify browser isolation.
 Its default-off [GPU frame-lease extension](docs/GPU_FRAME_LEASE.md) passes screen
 DMA-BUFs and synchronization FDs to one cooperating local X11 consumer. The private
 X11 socket remains the trust boundary; leases are not read-only-buffer enforcement.
+With the opt-in present pacing that consumer can also delay, but not stop, other
+clients' frames by a bounded time each.
 The separate [Pi-to-viewer render pilot](scripts/render-pilot/README.md) requires
 explicit temporary LAN-port/firewall approval. It uses source-restricted ephemeral
 HTTPS/UDP endpoints and a fresh synthetic test browser, never the live profile.
@@ -108,3 +122,10 @@ enable global tracing or change the host scheduler. See [audit scope](docs/GPU_S
 Experimental live capture recovery adds a same-UID, mode-0600 health socket in
 the private X11 volume, without new network listeners or privileges. Deploy its
 browser/display health changes together; see [recovery limits](docs/GPU_LIVE_TEST.md#capture-failure-recovery).
+The display additionally reads the driver's world-readable device-wide job
+counters in sysfs to avoid opening a GPU that stopped completing work; it adds
+no device, privilege or listener. The GPU-configured browser container reads
+the same counters and, on such a device, runs the CPU pipeline with an X server
+of its own whose Unix socket lies in the X11 volume the pair already shares.
+No network listener, credential, mount, device or privilege changes. See
+[stalled device](docs/SECURITY.md).

@@ -1,0 +1,847 @@
+diff --git a/code/apps/bpane-gateway/src/transport/tile_group_tests.rs b/code/apps/bpane-gateway/src/transport/tile_group_tests.rs
+index 9a7dedc..63a5db2 100644
+--- a/code/apps/bpane-gateway/src/transport/tile_group_tests.rs
++++ b/code/apps/bpane-gateway/src/transport/tile_group_tests.rs
+@@ -57,6 +57,45 @@ fn a_group_expands_to_its_frames_in_order() {
+     assert_eq!(expand_tile_group(&group).unwrap(), members);
+ }
+ 
++#[test]
++fn groups_between_commands_sent_as_they_are_expand_in_place() {
++    // A host that leaves dense tiles out of groups sends a batch like this:
++    // a group, a tile on its own, another group, the batch end. Expanded
++    // frame by frame, as for a viewer that did not offer groups, it is the
++    // batch the host would have sent without groups.
++    let dense = TileMessage::Qoi {
++        col: 3,
++        row: 0,
++        hash: 11,
++        data: vec![0xfe; 6200],
++    }
++    .to_frame();
++    let end = TileMessage::BatchEnd { frame_seq: 4 }.to_frame();
++    let before = members();
++    let after: Vec<Frame> = members().into_iter().rev().collect();
++    let sent = [
++        group_of(&before),
++        dense.clone(),
++        group_of(&after),
++        end.clone(),
++    ];
++    let mut expanded = Vec::new();
++    for frame in &sent {
++        if is_tile_group(frame) {
++            expanded.extend(expand_tile_group(frame).unwrap());
++        } else {
++            expanded.push(frame.clone());
++        }
++    }
++    let plain: Vec<Frame> = before
++        .into_iter()
++        .chain([dense])
++        .chain(after)
++        .chain([end])
++        .collect();
++    assert_eq!(expanded, plain);
++}
++
+ #[test]
+ fn a_group_that_does_not_expand_is_an_error() {
+     let members = members();
+diff --git a/code/apps/bpane-host/src/config/mod.rs b/code/apps/bpane-host/src/config/mod.rs
+index c43f18a..4263e2a 100644
+--- a/code/apps/bpane-host/src/config/mod.rs
++++ b/code/apps/bpane-host/src/config/mod.rs
+@@ -49,23 +49,43 @@ impl H264Mode {
+ 
+ // ── Tile codec / size helpers ───────────────────────────────────────
+ 
+-/// `BPANE_TILE_GROUP`: `zstd` sends each batch's draw commands in compressed
+-/// groups (see `tiles::group`); unset, empty or `off` sends them one by one.
+-/// Anything else is ignored with a warning: off is always correct.
+-pub fn tile_group_from_env() -> bool {
++/// `BPANE_TILE_GROUP`: which draw commands leave in compressed groups (see
++/// `tiles::group`). Unset, empty or `off` sends them one by one; anything
++/// else is ignored with a warning: off is always correct.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum TileGroup {
++    Off,
++    /// `zstd`: runs of draw commands in groups, except that the GPU tail
++    /// sends dense QOI tiles (photographs) as they are, as they arrive.
++    Zstd,
++    /// `zstd-all`: dense tiles in groups too, in both modes.
++    ZstdAll,
++}
++
++impl TileGroup {
++    pub fn on(self) -> bool {
++        self != Self::Off
++    }
++}
++
++pub fn tile_group_from_env() -> TileGroup {
+     tile_group_from(std::env::var("BPANE_TILE_GROUP").ok().as_deref())
+ }
+ 
+-pub(crate) fn tile_group_from(raw: Option<&str>) -> bool {
++pub(crate) fn tile_group_from(raw: Option<&str>) -> TileGroup {
+     match raw.map(str::trim) {
+-        None | Some("" | "off") => false,
++        None | Some("" | "off") => TileGroup::Off,
+         Some("zstd") => {
+             info!("BPANE_TILE_GROUP=zstd: tile draw commands are sent in compressed groups");
+-            true
++            TileGroup::Zstd
++        }
++        Some("zstd-all") => {
++            info!("BPANE_TILE_GROUP=zstd-all: tile draw commands, dense tiles included, are sent in compressed groups");
++            TileGroup::ZstdAll
+         }
+         Some(other) => {
+             warn!(value = %other, "invalid BPANE_TILE_GROUP, using `off`");
+-            false
++            TileGroup::Off
+         }
+     }
+ }
+@@ -195,7 +215,7 @@ pub struct TileCaptureConfig {
+     pub h264_mode: H264Mode,
+     pub tile_size: u16,
+     pub tile_codec: TileCodec,
+-    pub tile_group: bool,
++    pub tile_group: TileGroup,
+     pub chromium_wheel_step_px: u16,
+     pub scroll_copy_quantum_px: u16,
+     pub base_frame_interval: Duration,
+diff --git a/code/apps/bpane-host/src/config/tests.rs b/code/apps/bpane-host/src/config/tests.rs
+index cfa36f8..0d8e440 100644
+--- a/code/apps/bpane-host/src/config/tests.rs
++++ b/code/apps/bpane-host/src/config/tests.rs
+@@ -324,12 +324,16 @@ fn preflight_checks_does_not_panic() {
+ }
+ 
+ #[test]
+-fn tile_group_is_off_unless_exactly_zstd() {
+-    assert!(!tile_group_from(None));
+-    assert!(!tile_group_from(Some("")));
+-    assert!(!tile_group_from(Some("off")));
+-    assert!(tile_group_from(Some("zstd")));
+-    assert!(tile_group_from(Some(" zstd ")));
+-    assert!(!tile_group_from(Some("ZSTD1")));
+-    assert!(!tile_group_from(Some("lz4")));
++fn tile_group_is_off_unless_exactly_zstd_or_zstd_all() {
++    assert_eq!(tile_group_from(None), TileGroup::Off);
++    assert_eq!(tile_group_from(Some("")), TileGroup::Off);
++    assert_eq!(tile_group_from(Some("off")), TileGroup::Off);
++    assert_eq!(tile_group_from(Some("zstd")), TileGroup::Zstd);
++    assert_eq!(tile_group_from(Some(" zstd ")), TileGroup::Zstd);
++    assert_eq!(tile_group_from(Some("zstd-all")), TileGroup::ZstdAll);
++    assert_eq!(tile_group_from(Some("ZSTD1")), TileGroup::Off);
++    assert_eq!(tile_group_from(Some("zstd_all")), TileGroup::Off);
++    assert_eq!(tile_group_from(Some("all")), TileGroup::Off);
++    assert_eq!(tile_group_from(Some("lz4")), TileGroup::Off);
++    assert!(!TileGroup::Off.on() && TileGroup::Zstd.on() && TileGroup::ZstdAll.on());
+ }
+diff --git a/code/apps/bpane-host/src/gpu_tail.rs b/code/apps/bpane-host/src/gpu_tail.rs
+index 1a8ae12..5743c8e 100644
+--- a/code/apps/bpane-host/src/gpu_tail.rs
++++ b/code/apps/bpane-host/src/gpu_tail.rs
+@@ -3,7 +3,7 @@
+ use crate::cdp_video::PageHintState;
+ use anyhow::{bail, ensure, Context};
+ use bpane_protocol::channel::ChannelId;
+-use bpane_protocol::frame::{Frame, Message};
++use bpane_protocol::frame::{Frame, Message, MAX_TILE_GROUP_COMMANDS};
+ use bpane_protocol::{ControlMessage, TileMessage};
+ use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+@@ -41,11 +41,18 @@ pub fn start(
+             "unexpected GPU worker UID"
+         );
+         let (output, input) = stream.into_split();
+-        // With BPANE_TILE_GROUP=zstd a batch is held until its BatchEnd and
+-        // leaves with its draw commands in compressed groups (tiles::group).
+-        let grouper = crate::config::tile_group_from_env()
+-            .then(crate::tiles::group::TileGrouper::new)
+-            .flatten();
++        // With BPANE_TILE_GROUP a run of draw commands is held until the
++        // command that ends it and leaves in a compressed group
++        // (tiles::group). With `zstd` a dense tile ends the run and leaves
++        // at once, as it is: photographs gain least from a group and would
++        // cost its compression here and its expansion in the viewer.
++        let grouper = match crate::config::tile_group_from_env() {
++            crate::config::TileGroup::Off => None,
++            crate::config::TileGroup::Zstd => {
++                crate::tiles::group::TileGrouper::leaving_dense_tiles()
++            }
++            crate::config::TileGroup::ZstdAll => crate::tiles::group::TileGrouper::new(),
++        };
+         tokio::select! {
+             result = receive(output, tiles, grouper) => result,
+             result = route(from_gateway, tx, input, video_hints, width, height) => result,
+@@ -85,31 +92,49 @@ async fn receive(
+         let mut payload = vec![0; length];
+         tokio::time::timeout(Duration::from_secs(5), output.read_exact(&mut payload)).await??;
+         let message = TileMessage::decode(&payload)?;
+-        let ends = matches!(message, TileMessage::BatchEnd { .. });
+         state.tile(message, length)?;
+         let frame = Frame::new(ChannelId::Tiles, payload);
+-        let Some(mut active) = grouper.take() else {
++        let Some(active) = grouper.as_ref() else {
+             forward(&tiles, frame).await?;
+             continue;
+         };
+-        held.push(frame);
+-        if !ends {
+-            grouper = Some(active);
++        if active.holds(&frame) {
++            held.push(frame);
++            if held.len() < usize::from(MAX_TILE_GROUP_COMMANDS) {
++                continue;
++            }
++            send_run(&mut grouper, &mut held, &tiles).await?;
+             continue;
+         }
+-        let batch = std::mem::take(&mut held);
++        // Everything else ends the run: the run leaves first, then this.
++        send_run(&mut grouper, &mut held, &tiles).await?;
++        forward(&tiles, frame).await?;
++    }
++}
++
++/// Sends the held run of draw commands, as a group where that is smaller.
++async fn send_run(
++    grouper: &mut Option<crate::tiles::group::TileGrouper>,
++    held: &mut Vec<Frame>,
++    tiles: &mpsc::Sender<Frame>,
++) -> anyhow::Result<()> {
++    let mut run = std::mem::take(held);
++    if run.len() >= 2 {
++        let mut active = grouper.take().context("tile grouper")?;
+         // Compression is CPU work of a few milliseconds on the Pi for a full
+         // frame; it must not hold a runtime thread.
+-        let (active, batch) = tokio::task::spawn_blocking(move || {
+-            let batch = active.group(batch);
+-            (active, batch)
++        let (active, grouped) = tokio::task::spawn_blocking(move || {
++            let grouped = active.group(run);
++            (active, grouped)
+         })
+         .await?;
+-        grouper = Some(active);
+-        for frame in batch {
+-            forward(&tiles, frame).await?;
+-        }
++        *grouper = Some(active);
++        run = grouped;
++    }
++    for frame in run {
++        forward(tiles, frame).await?;
+     }
++    Ok(())
+ }
+ 
+ async fn forward(tiles: &mpsc::Sender<Frame>, frame: Frame) -> anyhow::Result<()> {
+@@ -252,15 +277,21 @@ mod tests {
+     }
+ 
+     async fn forwarded(grouper: Option<crate::tiles::group::TileGrouper>) -> Vec<Frame> {
++        forwarded_from(grouper, (1..=2).flat_map(packet).collect()).await
++    }
++
++    /// What the tail forwards of these worker frames, written one by one.
++    async fn forwarded_from(
++        grouper: Option<crate::tiles::group::TileGrouper>,
++        written: Vec<Frame>,
++    ) -> Vec<Frame> {
+         let (worker, host) = tokio::net::UnixStream::pair().unwrap();
+         let (output, _input) = host.into_split();
+         let (tx, mut rx) = mpsc::channel(64);
+         let task = tokio::spawn(receive(output, tx, grouper));
+         let mut worker = worker;
+-        for seq in 1..=2 {
+-            for frame in packet(seq) {
+-                worker.write_all(&frame.encode()).await.unwrap();
+-            }
++        for frame in written {
++            worker.write_all(&frame.encode()).await.unwrap();
+         }
+         drop(worker);
+         assert!(
+@@ -303,4 +334,278 @@ mod tests {
+             assert_eq!(members, [&packet[2].payload[..], &packet[3].payload[..]]);
+         }
+     }
++
++    /// A 64x64 QOI image: the header, `ops` and the end marker.
++    fn qoi_image(ops: &[u8]) -> Vec<u8> {
++        let mut image = b"qoif".to_vec();
++        image.extend_from_slice(&64u32.to_be_bytes());
++        image.extend_from_slice(&64u32.to_be_bytes());
++        image.extend_from_slice(&[3, 0]);
++        image.extend_from_slice(ops);
++        image.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
++        image
++    }
++
++    /// A tile at about one byte a pixel (one QOI_OP_DIFF each), like text.
++    fn sparse(col: u16) -> Frame {
++        let data = qoi_image(&[0x6a; 4096]);
++        assert!(!crate::tiles::group::dense_qoi(
++            &[&[4u8; 17][..], &data].concat()
++        ));
++        TileMessage::Qoi {
++            col,
++            row: 0,
++            hash: 100 + u64::from(col),
++            data,
++        }
++        .to_frame()
++    }
++
++    /// A tile of pseudo-random pixels (one QOI_OP_RGB each), the densest the
++    /// worker writes, which still fits its frame bound.
++    fn dense(col: u16) -> Frame {
++        let mut state = 0x9e37_79b9u32 ^ u32::from(col);
++        let mut ops = Vec::with_capacity(4 * 4096);
++        for _ in 0..4096 {
++            state ^= state << 13;
++            state ^= state >> 17;
++            state ^= state << 5;
++            ops.extend_from_slice(&[0xfe, state as u8, (state >> 8) as u8, (state >> 16) as u8]);
++        }
++        let frame = TileMessage::Qoi {
++            col,
++            row: 0,
++            hash: 200 + u64::from(col),
++            data: qoi_image(&ops),
++        }
++        .to_frame();
++        assert!(crate::tiles::group::dense_qoi(&frame.payload));
++        assert!(frame.payload.len() <= 16428);
++        frame
++    }
++
++    /// Begin, grid, two text-like tiles, a dense one, two more, end.
++    fn photo_packet() -> Vec<Frame> {
++        vec![
++            TileMessage::GpuBegin {
++                epoch: 1,
++                frame_seq: 1,
++            }
++            .to_frame(),
++            TileMessage::GridConfig {
++                tile_size: 64,
++                cols: 5,
++                rows: 1,
++                screen_w: 320,
++                screen_h: 64,
++            }
++            .to_frame(),
++            sparse(0),
++            sparse(1),
++            dense(2),
++            sparse(3),
++            sparse(4),
++            TileMessage::BatchEnd { frame_seq: 1 }.to_frame(),
++        ]
++    }
++
++    /// The payloads of a group frame.
++    fn members(frame: &Frame) -> Vec<Vec<u8>> {
++        let TileMessage::Group {
++            count,
++            raw_len,
++            data,
++            ..
++        } = TileMessage::decode(&frame.payload).unwrap()
++        else {
++            panic!("expected a group");
++        };
++        let raw = zstd::bulk::decompress(&data, raw_len as usize).unwrap();
++        bpane_protocol::frame::unpack_tile_group(&raw, count)
++            .unwrap()
++            .into_iter()
++            .map(<[u8]>::to_vec)
++            .collect()
++    }
++
++    #[tokio::test]
++    async fn leaving_dense_tiles_each_run_leaves_around_them_in_order() {
++        let packet = photo_packet();
++        let grouper = crate::tiles::group::TileGrouper::leaving_dense_tiles();
++        let frames = forwarded_from(grouper, packet.clone()).await;
++        // The same as grouping the whole packet at once.
++        let mut whole = crate::tiles::group::TileGrouper::leaving_dense_tiles().unwrap();
++        assert_eq!(frames, whole.group(packet.clone()));
++        assert_eq!(frames.len(), 6);
++        assert_eq!(frames[..2], packet[..2]);
++        assert_eq!(
++            members(&frames[2]),
++            [packet[2].payload.to_vec(), packet[3].payload.to_vec()]
++        );
++        assert_eq!(frames[3], packet[4], "the dense tile leaves as it came");
++        assert_eq!(
++            members(&frames[4]),
++            [packet[5].payload.to_vec(), packet[6].payload.to_vec()]
++        );
++        assert_eq!(frames[5], packet[7]);
++    }
++
++    #[tokio::test]
++    async fn grouping_every_tile_keeps_the_dense_one_in_the_group() {
++        let packet = photo_packet();
++        let frames = forwarded_from(crate::tiles::group::TileGrouper::new(), packet.clone()).await;
++        assert_eq!(frames.len(), 4);
++        let inside: Vec<Vec<u8>> = packet[2..7]
++            .iter()
++            .map(|frame| frame.payload.to_vec())
++            .collect();
++        assert_eq!(members(&frames[2]), inside);
++        assert_eq!(frames[3], packet[7]);
++    }
++
++    #[tokio::test]
++    async fn a_dense_tile_leaves_before_its_batch_has_ended() {
++        let packet = photo_packet();
++        let (worker, host) = tokio::net::UnixStream::pair().unwrap();
++        let (output, _input) = host.into_split();
++        let (tx, mut rx) = mpsc::channel(64);
++        let grouper = crate::tiles::group::TileGrouper::leaving_dense_tiles();
++        let task = tokio::spawn(receive(output, tx, grouper));
++        let mut worker = worker;
++        for frame in &packet[..5] {
++            worker.write_all(&frame.encode()).await.unwrap();
++        }
++        // Begin, grid, the group of the two tiles before it and the dense
++        // tile arrive while the worker has not written the rest.
++        let mut early = Vec::new();
++        for _ in 0..4 {
++            let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
++                .await
++                .unwrap();
++            early.push(frame.unwrap());
++        }
++        assert_eq!(early[3], packet[4]);
++        assert!(rx.try_recv().is_err());
++        drop(worker);
++        assert!(task.await.unwrap().is_err());
++    }
++
++    /// The tail reading a worker stream: the worker's end, the frames it
++    /// forwards and the task. The tail's own write half is shut, so the
++    /// stream closes as soon as the task ends.
++    fn tail_on_stream(
++        grouper: Option<crate::tiles::group::TileGrouper>,
++    ) -> (
++        tokio::net::UnixStream,
++        mpsc::Receiver<Frame>,
++        tokio::task::JoinHandle<anyhow::Result<()>>,
++    ) {
++        let (worker, host) = tokio::net::UnixStream::pair().unwrap();
++        let (output, input) = host.into_split();
++        drop(input);
++        let (tx, rx) = mpsc::channel(1024);
++        (worker, rx, tokio::spawn(receive(output, tx, grouper)))
++    }
++
++    /// What the tail has forwarded once it has been quiet for a moment.
++    async fn quiet(rx: &mut mpsc::Receiver<Frame>) -> Vec<Frame> {
++        let mut out = Vec::new();
++        while let Ok(Some(frame)) =
++            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
++        {
++            out.push(frame);
++        }
++        out
++    }
++
++    #[tokio::test]
++    async fn commands_that_end_a_run_leave_at_once_and_tiles_wait_only_for_theirs() {
++        // A worker packet opens with its begin, grid and video region, then
++        // its tiles. Those three leave as soon as they are read; the tiles
++        // wait for the command that ends their run, never for anything else.
++        let mut packet = photo_packet();
++        packet.insert(
++            2,
++            TileMessage::VideoRegion {
++                x: 64,
++                y: 0,
++                w: 128,
++                h: 64,
++            }
++            .to_frame(),
++        );
++        packet.remove(5); // the dense tile: one run of four text-like tiles
++        for grouper in [
++            crate::tiles::group::TileGrouper::new(),
++            crate::tiles::group::TileGrouper::leaving_dense_tiles(),
++        ] {
++            let (mut worker, mut rx, task) = tail_on_stream(grouper);
++            for frame in &packet[..7] {
++                worker.write_all(&frame.encode()).await.unwrap();
++            }
++            assert_eq!(quiet(&mut rx).await, packet[..3]);
++            worker.write_all(&packet[7].encode()).await.unwrap();
++            let rest = quiet(&mut rx).await;
++            assert_eq!(rest.len(), 2, "one group of the four tiles, then the end");
++            assert_eq!(members(&rest[0]).len(), 4);
++            assert_eq!(rest[1], packet[7]);
++            drop(worker);
++            assert!(task.await.unwrap().is_err());
++        }
++    }
++
++    #[tokio::test]
++    async fn video_inside_a_batch_ends_the_tail_before_held_tiles_could_be_overtaken() {
++        // The worker writes video only between batches, under one lock with
++        // the batches. Were a video frame to arrive while tiles are held, the
++        // output state rejects it: nothing passes the held tiles.
++        let packet = photo_packet();
++        let grouper = crate::tiles::group::TileGrouper::leaving_dense_tiles();
++        let (mut worker, mut rx, task) = tail_on_stream(grouper);
++        for frame in &packet[..4] {
++            worker.write_all(&frame.encode()).await.unwrap();
++        }
++        let mut video = vec![0x80];
++        video.extend_from_slice(&64u32.to_le_bytes());
++        video.extend_from_slice(&[0; 64]);
++        worker.write_all(&video).await.unwrap();
++        let error = task.await.unwrap().unwrap_err();
++        assert!(error.to_string().contains("GPU video framing"), "{error}");
++        let mut frames = Vec::new();
++        while let Ok(frame) = rx.try_recv() {
++            frames.push(frame);
++        }
++        assert_eq!(frames, packet[..2], "only begin and grid left; no video");
++    }
++
++    #[tokio::test]
++    async fn held_tiles_never_outlive_their_batch() {
++        // A second begin inside an open batch, or more commands than a batch
++        // may hold, ends the tail: what is held is at most one batch, and
++        // the session's end releases it with the worker.
++        let packet = photo_packet();
++        for extra in [
++            vec![packet[0].clone()],
++            (0..520).map(|col| sparse(col % 5)).collect::<Vec<_>>(),
++        ] {
++            let grouper = crate::tiles::group::TileGrouper::leaving_dense_tiles();
++            let (mut worker, mut rx, task) = tail_on_stream(grouper);
++            for frame in packet[..4].iter().chain(&extra) {
++                if worker.write_all(&frame.encode()).await.is_err() {
++                    break;
++                }
++            }
++            let error = task.await.unwrap().unwrap_err().to_string();
++            assert!(
++                error.contains("overlapping GPU batches")
++                    || error.contains("GPU batch bounds exceeded"),
++                "{error}"
++            );
++            let mut frames = Vec::new();
++            while let Ok(frame) = rx.try_recv() {
++                frames.push(frame);
++            }
++            assert_eq!(frames, packet[..2]);
++        }
++    }
+ }
+diff --git a/code/apps/bpane-host/src/tile_loop/mod.rs b/code/apps/bpane-host/src/tile_loop/mod.rs
+index 62342a6..e89bfba 100644
+--- a/code/apps/bpane-host/src/tile_loop/mod.rs
++++ b/code/apps/bpane-host/src/tile_loop/mod.rs
+@@ -234,7 +234,12 @@ impl TileCaptureThread {
+             h264_mode,
+             tile_size,
+             tile_codec,
+-            tile_grouper: tile_group.then(tiles::group::TileGrouper::new).flatten(),
++            // Every run in both settings: the CPU host has no acknowledgement
++            // window to bound what it sends, so it keeps the smaller bytes.
++            tile_grouper: tile_group
++                .on()
++                .then(tiles::group::TileGrouper::new)
++                .flatten(),
+             video_classification_enabled,
+             scroll_copy_quantum_px,
+             damage_analysis,
+diff --git a/code/apps/bpane-host/src/tiles/group.rs b/code/apps/bpane-host/src/tiles/group.rs
+index 1c3f6a0..99fe03f 100644
+--- a/code/apps/bpane-host/src/tiles/group.rs
++++ b/code/apps/bpane-host/src/tiles/group.rs
+@@ -13,6 +13,15 @@
+ //! (photographs) to two thirds (code) of their bytes, the GPU worker's QOI
+ //! more because its runs stop every sixteen pixels and it has no colour
+ //! index. Over `BPANE_TILE_CODEC=zstd` tiles it gains almost nothing.
++//!
++//! Dense tiles, whose QOI image takes [`DENSE_BYTES_PER_PIXEL`] or more,
++//! are photographs and similar: in the study they compressed to between
++//! two thirds and nine tenths in a group, while no text or code tile was
++//! that dense. A grouper made with [`TileGrouper::leaving_dense_tiles`]
++//! sends them as they are, between the groups of the commands around
++//! them, so neither the host nor the viewer spends compression time on
++//! the bytes that gain least (the GPU tail, where the hardware showed that
++//! time costing update rate on a photo gallery).
+ 
+ use bpane_protocol::channel::ChannelId;
+ use bpane_protocol::frame::{
+@@ -26,29 +35,61 @@ use bpane_protocol::TileMessage;
+ const MIN_GROUP_RAW_BYTES: usize = 512;
+ const LEVEL: i32 = 1;
+ 
++/// Image bytes per pixel, as a fraction, from which a QOI tile is dense:
++/// 3/2. QOI takes a fraction of a byte for a pixel in a run and four for an
++/// RGB pixel (five with alpha); of the study's thousands of text and code
++/// tiles none of code and two of text reached 1.5, while photographs, maps
++/// and the render pilot's pictures mostly lay above.
++pub const DENSE_BYTES_PER_PIXEL: (u64, u64) = (3, 2);
++
++const QOI: u8 = 0x04;
++/// Tag, column, row, cache key and image length before a QOI image.
++const QOI_IMAGE_AT: usize = 17;
++
+ /// One zstd context, reused for every batch of a capture thread or worker.
+ pub struct TileGrouper {
+     compressor: zstd::bulk::Compressor<'static>,
++    /// Dense QOI tiles stay outside groups.
++    leave_dense: bool,
+     pub grouped_bytes: u64,
+     pub group_bytes: u64,
+ }
+ 
+ impl TileGrouper {
++    /// Every run of draw commands is grouped where that is smaller.
+     pub fn new() -> Option<Self> {
+         Some(Self {
+             compressor: zstd::bulk::Compressor::new(LEVEL).ok()?,
++            leave_dense: false,
+             grouped_bytes: 0,
+             group_bytes: 0,
+         })
+     }
+ 
++    /// As [`TileGrouper::new`], but a dense QOI tile is sent as it is and
++    /// ends the run before it.
++    pub fn leaving_dense_tiles() -> Option<Self> {
++        Some(Self {
++            leave_dense: true,
++            ..Self::new()?
++        })
++    }
++
++    /// Whether this frame joins a run that may become a group. Every other
++    /// frame ends the run before it and leaves as it is.
++    pub fn holds(&self, frame: &Frame) -> bool {
++        frame.channel == ChannelId::Tiles
++            && tile_group_member(&frame.payload)
++            && !(self.leave_dense && dense_qoi(&frame.payload))
++    }
++
+     /// The batch with each run of draw commands replaced by a group where
+     /// that is smaller. Order and every other frame are unchanged.
+     pub fn group(&mut self, frames: Vec<Frame>) -> Vec<Frame> {
+         let mut out = Vec::with_capacity(frames.len());
+         let mut run: Vec<Frame> = Vec::new();
+         for frame in frames {
+-            if frame.channel == ChannelId::Tiles && tile_group_member(&frame.payload) {
++            if self.holds(&frame) {
+                 run.push(frame);
+                 if run.len() == usize::from(MAX_TILE_GROUP_COMMANDS) {
+                     self.flush(&mut run, &mut out);
+@@ -96,6 +137,27 @@ impl TileGrouper {
+     }
+ }
+ 
++/// Whether a QOI tile command's image takes [`DENSE_BYTES_PER_PIXEL`] or
++/// more. Its header gives the pixels (width and height, big-endian, after
++/// the magic); anything that is not a readable QOI command is not dense.
++/// Two multiplications, so deciding costs nothing next to compressing.
++pub fn dense_qoi(payload: &[u8]) -> bool {
++    if payload.first() != Some(&QOI) {
++        return false;
++    }
++    let Some(image) = payload.get(QOI_IMAGE_AT..) else {
++        return false;
++    };
++    let (Some(width), Some(height)) = (image.get(4..8), image.get(8..12)) else {
++        return false;
++    };
++    let side =
++        |bytes: &[u8]| u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
++    let pixels = side(width) * side(height);
++    let (numerator, denominator) = DENSE_BYTES_PER_PIXEL;
++    pixels > 0 && image.len() as u64 * denominator >= pixels * numerator
++}
++
+ #[cfg(test)]
+ #[path = "group_tests.rs"]
+ mod tests;
+diff --git a/code/apps/bpane-host/src/tiles/group_tests.rs b/code/apps/bpane-host/src/tiles/group_tests.rs
+index 9440079..983fa51 100644
+--- a/code/apps/bpane-host/src/tiles/group_tests.rs
++++ b/code/apps/bpane-host/src/tiles/group_tests.rs
+@@ -4,7 +4,7 @@ use bpane_protocol::TileMessage;
+ 
+ use super::super::emitter::TileEmitter;
+ use super::super::{TileCoord, TileGrid};
+-use super::TileGrouper;
++use super::{dense_qoi, TileGrouper};
+ 
+ const W: usize = 320;
+ const H: usize = 192;
+@@ -169,3 +169,111 @@ fn small_or_incompressible_runs_stay_as_they_are() {
+     assert_eq!(grouper.group(random.clone()), random);
+     assert_eq!((grouper.grouped_bytes, grouper.group_bytes), (0, 0));
+ }
++
++/// A QOI command whose image is `len` bytes for `width` x `height` pixels.
++fn qoi_of(len: usize, width: u32, height: u32) -> Vec<u8> {
++    let mut data = b"qoif".to_vec();
++    data.extend_from_slice(&width.to_be_bytes());
++    data.extend_from_slice(&height.to_be_bytes());
++    data.resize(len, 0x6a);
++    TileMessage::Qoi {
++        col: 0,
++        row: 0,
++        hash: 1,
++        data,
++    }
++    .to_frame()
++    .payload
++    .to_vec()
++}
++
++#[test]
++fn a_tile_is_dense_from_one_and_a_half_image_bytes_a_pixel() {
++    // 64x64 = 4096 pixels: dense from 6144 image bytes on.
++    assert!(dense_qoi(&qoi_of(6144, 64, 64)));
++    assert!(!dense_qoi(&qoi_of(6143, 64, 64)));
++    // Edge tiles count their own pixels.
++    assert!(dense_qoi(&qoi_of(48 * 2, 8, 8)));
++    assert!(!dense_qoi(&qoi_of(48 * 2 - 1, 8, 8)));
++    // Not a readable QOI command: not dense, so it is grouped as before.
++    assert!(!dense_qoi(&qoi_of(6144, 0, 64)));
++    assert!(!dense_qoi(&qoi_of(6144, 64, 0)));
++    assert!(!dense_qoi(&qoi_of(6144, 64, 64)[..28]));
++    assert!(!dense_qoi(&[0x04; 17]));
++    assert!(!dense_qoi(&[]));
++    let mut zstd = qoi_of(6144, 64, 64);
++    zstd[0] = 0x0C;
++    assert!(!dense_qoi(&zstd));
++}
++
++/// A tile of pseudo-random pixels, QOI at its densest.
++fn noise_tile(col: u16) -> Frame {
++    let mut state = 0x2545_f491u32 ^ u32::from(col);
++    let rgba: Vec<u8> = (0..64 * 64)
++        .flat_map(|_| {
++            state ^= state << 13;
++            state ^= state >> 17;
++            state ^= state << 5;
++            [state as u8, (state >> 8) as u8, (state >> 16) as u8, 0xFF]
++        })
++        .collect();
++    TileMessage::Qoi {
++        col,
++        row: 9,
++        hash: 900 + u64::from(col),
++        data: qoi::encode_to_vec(&rgba, 64, 64).unwrap(),
++    }
++    .to_frame()
++}
++
++#[test]
++fn dense_tiles_leave_as_they_are_between_the_groups_around_them() {
++    let frame = page();
++    let mut original = batch(&frame);
++    let end = original.pop().unwrap();
++    let middle = original.len() / 2;
++    original.insert(middle, noise_tile(1));
++    original.insert(middle, noise_tile(0));
++    original.push(end.clone());
++    assert!(dense_qoi(&original[middle].payload));
++
++    // The page's gradient panel is dense too.
++    let dense: Vec<&Frame> = original
++        .iter()
++        .filter(|frame| dense_qoi(&frame.payload))
++        .collect();
++    assert!(dense.len() >= 4, "{} dense tiles", dense.len());
++
++    let mut leaving = TileGrouper::leaving_dense_tiles().unwrap();
++    let grouped = leaving.group(original.clone());
++    assert_eq!(expanded(&grouped), original);
++    assert!(wire_bytes(&grouped) < wire_bytes(&original));
++    assert_eq!(grouped.last(), Some(&end));
++    // Every dense tile leaves exactly as it was; no group holds one.
++    let mut outside = 0;
++    for frame in &grouped {
++        match TileMessage::decode(&frame.payload) {
++            Ok(TileMessage::Group { .. }) => {
++                assert!(expanded(std::slice::from_ref(frame))
++                    .iter()
++                    .all(|member| !dense_qoi(&member.payload)));
++            }
++            _ if dense_qoi(&frame.payload) => outside += 1,
++            _ => {}
++        }
++    }
++    assert_eq!(outside, dense.len());
++    let at = grouped
++        .iter()
++        .position(|frame| frame == &original[middle])
++        .unwrap();
++    assert_eq!(grouped[at + 1], original[middle + 1]);
++    assert!(!leaving.holds(&original[middle]));
++
++    // Grouping every tile puts them inside: one group and the batch end.
++    let mut every = TileGrouper::new().unwrap();
++    assert!(every.holds(&original[middle]));
++    let all = every.group(original.clone());
++    assert_eq!(expanded(&all), original);
++    assert_eq!(all.len(), 2);
++}
+diff --git a/code/web/bpane-client/js/__tests__/tile-group.test.ts b/code/web/bpane-client/js/__tests__/tile-group.test.ts
+index 50712d7..87fb096 100644
+--- a/code/web/bpane-client/js/__tests__/tile-group.test.ts
++++ b/code/web/bpane-client/js/__tests__/tile-group.test.ts
+@@ -186,7 +186,7 @@ describe('tile groups through the compositor that decodes ahead', () => {
+   }
+   const cacheHit = (col: number, hash: bigint) => new Uint8Array([0x02, ...u16(col), ...u16(0), ...u64(hash)]);
+ 
+-  async function draw(grouped: boolean) {
++  async function draw(layout: 'one by one' | 'one group' | 'groups between tiles') {
+     installCanvasGetContextMock();
+     const tasks: (() => void)[] = [];
+     const qoi = new QoiTileRenderer();
+@@ -216,8 +216,15 @@ describe('tile groups through the compositor that decodes ahead', () => {
+     });
+     router.handleFrame(CH_TILES, gridConfig);
+     const commands = [qoiTile(0, 11n, 9, 8, 7), qoiTile(1, 12n, 1, 2, 3), fill(2), cacheHit(3, 11n)];
+-    if (grouped) router.handleFrame(CH_TILES, group(commands));
+-    else for (const command of commands) router.handleFrame(CH_TILES, command);
++    const [first, second, third, fourth] = commands as [Uint8Array, Uint8Array, Uint8Array, Uint8Array];
++    // A host that leaves dense tiles out of groups sends groups between
++    // tiles that travel on their own.
++    const sent = {
++      'one by one': commands,
++      'one group': [group(commands)],
++      'groups between tiles': [first, group([second, third]), fourth],
++    }[layout];
++    for (const payload of sent) router.handleFrame(CH_TILES, payload);
+     while (tasks.length) tasks.shift()!();
+     const decodedAhead = decode.mock.calls.length;
+     router.handleFrame(CH_TILES, batchEnd);
+@@ -227,9 +234,10 @@ describe('tile groups through the compositor that decodes ahead', () => {
+   }
+ 
+   it('decodes a group\'s tiles ahead and draws exactly what the same commands one by one draw', async () => {
+-    const plain = await draw(false);
+-    const grouped = await draw(true);
++    const plain = await draw('one by one');
++    const grouped = await draw('one group');
+     expect(grouped).toEqual(plain);
++    expect(await draw('groups between tiles')).toEqual(plain);
+     // Expanded on arrival, so both QOI tiles were decoded before the BatchEnd
+     // and not again when the batch was applied.
+     expect(grouped.decodedAhead).toBe(2);

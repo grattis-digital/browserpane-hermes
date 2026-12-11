@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Transactional receiving-side test peer. Never used by the GPU sender.
+//!
+//! Its tile cache follows the viewer's (`tile-cache.ts`): as many entries,
+//! an encoded tile enters at the fresh end, a cache reference moves its
+//! entry there, an insertion into a full cache drops the stalest entry, and
+//! a full refresh empties it. A reference to a dropped entry rejects the
+//! packet, as the viewer's cache miss does.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use super::history::VIEWER_CACHE_ENTRIES;
 use super::qoi_decode;
 use crate::fixture::fixture_color;
 use crate::require;
 use crate::video::{VideoRect, rect_valid};
 
-const CACHE_SLOTS: usize = 1024;
+const CACHE_ENTRIES: usize = VIEWER_CACHE_ENTRIES as usize;
 const PENDING_TILES: usize = 512;
 
 fn u16_at(bytes: &[u8], at: usize) -> u32 {
@@ -34,22 +43,18 @@ pub struct TailClient {
     height: u32,
     serial: u32,
     canvas: Option<Vec<u32>>,
-    cache: Vec<Option<ClientTile>>,
-    cursor: u32,
+    /// The cached tiles by token.
+    cache: HashMap<u64, ClientTile>,
+    /// Their tokens, the least recently used first.
+    order: VecDeque<u64>,
+    /// Tiles the cache keeps.
+    capacity: usize,
     video: VideoRect,
 }
 
 impl Default for TailClient {
     fn default() -> Self {
-        Self {
-            width: 0,
-            height: 0,
-            serial: 0,
-            canvas: None,
-            cache: std::iter::repeat_with(|| None).take(CACHE_SLOTS).collect(),
-            cursor: 0,
-            video: VideoRect::default(),
-        }
+        Self::with_cache(CACHE_ENTRIES)
     }
 }
 
@@ -61,6 +66,9 @@ struct Transaction<'c> {
     height: u32,
     canvas: Option<Vec<u32>>,
     pending: Vec<ClientTile>,
+    /// The cache order as the packet's elements leave it, one by one: an
+    /// element can reference only what the elements before it left cached.
+    order: VecDeque<u64>,
     video: VideoRect,
     reset: bool,
     ended: bool,
@@ -69,15 +77,27 @@ struct Transaction<'c> {
 
 impl Transaction<'_> {
     fn find(&self, token: u64) -> Option<&ClientTile> {
+        if !self.order.contains(&token) {
+            return None;
+        }
         let pending = self.pending.iter().find(|tile| tile.token == token);
-        let cached = || {
-            self.client
-                .cache
-                .iter()
-                .flatten()
-                .find(|tile| tile.token == token)
-        };
-        pending.or_else(|| if self.reset { None } else { cached() })
+        pending.or_else(|| self.client.cache.get(&token))
+    }
+
+    /// A cache reference makes its entry the most recently used.
+    fn touch(&mut self, token: u64) {
+        if let Some(at) = self.order.iter().position(|held| *held == token) {
+            self.order.remove(at);
+            self.order.push_back(token);
+        }
+    }
+
+    /// An encoded tile enters the cache; a full cache drops its stalest.
+    fn insert(&mut self, token: u64) {
+        while self.order.len() >= self.client.capacity {
+            self.order.pop_front();
+        }
+        self.order.push_back(token);
     }
 
     fn refresh(&mut self, data: &[u8], at: usize) -> Option<()> {
@@ -92,6 +112,7 @@ impl Transaction<'_> {
         (self.width, self.height) = (w, h);
         self.canvas = Some(vec![0; (w * h) as usize]);
         self.reset = true;
+        self.order.clear();
         Some(())
     }
 
@@ -149,6 +170,10 @@ impl Transaction<'_> {
                 height,
                 pixels,
             });
+            self.insert(token);
+        }
+        if tag == 2 {
+            self.touch(u64_at(data, 5));
         }
         let mut canvas = self.canvas.take()?;
         let source = match tag {
@@ -224,10 +249,31 @@ impl Transaction<'_> {
 }
 
 impl TailClient {
+    /// A client whose cache keeps `capacity` tiles instead of the viewer's
+    /// number, for tests of the eviction order.
+    pub(crate) fn with_cache(capacity: usize) -> Self {
+        require!(capacity >= 1);
+        Self {
+            width: 0,
+            height: 0,
+            serial: 0,
+            canvas: None,
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+            video: VideoRect::default(),
+        }
+    }
+
     /// Drops every cached tile.
     pub fn evict(&mut self) {
-        self.cache.iter_mut().for_each(|slot| *slot = None);
-        self.cursor = 0;
+        self.cache.clear();
+        self.order.clear();
+    }
+
+    /// How many tiles the cache holds.
+    pub fn cached(&self) -> usize {
+        self.order.len()
     }
 
     /// Applies one packet atomically; `false` leaves the client unchanged.
@@ -239,6 +285,7 @@ impl TailClient {
             height: self.height,
             canvas: self.canvas.clone(),
             pending: Vec::new(),
+            order: self.order.clone(),
             video: self.video,
             reset: false,
             ended: false,
@@ -252,18 +299,19 @@ impl TailClient {
             height,
             canvas,
             pending,
+            order,
             video,
-            reset,
             ..
         } = transaction;
-        if reset {
-            self.evict();
-        }
+        // The cache is what the packet's last element left of it.
+        let kept: HashSet<u64> = order.iter().copied().collect();
+        self.cache.retain(|token, _| kept.contains(token));
         for tile in pending {
-            let slot = self.cursor as usize % CACHE_SLOTS;
-            self.cursor = self.cursor.wrapping_add(1);
-            self.cache[slot] = Some(tile);
+            if kept.contains(&tile.token) {
+                self.cache.insert(tile.token, tile);
+            }
         }
+        self.order = order;
         (self.width, self.height, self.serial) = (width, height, serial);
         self.canvas = canvas;
         self.video = video;

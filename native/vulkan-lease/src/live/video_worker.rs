@@ -97,8 +97,11 @@ struct Worker<'a> {
 impl Worker<'_> {
     fn encode(&mut self, frame: VideoControl, pts: u64) -> bool {
         let opened = self.encoder.pipeline.is_some() && self.encoder.gpu.is_some();
-        if (!opened || self.encoder.revision != frame.revision) && !self.encoder.open(frame) {
-            return false;
+        if !opened || self.encoder.revision != frame.revision {
+            self.stats.opens += 1;
+            if !self.encoder.open(frame) {
+                return false;
+            }
         }
         let Encoder {
             pipeline: Some(pipeline),
@@ -183,6 +186,7 @@ pub(super) fn video_worker(x: &LeaseConnection, shared: &VideoShared) -> VideoSt
         let encoded = worker.encode(frame, (start * 1000.0) as u64);
         if !encoded {
             worker.encoder.close();
+            worker.stats.failures += 1;
         }
         {
             let mut control = locked(&shared.control);

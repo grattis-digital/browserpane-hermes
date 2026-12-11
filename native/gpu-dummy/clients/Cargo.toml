@@ -30,6 +30,10 @@ name = "compare-probe"
 path = "src/bin/compare_probe.rs"
 
 [[bin]]
+name = "gpu-stall-check"
+path = "src/bin/gpu_stall_check.rs"
+
+[[bin]]
 name = "video-cadence-probe"
 path = "src/bin/video_cadence_probe.rs"
 

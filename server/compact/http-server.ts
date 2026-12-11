@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { InitializeRequestSchema, JSONRPCRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { CompactHttpError, CompactHttpRequest } from './http-request.ts';
-import { CompactHttpSession, type CompactSessionFactory } from './http-session.ts';
+import { CompactHttpSession, type CompactSessionFactory, type ToolGate } from './http-session.ts';
 
 type Limits = {
   readonly host: string; readonly port: number; readonly maxSessions: number; readonly idleTimeoutMs: number;
@@ -10,6 +10,7 @@ type Limits = {
 };
 export type CompactMcpHttpServerOptions = Partial<Limits> & {
   readonly createSession: CompactSessionFactory; readonly allowedHosts?: readonly string[]; readonly onError?: (error: Error) => void;
+  readonly toolGate?: ToolGate | undefined;
 };
 
 /** Private Compose-only MCP listener; no browser origins or unauthenticated web UI. */
@@ -17,6 +18,7 @@ export class CompactMcpHttpServer {
   declare readonly options: Limits & { readonly createSession: CompactSessionFactory };
   declare readonly allowedHosts: Set<string>;
   declare readonly onError: (error: Error) => void;
+  declare readonly toolGate: ToolGate | undefined;
   declare readonly sessions: Map<string, CompactHttpSession>;
   declare readonly reservations: Set<CompactHttpSession>;
   declare readonly requests: Set<CompactHttpRequest>;
@@ -31,7 +33,7 @@ export class CompactMcpHttpServer {
   constructor({ createSession, host = '0.0.0.0', port = 8931,
     allowedHosts = ['browserpane:8931', 'localhost:8931', '127.0.0.1:8931'], maxSessions = 8,
     idleTimeoutMs = 30 * 60_000, requestTimeoutMs = 90_000, bodyTimeoutMs = 10_000,
-    closeTimeoutMs = 5_000, onError = error => console.error(error.message),
+    closeTimeoutMs = 5_000, onError = error => console.error(error.message), toolGate,
   }: CompactMcpHttpServerOptions) {
     if (typeof createSession !== 'function') throw new TypeError('createSession is required');
     if (!Number.isInteger(maxSessions) || maxSessions < 1 || maxSessions > 8) throw new RangeError('maxSessions must be 1..8');
@@ -41,6 +43,7 @@ export class CompactMcpHttpServer {
     this.options = { createSession, host, port, maxSessions, idleTimeoutMs, requestTimeoutMs, bodyTimeoutMs, closeTimeoutMs };
     this.allowedHosts = new Set(allowedHosts);
     this.onError = error => { try { onError(error); } catch { /* Logging cannot break cleanup. */ } };
+    this.toolGate = toolGate;
     this.sessions = new Map();
     this.reservations = new Set();
     this.requests = new Set();
@@ -86,7 +89,7 @@ export class CompactMcpHttpServer {
     if (this.closed) throw new CompactHttpError(503, 'Server is closing');
     if (this.reservations.size >= this.options.maxSessions) throw new CompactHttpError(503, 'Session capacity reached');
     const session = new CompactHttpSession({
-      createSession: this.options.createSession, onError: this.onError,
+      createSession: this.options.createSession, onError: this.onError, gate: this.toolGate,
       onInitialized: (id, value) => { if (!this.closed && !value.closed) this.sessions.set(id, value); },
       onDisposed: value => {
         this.reservations.delete(value);

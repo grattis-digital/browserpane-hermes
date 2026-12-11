@@ -11,6 +11,10 @@ experimental custom Rust-core/glamor Xorg driver and Vulkan tile pipeline.
 See [the mode comparison and setup](../README.md#rendering-modes).
 Optional Pi 4 video encoding and decoding are separate hardware-dependent
 overrides. Persistent profiles and shared files stay in the same named volumes.
+Compressed tile groups, the viewer-link settings, the hidden-viewer pause and
+the idle suspend are opt-in; background tabs are throttled by default while
+the compact MCP engine is attached. See
+[the tuning section](../README.md#tuning-for-remote-viewers-and-an-idle-pi).
 
 ## Source of truth
 

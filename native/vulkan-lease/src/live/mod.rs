@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The live consumer: leases frames from the display driver, encodes them on
-//! the GPU and streams the result to one receiver behind an ACK gate.
+//! the GPU and streams the result to one receiver behind an ACK gate, or an
+//! ACK window of two to four packets when that lab setting is on.
 
+pub(crate) mod flight;
 mod io;
 mod listener;
 mod main;
+mod park;
 mod state;
+mod stats;
 mod video;
+mod video_gate;
 mod video_worker;
+mod warm;
 pub mod watch;
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -59,6 +65,9 @@ pub(crate) struct VideoStats {
     convert_ms: f64,
     encode_ms: f64,
     write_ms: f64,
+    /// Encoder (re)opens, and encodes that failed and ended a region.
+    opens: u32,
+    failures: u32,
 }
 
 /// State shared between the tile thread and the one video worker thread.
@@ -85,15 +94,23 @@ pub(crate) struct Live<'p> {
     tail: Tail,
     x: Arc<LeaseConnection>,
     damage: DamageWatch,
+    /// The image the next packet is encoded against: the last acknowledged
+    /// one, or with a window above one the last one written.
     acknowledged: LiveImage,
     current: LiveImage,
+    /// Packets written and not yet acknowledged.
+    flight: flight::Flight,
     epoch: u64,
     dirty: bool,
-    parked: bool,
-    sent_at: f64,
+    /// When the oldest change not yet captured was noticed.
+    dirty_at: f64,
+    /// Whether, and since when, acknowledgements stopped arriving.
+    outage: park::Outage,
     captured_at: f64,
     frames: u32,
+    unchanged: u32,
     resets: u32,
+    stats: stats::LiveStats,
     shared: Arc<VideoShared>,
     worker: Option<JoinHandle<VideoStats>>,
     desired_video: VideoRect,
@@ -102,4 +119,9 @@ pub(crate) struct Live<'p> {
     video_height: u32,
     video_hint_at: f64,
     video_enabled: bool,
+    /// Spacing between tile captures while a video region is steady.
+    video_spacing_ms: f64,
+    /// Why the last selection did not use the wanted region.
+    video_refusal: Option<video::Refusal>,
+    gate: video_gate::VideoGate,
 }

@@ -66,6 +66,9 @@ follow-up applies an original four-file dependency extension from
 `scripts/playwright-patch/` during `npm ci`: client/server private snapshot options,
 protocol validation and the injected accessibility walker. Original version and
 SHA-256 preimages are verified; repeat installation verifies by exact reversal.
+The same installer changes two more files (`lib/server/chromium/chromium.js`,
+`crBrowser.js`) so that `connectOverCDP` waits for open pages at most half of its
+timeout, which keeps a stuck restored tab from holding the engine's first attach.
 This is separate from BrowserPane's ordered rendering patches and adds no
 Chromium/CDP/native patch. Preserve Playwright's Apache-2.0 notices. Requalify the
 private snapshot/ref adapter when updating Playwright; see

@@ -1,0 +1,1930 @@
+diff --git a/code/apps/bpane-gateway/src/api.rs b/code/apps/bpane-gateway/src/api.rs
+index e4441ea..2a42a94 100644
+--- a/code/apps/bpane-gateway/src/api.rs
++++ b/code/apps/bpane-gateway/src/api.rs
+@@ -120,6 +120,7 @@ mod http_helpers;
+ mod identity;
+ mod identity_mappings;
+ mod mcp_bridge_control;
++mod presence;
+ mod projects;
+ mod recordings;
+ mod resources;
+@@ -194,8 +195,12 @@ pub async fn run_api_server(
+     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+     info!("HTTP API listening on {bind_addr}");
+ 
+-    axum::serve(listener, app)
+-        .with_graceful_shutdown(async move {
++    // The peer address lets `/viewer-presence` answer loopback callers only.
++    axum::serve(
++        listener,
++        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
++    )
++    .with_graceful_shutdown(async move {
+             lifecycle.wait_for_draining().await;
+             tokio::time::sleep(shutdown_readiness_grace).await;
+             info!("HTTP API listener stopped accepting new connections");
+diff --git a/code/apps/bpane-gateway/src/api/presence.rs b/code/apps/bpane-gateway/src/api/presence.rs
+new file mode 100644
+index 0000000..f5ab1ba
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/api/presence.rs
+@@ -0,0 +1,80 @@
++//! `GET /viewer-presence`: how many viewers are connected, and how many of
++//! them are present (visible, or hidden but sent sound in the last seconds).
++//!
++//! For a supervisor on the same machine deciding whether anyone is watching.
++//! It reveals no session, identity or content, needs no token and answers
++//! only a peer on a loopback address, whatever address the listener is on.
++
++use std::net::SocketAddr;
++use std::sync::Arc;
++
++use axum::extract::{ConnectInfo, Request, State};
++use axum::http::StatusCode;
++use axum::routing::get;
++use axum::{Json, Router};
++
++use crate::session_hub::PresenceCounts;
++use crate::session_registry::SessionRegistry;
++
++pub(super) fn presence_routes(registry: Arc<SessionRegistry>) -> Router {
++    Router::new()
++        .route("/viewer-presence", get(get_viewer_presence))
++        .with_state(registry)
++}
++
++async fn get_viewer_presence(
++    State(registry): State<Arc<SessionRegistry>>,
++    request: Request,
++) -> Result<Json<PresenceCounts>, StatusCode> {
++    // Served without the peer address (a router used directly) is refused.
++    let loopback = request
++        .extensions()
++        .get::<ConnectInfo<SocketAddr>>()
++        .is_some_and(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
++    if !loopback {
++        return Err(StatusCode::FORBIDDEN);
++    }
++    Ok(Json(registry.viewer_presence().await))
++}
++
++#[cfg(test)]
++mod tests {
++    use axum::body::{to_bytes, Body};
++    use tower::ServiceExt;
++
++    use super::*;
++
++    async fn ask(router: Router, peer: Option<&str>) -> (StatusCode, String) {
++        let mut request = axum::http::Request::get("/viewer-presence")
++            .body(Body::empty())
++            .unwrap();
++        if let Some(peer) = peer {
++            let address: SocketAddr = peer.parse().unwrap();
++            request.extensions_mut().insert(ConnectInfo(address));
++        }
++        let response = router.oneshot(request).await.unwrap();
++        let status = response.status();
++        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
++        (status, String::from_utf8(body.to_vec()).unwrap())
++    }
++
++    #[tokio::test]
++    async fn answers_loopback_peers_with_the_counts_only() {
++        let router = presence_routes(Arc::new(SessionRegistry::new(10, false)));
++        for peer in ["127.0.0.1:50000", "[::1]:50000", "[::ffff:127.0.0.1]:50000"] {
++            let (status, body) = ask(router.clone(), Some(peer)).await;
++            assert_eq!(status, StatusCode::OK, "{peer}");
++            assert_eq!(body, r#"{"viewers":0,"present":0}"#);
++        }
++    }
++
++    #[tokio::test]
++    async fn refuses_other_peers_and_an_unknown_peer() {
++        let router = presence_routes(Arc::new(SessionRegistry::new(10, false)));
++        for peer in [Some("192.0.2.7:50000"), Some("[2001:db8::7]:50000"), None] {
++            let (status, body) = ask(router.clone(), peer).await;
++            assert_eq!(status, StatusCode::FORBIDDEN, "{peer:?}");
++            assert!(body.is_empty());
++        }
++    }
++}
+diff --git a/code/apps/bpane-gateway/src/api/router.rs b/code/apps/bpane-gateway/src/api/router.rs
+index 3a88b45..9b9a4d7 100644
+--- a/code/apps/bpane-gateway/src/api/router.rs
++++ b/code/apps/bpane-gateway/src/api/router.rs
+@@ -55,11 +55,13 @@ pub(crate) fn build_gateway_api_router(
+     metrics: Arc<crate::metrics::GatewayMetrics>,
+ ) -> Router {
+     let session_manager = state.session_manager.clone();
++    let registry = state.registry.clone();
+     let protected = build_api_router(state).route_layer(middleware::from_fn_with_state(
+         lifecycle.clone(),
+         reject_during_drain,
+     ));
+     let instrumented = health::health_routes(lifecycle, readiness)
++        .merge(presence::presence_routes(registry))
+         .merge(protected)
+         .layer(middleware::from_fn_with_state(
+             metrics.clone(),
+diff --git a/code/apps/bpane-gateway/src/app/builders/runtime.rs b/code/apps/bpane-gateway/src/app/builders/runtime.rs
+index 9094ab9..1e44d69 100644
+--- a/code/apps/bpane-gateway/src/app/builders/runtime.rs
++++ b/code/apps/bpane-gateway/src/app/builders/runtime.rs
+@@ -22,10 +22,13 @@ impl RuntimeServices {
+     pub(in crate::app) async fn build(config: &Config) -> anyhow::Result<Self> {
+         let (bind_addr, api_bind_addr) = gateway_bind_addresses(&config.gateway)?;
+         let identity = build_identity(config).await?;
+-        let registry = Arc::new(SessionRegistry::new(
+-            config.gateway.max_viewers,
+-            config.gateway.exclusive_browser_owner,
+-        ));
++        let registry = Arc::new(
++            SessionRegistry::new(
++                config.gateway.max_viewers,
++                config.gateway.exclusive_browser_owner,
++            )
++            .with_hidden_viewer_pause(config.gateway.pause_hidden_viewers),
++        );
+         let session_manager = Arc::new(SessionManager::new(build_session_manager_config(config)?)?);
+         let session_store = build_session_store(config, &session_manager).await?;
+         session_manager
+diff --git a/code/apps/bpane-gateway/src/app/tests.rs b/code/apps/bpane-gateway/src/app/tests.rs
+index 8fac92b..aab434b 100644
+--- a/code/apps/bpane-gateway/src/app/tests.rs
++++ b/code/apps/bpane-gateway/src/app/tests.rs
+@@ -395,6 +395,16 @@ fn quic_link_defaults_to_the_library_and_bounds_the_initial_window() {
+     assert!(Config::try_parse_from(["bpane-gateway", "--quic-congestion", "vegas"]).is_err());
+ }
+ 
++#[test]
++fn hidden_viewer_pause_is_off_unless_set() {
++    assert!(!test_config().gateway.pause_hidden_viewers);
++    for (value, enabled) in [("1", true), ("true", true), ("0", false), ("off", false)] {
++        let config = Config::parse_from(["bpane-gateway", "--pause-hidden-viewers", value]);
++        assert_eq!(config.gateway.pause_hidden_viewers, enabled, "{value}");
++    }
++    assert!(Config::try_parse_from(["bpane-gateway", "--pause-hidden-viewers", "maybe"]).is_err());
++}
++
+ #[test]
+ fn browser_context_import_limits_are_validated_and_materialized() {
+     let mut config = test_config();
+diff --git a/code/apps/bpane-gateway/src/config/gateway.rs b/code/apps/bpane-gateway/src/config/gateway.rs
+index b91b04d..ec06eab 100644
+--- a/code/apps/bpane-gateway/src/config/gateway.rs
++++ b/code/apps/bpane-gateway/src/config/gateway.rs
+@@ -82,6 +82,21 @@ pub struct GatewayConfig {
+     )]
+     pub quic_urgent_stream: bool,
+ 
++    /// Send no tile or video frames to a viewer whose page says it is hidden,
++    /// tell the host to stop capturing while no connected viewer can see the
++    /// picture, and let a hidden viewer's QUIC connection, not the heartbeat
++    /// timeout, decide whether it is still there. Sound, pointer and input
++    /// are unaffected; a viewer shown again gets a full refresh. Off by
++    /// default: a hidden viewer gets everything, as before.
++    #[arg(
++        long = "pause-hidden-viewers",
++        env = "BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS",
++        action = clap::ArgAction::Set,
++        value_parser = clap::builder::BoolishValueParser::new(),
++        default_value_t = false
++    )]
++    pub pause_hidden_viewers: bool,
++
+     /// Maximum number of non-owner browser viewers allowed in a shared session.
+     #[arg(long, default_value_t = 10)]
+     pub max_viewers: u32,
+diff --git a/code/apps/bpane-gateway/src/session_hub.rs b/code/apps/bpane-gateway/src/session_hub.rs
+index 05b0354..7b04f2f 100644
+--- a/code/apps/bpane-gateway/src/session_hub.rs
++++ b/code/apps/bpane-gateway/src/session_hub.rs
+@@ -12,6 +12,7 @@ use crate::session_files::SessionFileRecorder;
+ 
+ mod membership;
+ mod policy;
++mod presence;
+ mod pump;
+ mod refresh;
+ mod telemetry;
+@@ -19,6 +20,8 @@ mod types;
+ 
+ #[cfg(test)]
+ pub use self::telemetry::SessionConnectionTelemetry;
++pub(crate) use self::presence::is_picture_frame;
++pub use self::presence::{PresenceCounts, ViewerPresence};
+ pub use self::telemetry::{SessionConnectionTelemetryRole, SessionTelemetrySnapshot};
+ pub use self::types::{
+     BrowserClientRole, ClientHandle, ResizeResult, SessionTerminationReason, SubscribeError,
+@@ -75,6 +78,8 @@ pub struct SessionHub {
+     egress_send_stream_lock_acquires_total: AtomicU64,
+     egress_lagged_receives_total: AtomicU64,
+     egress_lagged_frames_total: AtomicU64,
++    /// What each viewer said about its page; see `presence.rs`.
++    presence: presence::PresenceState,
+     _relay_handle: tokio::task::JoinHandle<()>,
+     _pump_handle: tokio::task::JoinHandle<()>,
+ }
+@@ -160,17 +165,48 @@ impl SessionHub {
+             egress_send_stream_lock_acquires_total: AtomicU64::new(0),
+             egress_lagged_receives_total: AtomicU64::new(0),
+             egress_lagged_frames_total: AtomicU64::new(0),
++            presence: presence::PresenceState::default(),
+             _relay_handle: relay_handle,
+             _pump_handle: pump_handle,
+         })
+     }
+ 
+     /// Subscribe a new client with an explicit runtime role.
++    #[cfg(test)]
+     pub async fn subscribe_with_role(
+         &self,
+         client_role: BrowserClientRole,
+     ) -> Result<ClientHandle, SubscribeError> {
+-        membership::subscribe(self, client_role).await
++        membership::subscribe(self, client_role, false).await
++    }
++
++    /// Subscribe a client whose page may already be hidden (`hidden=1`).
++    pub async fn subscribe_with_visibility(
++        &self,
++        client_role: BrowserClientRole,
++        hidden: bool,
++    ) -> Result<ClientHandle, SubscribeError> {
++        membership::subscribe(self, client_role, hidden).await
++    }
++
++    /// Turns the hidden-viewer pause on or off for viewers that join later.
++    pub fn set_hidden_viewer_pause(&self, enabled: bool) {
++        presence::set_pause_enabled(self, enabled);
++    }
++
++    /// Whether hidden viewers get no picture and the host pauses without them.
++    pub fn pauses_hidden_viewers(&self) -> bool {
++        presence::pause_enabled(self)
++    }
++
++    /// A viewer said its page was hidden or shown again.
++    pub async fn set_viewer_hidden(&self, client_id: u64, hidden: bool) {
++        presence::set_viewer_hidden(self, client_id, hidden).await;
++    }
++
++    /// Connected viewers, and how many of them are visible or audible.
++    pub fn presence_counts(&self) -> PresenceCounts {
++        presence::counts(self)
+     }
+ 
+     #[cfg(test)]
+diff --git a/code/apps/bpane-gateway/src/session_hub/membership.rs b/code/apps/bpane-gateway/src/session_hub/membership.rs
+index 22d479c..a03b03c 100644
+--- a/code/apps/bpane-gateway/src/session_hub/membership.rs
++++ b/code/apps/bpane-gateway/src/session_hub/membership.rs
+@@ -15,6 +15,7 @@ use super::{
+ pub(super) async fn subscribe(
+     hub: &SessionHub,
+     client_role: BrowserClientRole,
++    hidden: bool,
+ ) -> Result<ClientHandle, SubscribeError> {
+     let join_started = Instant::now();
+     let client_id = hub.client_counter.fetch_add(1, Ordering::Relaxed) + 1;
+@@ -90,7 +91,12 @@ pub(super) async fn subscribe(
+     retain_ordered_video_bootstrap(&mut initial_frames, &from_host);
+     let initial_access_state = super::policy::initial_access_state(hub, client_id).await;
+ 
+-    if should_request_join_repaint(hub, client_role, prev_count).await {
++    let presence = super::presence::register(hub, client_id, hidden);
++    // Before the join repaint: a paused host captures nothing to repaint with.
++    super::presence::update_picture_demand(hub).await;
++    // A viewer that joins hidden asks for its picture when it is shown.
++    let picture_waits = presence.skips_picture();
++    if !picture_waits && should_request_join_repaint(hub, client_role, prev_count).await {
+         let tiles_requested = hub.request_full_refresh().await;
+         if tiles_requested > 0 {
+             hub.record_refresh_burst(tiles_requested);
+@@ -110,6 +116,7 @@ pub(super) async fn subscribe(
+         initial_access_state,
+         control_rx,
+         termination_rx,
++        presence,
+     })
+ }
+ 
+@@ -168,6 +175,8 @@ pub(super) async fn unsubscribe(hub: &SessionHub, client_id: u64) {
+     hub.client_roles.write().unwrap().remove(&client_id);
+     hub.client_control_txs.lock().await.remove(&client_id);
+     hub.client_termination_txs.lock().await.remove(&client_id);
++    super::presence::unregister(hub, client_id);
++    super::presence::update_picture_demand(hub).await;
+     super::policy::notify_client_access_states(hub, &remaining_clients, None).await;
+ }
+ 
+diff --git a/code/apps/bpane-gateway/src/session_hub/presence.rs b/code/apps/bpane-gateway/src/session_hub/presence.rs
+new file mode 100644
+index 0000000..8955f6f
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/session_hub/presence.rs
+@@ -0,0 +1,258 @@
++//! Which viewers can see the picture, and pausing it while none can.
++//!
++//! A viewer says when its page is hidden (`ControlMessage::ViewerVisibility`,
++//! or `hidden=1` when it connects). That is always recorded, for the presence
++//! counts. Only with the hidden-viewer pause on does it change what happens:
++//! a hidden viewer gets no tile or video frames, and while no connected viewer
++//! wants the picture the host is told so (the same message, gateway to host)
++//! and stops capturing. A viewer shown again gets a full refresh, as a viewer
++//! that joins does.
++
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use bpane_protocol::channel::ChannelId;
++use bpane_protocol::frame::Frame;
++use bpane_protocol::ControlMessage;
++use tracing::info;
++
++use super::SessionHub;
++
++/// A hidden viewer that was sent a sound frame this recently still counts as
++/// present: its page is playing what the browser plays.
++pub(crate) const AUDIBLE_WINDOW: Duration = Duration::from_secs(3);
++
++/// What one connected viewer has said about its page, and when it last got sound.
++#[derive(Debug)]
++pub struct ViewerPresence {
++    since: Instant,
++    pause_enabled: bool,
++    hidden: AtomicBool,
++    /// Milliseconds after `since`, plus one, when a sound frame was last
++    /// queued for this viewer; zero for never.
++    audio_at: AtomicU64,
++}
++
++impl ViewerPresence {
++    pub fn new(hidden: bool, pause_enabled: bool) -> Self {
++        Self {
++            since: Instant::now(),
++            pause_enabled,
++            hidden: AtomicBool::new(hidden),
++            audio_at: AtomicU64::new(0),
++        }
++    }
++
++    pub fn is_hidden(&self) -> bool {
++        self.hidden.load(Ordering::Relaxed)
++    }
++
++    /// Whether this viewer's tile and video frames are dropped.
++    pub fn skips_picture(&self) -> bool {
++        self.pause_enabled && self.is_hidden()
++    }
++
++    /// A sound frame was queued for this viewer.
++    pub fn note_audio(&self) {
++        let elapsed = u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
++        self.audio_at.store(elapsed + 1, Ordering::Relaxed);
++    }
++
++    /// Visible, or hidden while sound reaches it.
++    pub fn is_present(&self) -> bool {
++        if !self.is_hidden() {
++            return true;
++        }
++        let audio_at = self.audio_at.load(Ordering::Relaxed);
++        audio_at != 0
++            && self.since.elapsed().as_millis()
++                < u128::from(audio_at - 1) + AUDIBLE_WINDOW.as_millis()
++    }
++
++    /// Records the page state; `true` if it changed.
++    fn set_hidden(&self, hidden: bool) -> bool {
++        self.hidden.swap(hidden, Ordering::Relaxed) != hidden
++    }
++}
++
++/// Frames that only draw the picture. Everything else (sound, pointer,
++/// control, files, clipboard) still reaches a hidden viewer.
++pub(crate) fn is_picture_frame(frame: &Frame) -> bool {
++    matches!(frame.channel, ChannelId::Tiles | ChannelId::Video)
++}
++
++/// Connected viewers, and of those how many are present: visible, or hidden
++/// but sent sound within [`AUDIBLE_WINDOW`].
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
++pub struct PresenceCounts {
++    pub viewers: usize,
++    pub present: usize,
++}
++
++impl std::ops::AddAssign for PresenceCounts {
++    fn add_assign(&mut self, other: Self) {
++        self.viewers += other.viewers;
++        self.present += other.present;
++    }
++}
++
++#[derive(Debug, Default)]
++pub(super) struct PresenceState {
++    pause_enabled: AtomicBool,
++    viewers: std::sync::Mutex<HashMap<u64, Arc<ViewerPresence>>>,
++    /// What the host was last told: `true` while it is told no viewer wants
++    /// the picture. Held across the send, so that the host gets the changes
++    /// in the order they were decided.
++    picture_paused: tokio::sync::Mutex<bool>,
++}
++
++impl PresenceState {
++    fn viewers(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<ViewerPresence>>> {
++        self.viewers
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++    }
++}
++
++pub(super) fn set_pause_enabled(hub: &SessionHub, enabled: bool) {
++    hub.presence.pause_enabled.store(enabled, Ordering::Relaxed);
++}
++
++pub(super) fn pause_enabled(hub: &SessionHub) -> bool {
++    hub.presence.pause_enabled.load(Ordering::Relaxed)
++}
++
++pub(super) fn register(hub: &SessionHub, client_id: u64, hidden: bool) -> Arc<ViewerPresence> {
++    let presence = Arc::new(ViewerPresence::new(hidden, pause_enabled(hub)));
++    hub.presence.viewers().insert(client_id, presence.clone());
++    presence
++}
++
++pub(super) fn unregister(hub: &SessionHub, client_id: u64) {
++    hub.presence.viewers().remove(&client_id);
++}
++
++pub(super) fn counts(hub: &SessionHub) -> PresenceCounts {
++    let viewers = hub.presence.viewers();
++    PresenceCounts {
++        viewers: viewers.len(),
++        present: viewers
++            .values()
++            .filter(|viewer| viewer.is_present())
++            .count(),
++    }
++}
++
++/// Tells the host whether any viewer wants the picture, if that changed and
++/// the pause is on. Returns `true` when the host was told to capture again.
++pub(super) async fn update_picture_demand(hub: &SessionHub) -> bool {
++    if !pause_enabled(hub) {
++        return false;
++    }
++    let mut paused = hub.presence.picture_paused.lock().await;
++    let (viewers, wanted) = {
++        let viewers = hub.presence.viewers();
++        let wanted = viewers.values().any(|viewer| !viewer.is_hidden());
++        (viewers.len(), wanted)
++    };
++    if *paused != wanted {
++        return false;
++    }
++    let pause = !wanted;
++    let message = ControlMessage::ViewerVisibility { hidden: pause };
++    if hub.to_agent.send(message.to_frame()).await.is_err() {
++        return false;
++    }
++    *paused = pause;
++    if pause {
++        info!(
++            viewers,
++            "no viewer can see the picture; host capture paused"
++        );
++    } else {
++        info!(
++            viewers,
++            "a viewer can see the picture again; host capture resumed"
++        );
++    }
++    !pause
++}
++
++/// Records what a viewer said about its page. With the pause on, a viewer
++/// shown again gets a full refresh: it was sent no picture while hidden.
++pub(super) async fn set_viewer_hidden(hub: &SessionHub, client_id: u64, hidden: bool) {
++    let presence = hub.presence.viewers().get(&client_id).cloned();
++    let Some(presence) = presence else {
++        return;
++    };
++    if !presence.set_hidden(hidden) || !pause_enabled(hub) {
++        return;
++    }
++    update_picture_demand(hub).await;
++    if !hidden {
++        let tiles_requested = hub.request_full_refresh().await;
++        if tiles_requested > 0 {
++            hub.record_refresh_burst(tiles_requested);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn hidden_viewer_is_present_only_while_sound_reaches_it() {
++        let presence = ViewerPresence::new(false, true);
++        assert!(presence.is_present());
++        assert!(!presence.skips_picture());
++        assert!(presence.set_hidden(true));
++        assert!(!presence.set_hidden(true), "same state is no change");
++        assert!(presence.skips_picture());
++        assert!(!presence.is_present(), "hidden and silent");
++        presence.note_audio();
++        assert!(presence.is_present(), "hidden but audible");
++        assert!(presence.set_hidden(false));
++        assert!(!presence.skips_picture());
++    }
++
++    #[test]
++    fn sound_older_than_the_window_does_not_count() {
++        let presence = ViewerPresence {
++            since: Instant::now() - Duration::from_secs(10),
++            pause_enabled: true,
++            hidden: AtomicBool::new(true),
++            // Sound at 0 ms after `since`: ten seconds ago.
++            audio_at: AtomicU64::new(1),
++        };
++        assert!(!presence.is_present());
++        // Sound at 9 s after `since`: about one second ago.
++        presence.audio_at.store(9_001, Ordering::Relaxed);
++        assert!(presence.is_present());
++    }
++
++    #[test]
++    fn pause_off_records_visibility_but_keeps_the_picture() {
++        let presence = ViewerPresence::new(true, false);
++        assert!(presence.is_hidden());
++        assert!(!presence.skips_picture());
++        assert!(!presence.is_present());
++    }
++
++    #[test]
++    fn only_tiles_and_video_are_picture() {
++        for channel in [
++            ChannelId::Control,
++            ChannelId::AudioOut,
++            ChannelId::Cursor,
++            ChannelId::Clipboard,
++            ChannelId::FileDown,
++        ] {
++            assert!(!is_picture_frame(&Frame::new(channel, vec![0])));
++        }
++        assert!(is_picture_frame(&Frame::new(ChannelId::Tiles, vec![0])));
++        assert!(is_picture_frame(&Frame::new(ChannelId::Video, vec![0])));
++    }
++}
+diff --git a/code/apps/bpane-gateway/src/session_hub/tests.rs b/code/apps/bpane-gateway/src/session_hub/tests.rs
+index 781b475..365a34a 100644
+--- a/code/apps/bpane-gateway/src/session_hub/tests.rs
++++ b/code/apps/bpane-gateway/src/session_hub/tests.rs
+@@ -9,6 +9,7 @@ use super::{ResizeResult, SessionHub, SubscribeError};
+ mod lifecycle;
+ mod mcp;
+ mod ownership;
++mod presence;
+ mod telemetry;
+ mod termination;
+ 
+diff --git a/code/apps/bpane-gateway/src/session_hub/tests/presence.rs b/code/apps/bpane-gateway/src/session_hub/tests/presence.rs
+new file mode 100644
+index 0000000..60f0c71
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/session_hub/tests/presence.rs
+@@ -0,0 +1,195 @@
++use std::sync::Arc;
++use std::time::Duration;
++
++use bpane_protocol::frame::Frame;
++use tokio::sync::mpsc;
++
++use super::*;
++use crate::session_hub::{BrowserClientRole, PresenceCounts};
++
++/// A host that records what the gateway sends it.
++async fn recording_agent(sock_path: &str) -> mpsc::UnboundedReceiver<Frame> {
++    let listener = UnixListener::bind(sock_path).unwrap();
++    let (frames, received) = mpsc::unbounded_channel();
++    tokio::spawn(async move {
++        let (mut stream, _) = listener.accept().await.unwrap();
++        let mut buf = vec![0u8; 64 * 1024];
++        let mut decoder = FrameDecoder::new();
++        loop {
++            let n = match stream.read(&mut buf).await {
++                Ok(0) | Err(_) => break,
++                Ok(n) => n,
++            };
++            decoder.push(&buf[..n]).unwrap();
++            while let Ok(Some(frame)) = decoder.next_frame() {
++                let _ = frames.send(frame);
++            }
++        }
++    });
++    received
++}
++
++async fn hub_with_agent(
++    dir: &tempfile::TempDir,
++    pause: bool,
++) -> (SessionHub, mpsc::UnboundedReceiver<Frame>) {
++    let sock = dir.path().join("host.sock");
++    let sock = sock.to_str().unwrap();
++    let received = recording_agent(sock).await;
++    let hub = SessionHub::new(sock, 10, false).await.unwrap();
++    hub.set_hidden_viewer_pause(pause);
++    let grid = TileMessage::GridConfig {
++        tile_size: 64,
++        cols: 3,
++        rows: 2,
++        screen_w: 192,
++        screen_h: 128,
++    }
++    .to_frame();
++    *hub.cached_grid_config.lock().await = Some(Arc::new(grid));
++    (hub, received)
++}
++
++/// What the host was sent so far: visibility values and full refresh requests.
++#[derive(Debug, PartialEq, Eq)]
++enum Sent {
++    Picture { paused: bool },
++    FullRefresh,
++}
++
++async fn sent(received: &mut mpsc::UnboundedReceiver<Frame>) -> Vec<Sent> {
++    tokio::time::sleep(Duration::from_millis(50)).await;
++    let mut sent = Vec::new();
++    while let Ok(frame) = received.try_recv() {
++        if let Ok(ControlMessage::ViewerVisibility { hidden }) =
++            ControlMessage::decode(&frame.payload)
++        {
++            if frame.channel == ChannelId::Control {
++                sent.push(Sent::Picture { paused: hidden });
++            }
++        }
++        if let Ok(TileMessage::CacheMiss {
++            col: u16::MAX,
++            row: u16::MAX,
++            ..
++        }) = TileMessage::decode(&frame.payload)
++        {
++            if frame.channel == ChannelId::Tiles {
++                sent.push(Sent::FullRefresh);
++            }
++        }
++    }
++    sent
++}
++
++#[tokio::test]
++async fn pause_follows_whether_any_viewer_can_see_and_refreshes_a_shown_one() {
++    let dir = tempfile::tempdir().unwrap();
++    let (hub, mut received) = hub_with_agent(&dir, true).await;
++
++    // Joining hidden: the host pauses, and no join repaint is asked for.
++    let first = hub
++        .subscribe_with_visibility(BrowserClientRole::Interactive, true)
++        .await
++        .unwrap();
++    assert!(first.presence.skips_picture());
++    assert_eq!(sent(&mut received).await, [Sent::Picture { paused: true }]);
++
++    // Shown: capture resumes before the refresh is asked for.
++    hub.set_viewer_hidden(first.client_id, false).await;
++    assert!(!first.presence.skips_picture());
++    assert_eq!(
++        sent(&mut received).await,
++        [Sent::Picture { paused: false }, Sent::FullRefresh]
++    );
++
++    // The same state again changes nothing.
++    hub.set_viewer_hidden(first.client_id, false).await;
++    assert_eq!(sent(&mut received).await, []);
++
++    // A second, visible viewer keeps the picture wanted while the first hides.
++    let second = hub.subscribe().await.unwrap();
++    assert_eq!(sent(&mut received).await, [Sent::FullRefresh]);
++    hub.set_viewer_hidden(first.client_id, true).await;
++    assert_eq!(sent(&mut received).await, []);
++    // The first is shown again: only its refresh, no resume.
++    hub.set_viewer_hidden(first.client_id, false).await;
++    assert_eq!(sent(&mut received).await, [Sent::FullRefresh]);
++
++    // Both hidden, then the last one leaves: paused once, and stays paused.
++    hub.set_viewer_hidden(first.client_id, true).await;
++    hub.set_viewer_hidden(second.client_id, true).await;
++    assert_eq!(sent(&mut received).await, [Sent::Picture { paused: true }]);
++    hub.unsubscribe(first.client_id).await;
++    hub.unsubscribe(second.client_id).await;
++    assert_eq!(sent(&mut received).await, []);
++
++    // A visible viewer joining resumes capture before its join repaint.
++    let _third = hub.subscribe().await.unwrap();
++    assert_eq!(
++        sent(&mut received).await,
++        [Sent::Picture { paused: false }, Sent::FullRefresh]
++    );
++}
++
++#[tokio::test]
++async fn last_visible_viewer_leaving_pauses_the_host() {
++    let dir = tempfile::tempdir().unwrap();
++    let (hub, mut received) = hub_with_agent(&dir, true).await;
++    let viewer = hub.subscribe().await.unwrap();
++    assert_eq!(sent(&mut received).await, [Sent::FullRefresh]);
++    hub.unsubscribe(viewer.client_id).await;
++    assert_eq!(sent(&mut received).await, [Sent::Picture { paused: true }]);
++}
++
++#[tokio::test]
++async fn without_the_pause_visibility_is_only_counted() {
++    let dir = tempfile::tempdir().unwrap();
++    let (hub, mut received) = hub_with_agent(&dir, false).await;
++
++    let hidden = hub
++        .subscribe_with_visibility(BrowserClientRole::Interactive, true)
++        .await
++        .unwrap();
++    assert!(
++        !hidden.presence.skips_picture(),
++        "it still gets the picture"
++    );
++    // As before: the join repaint, and nothing about the picture.
++    assert_eq!(sent(&mut received).await, [Sent::FullRefresh]);
++    assert_eq!(
++        hub.presence_counts(),
++        PresenceCounts {
++            viewers: 1,
++            present: 0
++        }
++    );
++
++    let visible = hub.subscribe().await.unwrap();
++    hub.set_viewer_hidden(hidden.client_id, false).await;
++    hub.set_viewer_hidden(visible.client_id, true).await;
++    hub.set_viewer_hidden(visible.client_id, false).await;
++    assert_eq!(sent(&mut received).await, [Sent::FullRefresh]);
++    assert_eq!(
++        hub.presence_counts(),
++        PresenceCounts {
++            viewers: 2,
++            present: 2
++        }
++    );
++
++    hub.set_viewer_hidden(visible.client_id, true).await;
++    visible.presence.note_audio();
++    assert_eq!(
++        hub.presence_counts(),
++        PresenceCounts {
++            viewers: 2,
++            present: 2
++        },
++        "hidden but audible is present"
++    );
++    hub.unsubscribe(hidden.client_id).await;
++    hub.unsubscribe(visible.client_id).await;
++    assert_eq!(hub.presence_counts(), PresenceCounts::default());
++    assert_eq!(sent(&mut received).await, []);
++}
+diff --git a/code/apps/bpane-gateway/src/session_hub/types.rs b/code/apps/bpane-gateway/src/session_hub/types.rs
+index fb4dd27..d32993b 100644
+--- a/code/apps/bpane-gateway/src/session_hub/types.rs
++++ b/code/apps/bpane-gateway/src/session_hub/types.rs
+@@ -55,6 +55,8 @@ pub struct ClientHandle {
+     pub control_rx: mpsc::Receiver<ControlMessage>,
+     /// One-shot gateway termination signal for this live client transport.
+     pub termination_rx: oneshot::Receiver<SessionTerminationReason>,
++    /// What this viewer says about its page, shared with its transport tasks.
++    pub presence: Arc<super::ViewerPresence>,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+diff --git a/code/apps/bpane-gateway/src/session_registry.rs b/code/apps/bpane-gateway/src/session_registry.rs
+index 2d90604..f6ca160 100644
+--- a/code/apps/bpane-gateway/src/session_registry.rs
++++ b/code/apps/bpane-gateway/src/session_registry.rs
+@@ -8,7 +8,9 @@ use uuid::Uuid;
+ use crate::session_control::SessionStore;
+ use crate::session_files::{SessionFileRecorder, SessionFileSource};
+ use crate::session_hub::{BrowserClientRole, ClientHandle, SessionHub, SessionTerminationReason};
+-use crate::session_hub::{SessionConnectionTelemetryRole, SessionTelemetrySnapshot};
++use crate::session_hub::{
++    PresenceCounts, SessionConnectionTelemetryRole, SessionTelemetrySnapshot,
++};
+ use crate::workspaces::WorkspaceFileStore;
+ 
+ /// Maps agent socket paths to active SessionHubs.
+@@ -20,6 +22,8 @@ pub struct SessionRegistry {
+     max_viewers: u32,
+     exclusive_browser_owner: bool,
+     session_file_recording: Mutex<Option<SessionFileRecordingConfig>>,
++    /// `--pause-hidden-viewers`: see `session_hub/presence.rs`.
++    pause_hidden_viewers: bool,
+ }
+ 
+ #[derive(Clone)]
+@@ -35,9 +39,30 @@ impl SessionRegistry {
+             max_viewers,
+             exclusive_browser_owner,
+             session_file_recording: Mutex::new(None),
++            pause_hidden_viewers: false,
+         }
+     }
+ 
++    /// Hubs created from now on stop the picture for hidden viewers.
++    pub fn with_hidden_viewer_pause(mut self, enabled: bool) -> Self {
++        self.pause_hidden_viewers = enabled;
++        self
++    }
++
++    /// Connected viewers of every live session, and how many are present.
++    pub async fn viewer_presence(&self) -> PresenceCounts {
++        let hubs: Vec<Arc<SessionHub>> = {
++            let mut hubs = self.hubs.lock().await;
++            Self::prune_inactive_hubs(&mut hubs);
++            hubs.values().cloned().collect()
++        };
++        let mut counts = PresenceCounts::default();
++        for hub in hubs {
++            counts += hub.presence_counts();
++        }
++        counts
++    }
++
+     pub async fn attach_session_file_recording(
+         &self,
+         session_store: SessionStore,
+@@ -170,6 +195,7 @@ impl SessionRegistry {
+             )
+         };
+ 
++        new_hub.set_hidden_viewer_pause(self.pause_hidden_viewers);
+         Ok(self.insert_or_get_live_hub(session_id, new_hub).await)
+     }
+ 
+@@ -179,12 +205,13 @@ impl SessionRegistry {
+         agent_socket_path: &str,
+         client_role: BrowserClientRole,
+         record_browser_downloads: bool,
++        starts_hidden: bool,
+     ) -> anyhow::Result<(ClientHandle, Arc<SessionHub>)> {
+         let (hub, created) = self
+             .get_or_create_hub(session_id, agent_socket_path, record_browser_downloads)
+             .await?;
+         let handle = hub
+-            .subscribe_with_role(client_role)
++            .subscribe_with_visibility(client_role, starts_hidden)
+             .await
+             .map_err(anyhow::Error::from)?;
+ 
+@@ -217,6 +244,7 @@ impl SessionRegistry {
+             agent_socket_path,
+             BrowserClientRole::Interactive,
+             true,
++            false,
+         )
+         .await
+     }
+diff --git a/code/apps/bpane-gateway/src/session_registry/tests.rs b/code/apps/bpane-gateway/src/session_registry/tests.rs
+index a347dd1..0b9b456 100644
+--- a/code/apps/bpane-gateway/src/session_registry/tests.rs
++++ b/code/apps/bpane-gateway/src/session_registry/tests.rs
+@@ -92,7 +92,13 @@ async fn recorder_role_joins_without_becoming_owner() {
+ 
+     let (owner, _) = registry.join(session_id, sock_str).await.unwrap();
+     let (recorder, _) = registry
+-        .join_with_role(session_id, sock_str, BrowserClientRole::Recorder, true)
++        .join_with_role(
++            session_id,
++            sock_str,
++            BrowserClientRole::Recorder,
++            true,
++            false,
++        )
+         .await
+         .unwrap();
+ 
+diff --git a/code/apps/bpane-gateway/src/transport/egress.rs b/code/apps/bpane-gateway/src/transport/egress.rs
+index 81e14ca..d08342f 100644
+--- a/code/apps/bpane-gateway/src/transport/egress.rs
++++ b/code/apps/bpane-gateway/src/transport/egress.rs
+@@ -16,7 +16,7 @@ use super::policy::{
+     adapt_frame_for_client_with_protocol, client_can_receive_frame, SessionTransportPolicy,
+ };
+ use super::tile_group::{expand_tile_group, is_tile_group};
+-use crate::session_hub::SessionHub;
++use crate::session_hub::{is_picture_frame, SessionHub, ViewerPresence};
+ 
+ use super::session::Session;
+ 
+@@ -35,6 +35,9 @@ pub(super) struct EgressTaskContext {
+     /// Tile groups go to this viewer as they are; otherwise they are
+     /// expanded into the commands they stand for (tile_group.rs).
+     pub tile_groups: bool,
++    /// What the viewer says about its page: a hidden one under the
++    /// hidden-viewer pause gets no picture, and its sound is noted.
++    pub presence: Arc<ViewerPresence>,
+ }
+ 
+ /// Transmission priority of the urgent stream over the main stream (0): QUIC
+@@ -166,6 +169,9 @@ async fn dispatch(
+ ) -> Option<ProtocolFailure> {
+     while ctx.session.is_active() {
+         match from_host.recv().await {
++            // Dropped before any expansion or copy: a hidden page draws
++            // nothing, and is sent a full refresh when it is shown again.
++            Ok(frame) if is_picture_frame(&frame) && ctx.presence.skips_picture() => {}
+             Ok(frame) if ctx.tile_groups || !is_tile_group(&frame) => {
+                 if let Some(end) = deliver(ctx, &mut lanes, &frame) {
+                     return end;
+@@ -254,6 +260,9 @@ fn deliver(
+             lanes.reliable(wire, false)
+         }
+     };
++    if queued.is_ok() && frame.channel == ChannelId::AudioOut {
++        ctx.presence.note_audio();
++    }
+     if queued.is_err() {
+         ctx.hub.record_egress_lagged(1);
+         warn!("bounded egress lane full; closing viewer for snapshot reconnect");
+@@ -302,6 +311,10 @@ fn is_video_keyframe_payload(payload: &[u8]) -> bool {
+ #[path = "egress_urgent_tests.rs"]
+ mod urgent_tests;
+ 
++#[cfg(test)]
++#[path = "egress_hidden_tests.rs"]
++mod hidden_tests;
++
+ #[cfg(test)]
+ mod tests {
+     use std::sync::Arc;
+diff --git a/code/apps/bpane-gateway/src/transport/egress_hidden_tests.rs b/code/apps/bpane-gateway/src/transport/egress_hidden_tests.rs
+new file mode 100644
+index 0000000..178c7bb
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/transport/egress_hidden_tests.rs
+@@ -0,0 +1,210 @@
++//! A hidden viewer over a real loopback QUIC connection: with the hidden-
++//! viewer pause it gets sound, pointer and control frames but no picture
++//! until it is shown again; without it, everything as before.
++use std::sync::Arc;
++use std::time::Duration;
++
++use bpane_protocol::channel::ChannelId;
++use bpane_protocol::frame::{Frame, FrameDecoder};
++use bpane_protocol::{ControlMessage, CursorMessage, SessionFlags, TileMessage};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::UnixListener;
++use tokio::sync::{mpsc, Mutex};
++use wtransport::{ClientConfig, Endpoint, Identity};
++
++use super::super::bitrate::DatagramStats;
++use super::super::link::QuicLinkSettings;
++use super::super::negotiation::ConnectionProtocol;
++use super::super::policy::SessionTransportPolicy;
++use super::super::session::Session;
++use super::{spawn_agent_to_browser_task, EgressTaskContext};
++use crate::session_hub::{BrowserClientRole, SessionHub};
++
++const WAIT: Duration = Duration::from_secs(10);
++
++struct Viewer {
++    host: mpsc::UnboundedSender<Frame>,
++    /// Channels of the frames the viewer read on its stream, in order.
++    read: mpsc::UnboundedReceiver<ChannelId>,
++    hub: Arc<SessionHub>,
++    client_id: u64,
++    _keep: (
++        tempfile::TempDir,
++        Endpoint<wtransport::endpoint::endpoint_side::Server>,
++        wtransport::Connection,
++    ),
++}
++
++async fn synthetic_host(listener: UnixListener, mut frames: mpsc::UnboundedReceiver<Frame>) {
++    let (stream, _) = listener.accept().await.unwrap();
++    let (mut reader, mut writer) = stream.into_split();
++    tokio::spawn(async move {
++        let mut sink = vec![0u8; 16 * 1024];
++        while matches!(reader.read(&mut sink).await, Ok(read) if read > 0) {}
++    });
++    let ready = ControlMessage::SessionReady {
++        version: 1,
++        flags: SessionFlags::empty(),
++    };
++    writer.write_all(&ready.to_frame().encode()).await.unwrap();
++    while let Some(frame) = frames.recv().await {
++        if writer.write_all(&frame.encode()).await.is_err() {
++            return;
++        }
++    }
++}
++
++async fn viewer(pause: bool, hidden: bool) -> Viewer {
++    let directory = tempfile::tempdir().unwrap();
++    let socket = directory.path().join("host.sock");
++    let (host, frames) = mpsc::unbounded_channel();
++    tokio::spawn(synthetic_host(UnixListener::bind(&socket).unwrap(), frames));
++    let hub = Arc::new(
++        SessionHub::new(socket.to_str().unwrap(), 4, false)
++            .await
++            .unwrap(),
++    );
++    hub.set_hidden_viewer_pause(pause);
++    let client = hub
++        .subscribe_with_visibility(BrowserClientRole::Interactive, hidden)
++        .await
++        .unwrap();
++
++    let identity = Identity::self_signed(["localhost", "127.0.0.1"]).unwrap();
++    let certificate = identity.certificate_chain().as_slice()[0].hash();
++    let server = Endpoint::server(
++        QuicLinkSettings::default().server_config("127.0.0.1:0".parse().unwrap(), identity),
++    )
++    .unwrap();
++    let port = server.local_addr().unwrap().port();
++    let config = ClientConfig::builder()
++        .with_bind_default()
++        .with_server_certificate_hashes([certificate])
++        .build();
++    let viewer_endpoint = Endpoint::client(config).unwrap();
++    let (viewer, gateway) = tokio::join!(
++        async {
++            viewer_endpoint
++                .connect(format!("https://127.0.0.1:{port}/"))
++                .await
++                .unwrap()
++        },
++        async { server.accept().await.await.unwrap().accept().await.unwrap() },
++    );
++    let (main, _) = gateway.open_bi().await.unwrap().await.unwrap();
++    let session = Arc::new(Session::new(1, Duration::from_secs(3600)));
++    let client_id = client.client_id;
++    spawn_agent_to_browser_task(
++        EgressTaskContext {
++            session,
++            hub: hub.clone(),
++            session_id: 1,
++            client_id,
++            send_stream: Arc::new(Mutex::new(main)),
++            connection: gateway,
++            dgram_stats: Arc::new(DatagramStats::new()),
++            transport_policy: SessionTransportPolicy::default(),
++            protocol: ConnectionProtocol::Legacy,
++            urgent_stream: false,
++            tile_groups: false,
++            presence: client.presence.clone(),
++        },
++        client.from_host,
++    );
++    let (channels, read) = mpsc::unbounded_channel();
++    let reader = viewer.clone();
++    tokio::spawn(async move {
++        let (_, mut main) = reader.accept_bi().await.unwrap();
++        let mut decoder = FrameDecoder::new();
++        let mut buffer = vec![0u8; 16 * 1024];
++        while let Ok(Some(count)) = main.read(&mut buffer).await {
++            decoder.push(&buffer[..count]).unwrap();
++            while let Some(frame) = decoder.next_frame().unwrap() {
++                let _ = channels.send(frame.channel);
++            }
++        }
++    });
++    Viewer {
++        host,
++        read,
++        hub,
++        client_id,
++        _keep: (directory, server, viewer),
++    }
++}
++
++/// One frame of each kind; the cursor move last, as a marker.
++fn burst(host: &mpsc::UnboundedSender<Frame>) {
++    let tile = TileMessage::Fill {
++        col: 0,
++        row: 0,
++        rgba: 0xFF00_0000,
++    };
++    host.send(tile.to_frame()).unwrap();
++    // A video keyframe (byte 8 set) travels on the reliable stream.
++    host.send(Frame::new(ChannelId::Video, vec![1u8; 32]))
++        .unwrap();
++    host.send(Frame::new(ChannelId::AudioOut, vec![0u8; 24]))
++        .unwrap();
++    let marker = CursorMessage::CursorMove { x: 1, y: 2 };
++    host.send(Frame::new(ChannelId::Cursor, marker.encode()))
++        .unwrap();
++}
++
++/// Channels read up to and including the next cursor frame.
++async fn until_cursor(read: &mut mpsc::UnboundedReceiver<ChannelId>) -> Vec<ChannelId> {
++    tokio::time::timeout(WAIT, async {
++        let mut channels = Vec::new();
++        while let Some(channel) = read.recv().await {
++            if channel == ChannelId::Control {
++                continue; // SessionReady and the like
++            }
++            channels.push(channel);
++            if channel == ChannelId::Cursor {
++                return channels;
++            }
++        }
++        panic!("the viewer's stream ended");
++    })
++    .await
++    .expect("the cursor frame arrives")
++}
++
++#[tokio::test]
++async fn a_hidden_viewer_gets_sound_and_pointer_but_no_picture_until_shown() {
++    let mut viewer = viewer(true, true).await;
++    burst(&viewer.host);
++    assert_eq!(
++        until_cursor(&mut viewer.read).await,
++        [ChannelId::AudioOut, ChannelId::Cursor]
++    );
++    viewer.hub.set_viewer_hidden(viewer.client_id, false).await;
++    burst(&viewer.host);
++    assert_eq!(
++        until_cursor(&mut viewer.read).await,
++        [
++            ChannelId::Tiles,
++            ChannelId::Video,
++            ChannelId::AudioOut,
++            ChannelId::Cursor
++        ]
++    );
++    assert_eq!(viewer.hub.presence_counts().present, 1);
++}
++
++#[tokio::test]
++async fn without_the_pause_a_hidden_viewer_gets_everything() {
++    let mut viewer = viewer(false, true).await;
++    burst(&viewer.host);
++    assert_eq!(
++        until_cursor(&mut viewer.read).await,
++        [
++            ChannelId::Tiles,
++            ChannelId::Video,
++            ChannelId::AudioOut,
++            ChannelId::Cursor
++        ]
++    );
++    // Sound was queued for it: hidden but audible counts as present.
++    assert_eq!(viewer.hub.presence_counts().present, 1);
++}
+diff --git a/code/apps/bpane-gateway/src/transport/egress_urgent_tests.rs b/code/apps/bpane-gateway/src/transport/egress_urgent_tests.rs
+index 8ca0074..58a23bd 100644
+--- a/code/apps/bpane-gateway/src/transport/egress_urgent_tests.rs
++++ b/code/apps/bpane-gateway/src/transport/egress_urgent_tests.rs
+@@ -139,6 +139,7 @@ async fn harness(stream_window: Option<u32>) -> Harness {
+             protocol: ConnectionProtocol::Legacy,
+             urgent_stream: true,
+             tile_groups: false,
++            presence: client.presence.clone(),
+         },
+         client.from_host,
+     );
+diff --git a/code/apps/bpane-gateway/src/transport/ingress.rs b/code/apps/bpane-gateway/src/transport/ingress.rs
+index d25f8ba..df27940 100644
+--- a/code/apps/bpane-gateway/src/transport/ingress.rs
++++ b/code/apps/bpane-gateway/src/transport/ingress.rs
+@@ -2,8 +2,8 @@ use std::collections::VecDeque;
+ use std::sync::Arc;
+ 
+ use bpane_protocol::channel::ChannelId;
+-use bpane_protocol::frame::{Frame, FrameDecoder, ProtocolFailure};
+-use bpane_protocol::{InputMessage, Modifiers, MouseButton};
++use bpane_protocol::frame::{Frame, FrameDecoder, Message, ProtocolFailure};
++use bpane_protocol::{ControlMessage, InputMessage, Modifiers, MouseButton};
+ use tokio::sync::mpsc;
+ use tokio::task::JoinHandle;
+ use tracing::{debug, error, warn};
+@@ -95,6 +95,16 @@ pub(super) fn spawn_browser_to_agent_task(
+             if let Err(failure) = protocol.validate_client_frame(&frame) {
+                 return Some(failure);
+             }
++            // The gateway's own business, never forwarded: the host hears
++            // only whether any viewer wants the picture (session_hub/presence.rs).
++            if let Some(visibility) = viewer_visibility(&frame) {
++                // A malformed one (a legacy viewer is not validated) is dropped.
++                if let Some(hidden) = visibility {
++                    session.set_heartbeat_exempt(hidden && hub.pauses_hidden_viewers());
++                    hub.set_viewer_hidden(client_id, hidden).await;
++                }
++                continue;
++            }
+             let is_owner = hub.is_browser_owner(client_id);
+ 
+             if let Some((req_w, req_h)) = resolution_request(&frame) {
+@@ -330,6 +340,18 @@ fn resolution_request(frame: &Frame) -> Option<(u16, u16)> {
+     ))
+ }
+ 
++/// `Some` for a viewer visibility message: `Some(Some(hidden))` when it is
++/// well-formed, `Some(None)` when not.
++fn viewer_visibility(frame: &Frame) -> Option<Option<bool>> {
++    if frame.channel != ChannelId::Control || frame.payload.first() != Some(&0x0D) {
++        return None;
++    }
++    match Message::from_frame(frame) {
++        Ok(Message::Control(ControlMessage::ViewerVisibility { hidden })) => Some(Some(hidden)),
++        _ => Some(None),
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use bpane_protocol::channel::ChannelId;
+@@ -338,7 +360,9 @@ mod tests {
+     use tokio::sync::mpsc;
+ 
+     use super::super::policy::SessionTransportPolicy;
+-    use super::{initialize_decoder, resolution_request, HostInputLink, MAX_HELD_INPUTS};
++    use super::{
++        initialize_decoder, resolution_request, viewer_visibility, HostInputLink, MAX_HELD_INPUTS,
++    };
+     use crate::session_control::SessionCapabilities;
+ 
+     fn key(keycode: u32, down: bool) -> Frame {
+@@ -625,6 +649,28 @@ mod tests {
+         assert_eq!(resolution_request(&frame), None);
+     }
+ 
++    #[test]
++    fn viewer_visibility_is_read_only_from_its_control_message() {
++        for hidden in [false, true] {
++            let frame = ControlMessage::ViewerVisibility { hidden }.to_frame();
++            assert_eq!(viewer_visibility(&frame), Some(Some(hidden)));
++        }
++        // Malformed: recognised, so that it is dropped, not forwarded.
++        assert_eq!(
++            viewer_visibility(&Frame::new(ChannelId::Control, vec![0x0D, 2])),
++            Some(None)
++        );
++        assert_eq!(
++            viewer_visibility(&Frame::new(ChannelId::Input, vec![0x0D, 1])),
++            None
++        );
++        let ping = ControlMessage::Ping {
++            seq: 1,
++            timestamp_ms: 2,
++        };
++        assert_eq!(viewer_visibility(&ping.to_frame()), None);
++    }
++
+     #[test]
+     fn resolution_request_ignores_non_control_frames() {
+         let frame = Frame::new(ChannelId::Input, vec![0x01, 0x00, 0x05, 0x00, 0x07]);
+diff --git a/code/apps/bpane-gateway/src/transport/link_bench.rs b/code/apps/bpane-gateway/src/transport/link_bench.rs
+index 7e6d000..d56088e 100644
+--- a/code/apps/bpane-gateway/src/transport/link_bench.rs
++++ b/code/apps/bpane-gateway/src/transport/link_bench.rs
+@@ -499,6 +499,7 @@ fn viewer_link_page_show_and_probe_latency() {
+                 &socket_path,
+                 BrowserClientRole::Interactive,
+                 false,
++                false,
+             )
+             .await?;
+         let policy = SessionTransportPolicy::default();
+@@ -530,6 +531,7 @@ fn viewer_link_page_show_and_probe_latency() {
+                 urgent_stream,
+                 // The scripted viewer reads plain tile commands only.
+                 tile_groups: false,
++                presence: client.presence.clone(),
+             },
+             client.from_host,
+         );
+diff --git a/code/apps/bpane-gateway/src/transport/negotiation.rs b/code/apps/bpane-gateway/src/transport/negotiation.rs
+index 636326b..3064ee6 100644
+--- a/code/apps/bpane-gateway/src/transport/negotiation.rs
++++ b/code/apps/bpane-gateway/src/transport/negotiation.rs
+@@ -60,6 +60,7 @@ impl ConnectionProtocol {
+             Message::Control(ControlMessage::ResolutionRequest { .. })
+             | Message::Control(ControlMessage::Ping { .. })
+             | Message::Control(ControlMessage::Pong { .. })
++            | Message::Control(ControlMessage::ViewerVisibility { .. })
+             | Message::Input(InputMessage::MouseMove { .. })
+             | Message::Input(InputMessage::MouseButton { .. })
+             | Message::Input(InputMessage::MouseScroll { .. })
+@@ -206,6 +207,7 @@ impl ConnectionProtocol {
+             Message::AudioOut(payload) => self.allows_audio_payload(&payload),
+             Message::Control(ControlMessage::ResolutionRequest { .. })
+             | Message::Control(ControlMessage::KeyboardLayoutInfo { .. })
++            | Message::Control(ControlMessage::ViewerVisibility { .. })
+             | Message::Input(_)
+             | Message::AudioIn(_)
+             | Message::VideoIn(_)
+@@ -501,6 +503,7 @@ fn is_checked_legacy_client_frame(frame: &Frame) -> bool {
+         Ok(Message::Control(ControlMessage::ResolutionRequest { .. }))
+             | Ok(Message::Control(ControlMessage::Ping { .. }))
+             | Ok(Message::Control(ControlMessage::Pong { .. }))
++            | Ok(Message::Control(ControlMessage::ViewerVisibility { .. }))
+             | Ok(Message::Control(ControlMessage::KeyboardLayoutInfo { .. }))
+             | Ok(Message::Input(_))
+             | Ok(Message::AudioIn(_))
+diff --git a/code/apps/bpane-gateway/src/transport/request.rs b/code/apps/bpane-gateway/src/transport/request.rs
+index 02ee0b0..bd295f4 100644
+--- a/code/apps/bpane-gateway/src/transport/request.rs
++++ b/code/apps/bpane-gateway/src/transport/request.rs
+@@ -28,6 +28,8 @@ pub(super) struct ValidatedConnectRequest {
+     pub urgent_stream: bool,
+     /// The viewer offered compressed tile groups (`tile_group=zstd`).
+     pub tile_groups: bool,
++    /// The viewer's page was hidden when it connected (`hidden=1`).
++    pub starts_hidden: bool,
+ }
+ 
+ pub(super) async fn validate_request_path(
+@@ -38,6 +40,7 @@ pub(super) async fn validate_request_path(
+ ) -> Result<ValidatedConnectRequest, RequestValidationError> {
+     let client_role = parsed_client_role(path);
+     let urgent_stream = query_flag(path, "urgent_stream");
++    let starts_hidden = query_flag(path, "hidden");
+     let tile_groups = super::tile_group::offers_tile_groups(path);
+     match extract_connect_request(path)? {
+         ConnectRequest::SessionTicket { ticket } => {
+@@ -69,6 +72,7 @@ pub(super) async fn validate_request_path(
+                 transport_policy,
+                 urgent_stream,
+                 tile_groups,
++                starts_hidden,
+             })
+         }
+         ConnectRequest::BearerToken { token, session_id } => {
+@@ -94,6 +98,7 @@ pub(super) async fn validate_request_path(
+                 transport_policy,
+                 urgent_stream,
+                 tile_groups,
++                starts_hidden,
+             })
+         }
+     }
+diff --git a/code/apps/bpane-gateway/src/transport/session.rs b/code/apps/bpane-gateway/src/transport/session.rs
+index 739dbca..2a0f3c7 100644
+--- a/code/apps/bpane-gateway/src/transport/session.rs
++++ b/code/apps/bpane-gateway/src/transport/session.rs
+@@ -14,6 +14,10 @@ pub struct Session {
+     active: Arc<AtomicBool>,
+     deactivation: Notify,
+     heartbeat_timeout: Duration,
++    /// A hidden viewer under the hidden-viewer pause: its page may run no
++    /// timers and no reads for minutes, so only its QUIC connection (keep-
++    /// alive and idle timeout) decides whether it is still there.
++    heartbeat_exempt: AtomicBool,
+ }
+ 
+ impl Session {
+@@ -26,9 +30,20 @@ impl Session {
+             active: Arc::new(AtomicBool::new(true)),
+             deactivation: Notify::new(),
+             heartbeat_timeout,
++            heartbeat_exempt: AtomicBool::new(false),
+         }
+     }
+ 
++    /// Exempts this connection from the heartbeat timeout, or ends that.
++    /// Ending it counts as a heartbeat: the timeout starts afresh.
++    pub fn set_heartbeat_exempt(&self, exempt: bool) {
++        if !self.heartbeat_exempt.swap(exempt, Ordering::Relaxed) || exempt {
++            return;
++        }
++        let ms = self.session_start.elapsed().as_millis() as u64;
++        self.last_heartbeat_ms.store(ms, Ordering::Relaxed);
++    }
++
+     pub fn is_active(&self) -> bool {
+         self.active.load(Ordering::Relaxed)
+     }
+@@ -58,6 +73,9 @@ impl Session {
+     }
+ 
+     pub async fn is_heartbeat_expired(&self) -> bool {
++        if self.heartbeat_exempt.load(Ordering::Relaxed) {
++            return false;
++        }
+         let last_ms = self.last_heartbeat_ms.load(Ordering::Relaxed);
+         let now_ms = self.session_start.elapsed().as_millis() as u64;
+         let elapsed_ms = now_ms.saturating_sub(last_ms);
+@@ -135,6 +153,26 @@ mod tests {
+         assert!(!session.is_heartbeat_expired().await);
+     }
+ 
++    #[tokio::test]
++    async fn exempt_session_outlives_the_heartbeat_timeout_and_restarts_it() {
++        let session = Arc::new(Session::new(6, Duration::from_millis(60)));
++        session.set_heartbeat_exempt(true);
++        let monitor = tokio::spawn({
++            let session = session.clone();
++            async move { session.run_heartbeat_monitor().await }
++        });
++        tokio::time::sleep(Duration::from_millis(200)).await;
++        assert!(session.is_active(), "a hidden viewer is not timed out");
++        session.set_heartbeat_exempt(false);
++        assert!(
++            !session.is_heartbeat_expired().await,
++            "shown again: the timeout starts afresh"
++        );
++        tokio::time::sleep(Duration::from_millis(200)).await;
++        assert!(!session.is_active(), "then it applies again");
++        monitor.await.unwrap();
++    }
++
+     #[tokio::test]
+     async fn heartbeat_monitor_deactivates_session() {
+         let session = Arc::new(Session::new(4, Duration::from_millis(60)));
+diff --git a/code/apps/bpane-gateway/src/transport/session_task.rs b/code/apps/bpane-gateway/src/transport/session_task.rs
+index 04fa48e..8891921 100644
+--- a/code/apps/bpane-gateway/src/transport/session_task.rs
++++ b/code/apps/bpane-gateway/src/transport/session_task.rs
+@@ -95,6 +95,7 @@ pub(super) async fn handle_session(context: SessionTaskContext) -> anyhow::Resul
+             &runtime.agent_socket_path,
+             connect_request.client_role,
+             transport_policy.allow_browser_downloads(),
++            connect_request.starts_hidden,
+         )
+         .await?;
+     let client_id = client_handle.client_id;
+@@ -106,6 +107,7 @@ pub(super) async fn handle_session(context: SessionTaskContext) -> anyhow::Resul
+     let from_host = client_handle.from_host;
+     let to_host = client_handle.to_host;
+     let initial_frames = client_handle.initial_frames;
++    let presence = client_handle.presence;
+ 
+     debug!(
+         session_id,
+@@ -116,6 +118,7 @@ pub(super) async fn handle_session(context: SessionTaskContext) -> anyhow::Resul
+     );
+ 
+     let session = Arc::new(Session::new(session_id, heartbeat_timeout));
++    session.set_heartbeat_exempt(presence.skips_picture());
+     let session_clone = session.clone();
+     tokio::spawn(async move {
+         session_clone.run_heartbeat_monitor().await;
+@@ -174,6 +177,7 @@ pub(super) async fn handle_session(context: SessionTaskContext) -> anyhow::Resul
+                 && matches!(protocol, ConnectionProtocol::Legacy),
+             protocol: protocol.clone(),
+             urgent_stream: connect_request.urgent_stream,
++            presence,
+         },
+         from_host,
+     );
+diff --git a/code/apps/bpane-gateway/src/transport/session_task/tests.rs b/code/apps/bpane-gateway/src/transport/session_task/tests.rs
+index 3f62e6b..49394c8 100644
+--- a/code/apps/bpane-gateway/src/transport/session_task/tests.rs
++++ b/code/apps/bpane-gateway/src/transport/session_task/tests.rs
+@@ -37,6 +37,7 @@ async fn bootstrap_write_failure_removes_admitted_registry_client() {
+             socket_path.to_str().unwrap(),
+             BrowserClientRole::Interactive,
+             true,
++            false,
+         )
+         .await
+         .unwrap();
+diff --git a/code/apps/bpane-gateway/src/transport/tests/request.rs b/code/apps/bpane-gateway/src/transport/tests/request.rs
+index 828e7e2..46b5275 100644
+--- a/code/apps/bpane-gateway/src/transport/tests/request.rs
++++ b/code/apps/bpane-gateway/src/transport/tests/request.rs
+@@ -108,6 +108,7 @@ async fn validate_request_path_accepts_valid_token() {
+             transport_policy: SessionTransportPolicy::default(),
+             urgent_stream: false,
+             tile_groups: false,
++            starts_hidden: false,
+         })
+     );
+ }
+@@ -139,6 +140,7 @@ async fn validate_request_path_accepts_recorder_client_role() {
+             transport_policy: SessionTransportPolicy::default(),
+             urgent_stream: false,
+             tile_groups: false,
++            starts_hidden: false,
+         })
+     );
+ }
+@@ -174,6 +176,37 @@ async fn validate_request_path_reads_the_urgent_stream_request_exactly() {
+     }
+ }
+ 
++#[tokio::test]
++async fn validate_request_path_reads_a_hidden_page_exactly() {
++    let validator = AuthValidator::from_hmac_secret(b"transport-request-secret".to_vec());
++    let ticket_manager = SessionConnectTicketManager::new(
++        b"transport-request-secret".to_vec(),
++        Duration::from_secs(300),
++    );
++    let token = validator.generate_token().unwrap();
++    let store = SessionStore::in_memory();
++    let principal = validator.authenticate(&token).await.unwrap();
++    let session = store
++        .create_session(&principal, empty_request(), SessionOwnerMode::Collaborative)
++        .await
++        .unwrap();
++    for (suffix, hidden) in [
++        ("&hidden=1", true),
++        ("&urgent_stream=1&hidden=1&tile_group=zstd&_=7", true),
++        ("&hidden=0", false),
++        ("&hidden=true", false),
++        ("&hiddens=1", false),
++        ("&x_hidden=1", false),
++        ("", false),
++    ] {
++        let path = format!("/session?token={token}&session_id={}{suffix}", session.id);
++        let request = validate_request_path(&path, &validator, &ticket_manager, &store)
++            .await
++            .unwrap();
++        assert_eq!(request.starts_hidden, hidden, "{suffix}");
++    }
++}
++
+ #[tokio::test]
+ async fn validate_request_path_reads_the_tile_group_offer_beside_the_urgent_stream() {
+     let validator = AuthValidator::from_hmac_secret(b"transport-request-secret".to_vec());
+@@ -254,6 +287,7 @@ async fn validate_request_path_accepts_valid_session_ticket() {
+             transport_policy: SessionTransportPolicy::default(),
+             urgent_stream: false,
+             tile_groups: false,
++            starts_hidden: false,
+         })
+     );
+ }
+diff --git a/code/shared/bpane-protocol/src/frame/control.rs b/code/shared/bpane-protocol/src/frame/control.rs
+index a902bc0..0619cbe 100644
+--- a/code/shared/bpane-protocol/src/frame/control.rs
++++ b/code/shared/bpane-protocol/src/frame/control.rs
+@@ -20,6 +20,7 @@ const KEYBOARD_LAYOUT_INFO: u8 = 0x06;
+ const BITRATE_HINT: u8 = 0x07;
+ const RESOLUTION_LOCKED: u8 = 0x08;
+ const CLIENT_ACCESS_STATE: u8 = 0x09;
++const VIEWER_VISIBILITY: u8 = 0x0D;
+ 
+ impl ControlMessage {
+     /// Encode a control message payload.
+@@ -73,6 +74,10 @@ impl ControlMessage {
+                 w.write_u16(*width);
+                 w.write_u16(*height);
+             }
++            Self::ViewerVisibility { hidden } => {
++                w.write_u8(VIEWER_VISIBILITY);
++                w.write_u8(u8::from(*hidden));
++            }
+         }
+         w.finish()
+     }
+@@ -120,6 +125,14 @@ impl ControlMessage {
+                 width: r.read_u16()?,
+                 height: r.read_u16()?,
+             }),
++            VIEWER_VISIBILITY => match r.read_u8()? {
++                0 => Ok(Self::ViewerVisibility { hidden: false }),
++                1 => Ok(Self::ViewerVisibility { hidden: true }),
++                value => Err(FrameError::InvalidFieldValue {
++                    field: "viewer visibility",
++                    value: u64::from(value),
++                }),
++            },
+             _ => Err(FrameError::UnknownMessageType {
+                 channel: ChannelId::Control.as_u8(),
+                 tag,
+diff --git a/code/shared/bpane-protocol/src/frame/tests/control.rs b/code/shared/bpane-protocol/src/frame/tests/control.rs
+index dd0f219..bef38a4 100644
+--- a/code/shared/bpane-protocol/src/frame/tests/control.rs
++++ b/code/shared/bpane-protocol/src/frame/tests/control.rs
+@@ -131,3 +131,33 @@ fn control_truncated() {
+         Err(FrameError::BufferTooShort { .. })
+     ));
+ }
++
++#[test]
++fn viewer_visibility_round_trip() {
++    for hidden in [false, true] {
++        let msg = ControlMessage::ViewerVisibility { hidden };
++        let encoded = msg.encode();
++        assert_eq!(encoded, vec![0x0D, u8::from(hidden)]);
++        assert_eq!(msg, ControlMessage::decode(&encoded).unwrap());
++        assert_eq!(
++            Message::from_frame(&msg.to_frame()).unwrap(),
++            Message::Control(msg)
++        );
++    }
++}
++
++#[test]
++fn viewer_visibility_rejects_other_values_and_lengths() {
++    assert!(matches!(
++        ControlMessage::decode(&[0x0D, 2]),
++        Err(FrameError::InvalidFieldValue { .. })
++    ));
++    assert!(matches!(
++        ControlMessage::decode(&[0x0D]),
++        Err(FrameError::BufferTooShort { .. })
++    ));
++    assert!(matches!(
++        ControlMessage::decode(&[0x0D, 1, 0]),
++        Err(FrameError::TrailingData(1))
++    ));
++}
+diff --git a/code/shared/bpane-protocol/src/types.rs b/code/shared/bpane-protocol/src/types.rs
+index bad51c3..0a72a5c 100644
+--- a/code/shared/bpane-protocol/src/types.rs
++++ b/code/shared/bpane-protocol/src/types.rs
+@@ -352,6 +352,11 @@ pub enum ControlMessage {
+         width: u16,
+         height: u16,
+     },
++    /// C->S: the viewer's page was hidden (`hidden: true`) or shown again.
++    /// Gateway->host: no viewer wants the picture (`true`), or one does again.
++    /// A hidden page draws nothing, so its picture can pause; its sound and
++    /// input stay. Tag 0x0D: 0x0A to 0x0C belong to protocol negotiation.
++    ViewerVisibility { hidden: bool },
+ }
+ 
+ // ── Input Channel Messages ──────────────────────────────────────────
+diff --git a/code/web/bpane-client/js/__tests__/session.test.ts b/code/web/bpane-client/js/__tests__/session.test.ts
+index 5e870ee..99ed400 100644
+--- a/code/web/bpane-client/js/__tests__/session.test.ts
++++ b/code/web/bpane-client/js/__tests__/session.test.ts
+@@ -17,6 +17,7 @@ import {
+   CH_INPUT,
+   INPUT_MOUSE_MOVE,
+   INPUT_KEY_EVENT_EX,
++  CTRL_VIEWER_VISIBILITY,
+ } from '../protocol.js';
+ import { AudioController } from '../audio-controller.js';
+ import { CameraController } from '../camera-controller.js';
+@@ -585,6 +586,113 @@ describe('BpaneSession', () => {
+     });
+   });
+ 
++  describe('page visibility', () => {
++    let visibility: DocumentVisibilityState = 'visible';
++
++    beforeEach(() => {
++      visibility = 'visible';
++      Object.defineProperty(document, 'visibilityState', {
++        configurable: true,
++        get: () => visibility,
++      });
++    });
++
++    afterEach(() => {
++      delete (document as { visibilityState?: unknown }).visibilityState;
++    });
++
++    function setVisibility(next: DocumentVisibilityState): void {
++      visibility = next;
++      document.dispatchEvent(new Event('visibilitychange'));
++    }
++
++    /** Payloads of the visibility messages written so far. */
++    function visibilityFrames(): number[][] {
++      return mockTransport._bidiStream.writable.chunks
++        .filter((chunk) => chunk[0] === CH_CONTROL && chunk[5] === CTRL_VIEWER_VISIBILITY)
++        .map((chunk) => Array.from(chunk.subarray(5)));
++    }
++
++    async function attachStream(): Promise<void> {
++      mockTransport._incomingBidi.pushValue(mockTransport._bidiStream);
++      await new Promise(r => setTimeout(r, 10));
++    }
++
++    function connectUrl(): string {
++      return (globalThis.WebTransport as ReturnType<typeof vi.fn>).mock.calls[0][0];
++    }
++
++    it('says when the page is hidden and shown, from the event itself', async () => {
++      await createSession();
++      await attachStream();
++      expect(connectUrl()).not.toContain('hidden=');
++      expect(visibilityFrames()).toEqual([]);
++
++      setVisibility('hidden');
++      setVisibility('hidden');
++      setVisibility('visible');
++      await flushMicrotasks();
++      expect(visibilityFrames()).toEqual([[CTRL_VIEWER_VISIBILITY, 1], [CTRL_VIEWER_VISIBILITY, 0]]);
++    });
++
++    it('connects as hidden when the page is hidden, and says so only on a change', async () => {
++      visibility = 'hidden';
++      await createSession();
++      expect(connectUrl()).toMatch(/&hidden=1&tile_group=zstd&_=/);
++      await attachStream();
++      expect(visibilityFrames()).toEqual([]);
++
++      setVisibility('visible');
++      await flushMicrotasks();
++      expect(visibilityFrames()).toEqual([[CTRL_VIEWER_VISIBILITY, 0]]);
++    });
++
++    it('reports a change between connecting and the stream once the stream is there', async () => {
++      await createSession();
++      setVisibility('hidden');
++      expect(visibilityFrames()).toEqual([]);
++      await attachStream();
++      expect(visibilityFrames()).toEqual([[CTRL_VIEWER_VISIBILITY, 1]]);
++    });
++
++    it('never makes the visibility message its first frame', async () => {
++      // A locked resolution sends no resize request when the stream opens.
++      const { BpaneSession } = await import('../bpane.js');
++      const session = await BpaneSession.connect({
++        container: createContainer(), gatewayUrl: 'https://localhost:4433', token: 'test-token',
++      });
++      vi.spyOn((session as any).surfaceRuntime, 'isResolutionLocked').mockReturnValue(true);
++      await attachStream();
++      expect(mockTransport._bidiStream.writable.chunks).toEqual([]);
++
++      setVisibility('hidden');
++      await flushMicrotasks();
++      const chunks = mockTransport._bidiStream.writable.chunks;
++      expect(chunks.map((chunk) => chunk[5])).toEqual([0x04, CTRL_VIEWER_VISIBILITY]);
++    });
++
++    it('stops listening when the session ends', async () => {
++      const { session } = await createSession();
++      await attachStream();
++      session.disconnect();
++      const written = mockTransport._bidiStream.writable.chunks.length;
++      setVisibility('hidden');
++      await flushMicrotasks();
++      expect(mockTransport._bidiStream.writable.chunks).toHaveLength(written);
++    });
++
++    it('says nothing, and connects as before, with announceVisibility off', async () => {
++      visibility = 'hidden';
++      await createSession({ announceVisibility: false });
++      expect(connectUrl()).not.toContain('hidden=');
++      await attachStream();
++      setVisibility('visible');
++      setVisibility('hidden');
++      await flushMicrotasks();
++      expect(visibilityFrames()).toEqual([]);
++    });
++  });
++
+   describe('stream handling', () => {
+     it('reconnects instead of staying connected when the main stream cannot be read', async () => {
+       vi.spyOn(console, 'error').mockImplementation(() => {});
+diff --git a/code/web/bpane-client/js/bpane-types.ts b/code/web/bpane-client/js/bpane-types.ts
+index f46350e..34d8283 100644
+--- a/code/web/bpane-client/js/bpane-types.ts
++++ b/code/web/bpane-client/js/bpane-types.ts
+@@ -48,6 +48,11 @@ export interface BpaneOptions {
+   resizeAlignment?: SessionResizeAlignmentPreference;
+   /** Diagnostic switch. Disable retained scroll-copy reuse and rely on repair tiles only. */
+   scrollCopy?: boolean;
++  /** Tell the gateway when this page is hidden or shown again. Defaults to true.
++   * A gateway with its hidden-viewer pause on then sends no picture while the
++   * page is hidden and a full refresh when it is shown; sound and input stay.
++   * Any other gateway only counts the viewer as not present. */
++  announceVisibility?: boolean;
+   onConnect?: () => void;
+   onDisconnect?: (reason: string) => void;
+   onError?: (error: Error) => void;
+diff --git a/code/web/bpane-client/js/protocol.ts b/code/web/bpane-client/js/protocol.ts
+index 1975d03..9b5bcc7 100644
+--- a/code/web/bpane-client/js/protocol.ts
++++ b/code/web/bpane-client/js/protocol.ts
+@@ -25,6 +25,8 @@ export const CTRL_PING               = 0x04;
+ export const CTRL_PONG               = 0x05;
+ export const CTRL_KEYBOARD_LAYOUT    = 0x06;
+ export const CTRL_BITRATE_HINT       = 0x07;
++// 0x0A to 0x0C are protocol negotiation (protocol-negotiation-codec.ts).
++export const CTRL_VIEWER_VISIBILITY  = 0x0D;
+ 
+ // Input message tags
+ export const INPUT_MOUSE_MOVE   = 0x01;
+diff --git a/code/web/bpane-client/js/session-transport-runtime.ts b/code/web/bpane-client/js/session-transport-runtime.ts
+index 640902f..769e427 100644
+--- a/code/web/bpane-client/js/session-transport-runtime.ts
++++ b/code/web/bpane-client/js/session-transport-runtime.ts
+@@ -31,6 +31,8 @@ export interface SessionTransportConnectOptions {
+   token?: string;
+   clientRole?: SessionClientRole;
+   certHashUrl?: string;
++  /** The page is hidden as it connects (`hidden=1`); older gateways ignore it. */
++  hidden?: boolean;
+ }
+ 
+ export class SessionTransportRuntime {
+@@ -83,6 +85,7 @@ export class SessionTransportRuntime {
+     // router, render/tile-group.ts); the urgent stream only with a handler.
+     const extraParams = (options.clientRole === 'recorder' ? '&client_role=recorder' : '')
+       + (this.onUniStream ? '&urgent_stream=1' : '')
++      + (options.hidden ? '&hidden=1' : '')
+       + `&${TILE_GROUP_OFFER}`;
+     const url = `${options.gatewayUrl}?${queryParam}=${encodeURIComponent(queryValue)}${extraParams}&_=${nonce}`;
+     const certHash = options.certHashUrl ? await this.fetchCertHash(options.certHashUrl) : null;
+diff --git a/code/web/bpane-client/js/session/bpane-session.ts b/code/web/bpane-client/js/session/bpane-session.ts
+index 0ec3e4b..464126a 100644
+--- a/code/web/bpane-client/js/session/bpane-session.ts
++++ b/code/web/bpane-client/js/session/bpane-session.ts
+@@ -1,6 +1,7 @@
+ import {
+   CH_VIDEO,
+   CH_CONTROL,
++  CTRL_VIEWER_VISIBILITY,
+ } from '../protocol.js';
+ import { AudioController } from '../audio-controller.js';
+ import { CameraController } from '../camera-controller.js';
+@@ -66,10 +67,19 @@ export class BpaneSession {
+   private stats = new SessionStats();
+   private resizeRetryTimers: number[] = [];
+   private destroyed = false;
++  /** `announceVisibility`, where there is a document to watch. */
++  private readonly announceVisibility: boolean;
++  /** What the gateway was last told: in the connect URL, then by message. */
++  private announcedHidden = false;
++  private readonly onVisibilityChange = (): void => {
++    this.syncVisibility();
++  };
+ 
+   private constructor(options: BpaneOptions) {
+     this.options = options;
+     this.container = options.container;
++    this.announceVisibility = options.announceVisibility !== false
++      && typeof document !== 'undefined';
+     this.tileCompositor.setScrollCopyEnabled(options.scrollCopy !== false);
+     const runtimes = new SessionRuntimeFactory().create({
+       container: this.container,
+@@ -186,7 +196,11 @@ export class BpaneSession {
+       session.notifyDisplayState();
+       session.microphoneEncoderSupported = await AudioController.isMicrophoneSupported();
+       session.cameraEncoderSupported = await CameraController.isSupported();
++      session.announcedHidden = session.isPageHidden();
+       await session.setupTransport();
++      if (session.announceVisibility) {
++        document.addEventListener('visibilitychange', session.onVisibilityChange);
++      }
+       session.input = new InputController({
+         canvas: session.surfaceRuntime.getCanvas(),
+         sendFrame: (channelId, payload) => session.sendFrame(channelId, payload),
+@@ -321,6 +335,9 @@ export class BpaneSession {
+     }
+     this.destroyed = true;
+     this.connected = false;
++    if (this.announceVisibility) {
++      document.removeEventListener('visibilitychange', this.onVisibilityChange);
++    }
+     this.clearInitialResizeRetries();
+     this.recordingRuntime.destroy();
+     if (this.input) {
+@@ -372,14 +389,44 @@ export class BpaneSession {
+       accessToken: this.options.accessToken ?? this.options.token,
+       clientRole: this.options.clientRole,
+       certHashUrl: this.options.certHashUrl,
++      hidden: this.announcedHidden,
+     });
+   }
+ 
++  private isPageHidden(): boolean {
++    return this.announceVisibility && document.visibilityState === 'hidden';
++  }
++
++  /**
++   * Tells the gateway when the page was hidden or shown again since it was
++   * last told. A hidden page needs no picture; the gateway may pause it and
++   * refreshes it when the page is shown. Sent from the event itself, never
++   * from a timer, which a hidden page may run once a minute at most.
++   */
++  private syncVisibility(): void {
++    if (!this.announceVisibility || this.destroyed || !this.sendRuntime.hasWriter()) {
++      return;
++    }
++    const hidden = this.isPageHidden();
++    if (hidden === this.announcedHidden) {
++      return;
++    }
++    this.announcedHidden = hidden;
++    // A gateway decides from a viewer's first frame whether it speaks the
++    // pre-negotiation protocol, and an older one does not know this message.
++    if (this.stats.txFrames === 0) {
++      this.sendPing();
++    }
++    this.sendFrame(CH_CONTROL, new Uint8Array([CTRL_VIEWER_VISIBILITY, hidden ? 1 : 0]));
++  }
++
+   private async handleStream(stream: WebTransportBidirectionalStream): Promise<void> {
+     if (!this.sendRuntime.hasWriter()) {
+       this.sendRuntime.attachWriter(stream.writable.getWriter(), () => {
+         this.sendCurrentResizeRequest();
+         this.scheduleInitialResizeRetries();
++        // A change between the connect URL and the stream.
++        this.syncVisibility();
+       });
+     }
+     // Every tile and control frame comes on this stream: a viewer that can no

@@ -1,0 +1,2105 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 2e19413..2f3ab65 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -475,6 +475,7 @@ dependencies = [
+  "uuid",
+  "wtransport",
+  "zip",
++ "zstd",
+ ]
+ 
+ [[package]]
+diff --git a/code/apps/bpane-gateway/Cargo.toml b/code/apps/bpane-gateway/Cargo.toml
+index 00877c4..2365f48 100644
+--- a/code/apps/bpane-gateway/Cargo.toml
++++ b/code/apps/bpane-gateway/Cargo.toml
+@@ -47,6 +47,8 @@ uuid = { version = "1", features = ["serde", "v7"] }
+ chrono = { version = "0.4", features = ["serde"] }
+ async-trait = "0.1"
+ flate2 = "1"
++# Expands compressed tile groups for viewers that did not offer them.
++zstd = "0.13"
+ tar = "0.4"
+ zip = { version = "2", default-features = false }
+ tempfile = "3"
+diff --git a/code/apps/bpane-gateway/src/transport.rs b/code/apps/bpane-gateway/src/transport.rs
+index 889ca5f..d920935 100644
+--- a/code/apps/bpane-gateway/src/transport.rs
++++ b/code/apps/bpane-gateway/src/transport.rs
+@@ -22,6 +22,7 @@ mod request;
+ mod session;
+ mod session_task;
+ mod tasks;
++mod tile_group;
+ 
+ /// Maximum number of concurrent WebTransport sessions.
+ const MAX_CONCURRENT_SESSIONS: u64 = 100;
+diff --git a/code/apps/bpane-gateway/src/transport/egress.rs b/code/apps/bpane-gateway/src/transport/egress.rs
+index f709f15..75976ba 100644
+--- a/code/apps/bpane-gateway/src/transport/egress.rs
++++ b/code/apps/bpane-gateway/src/transport/egress.rs
+@@ -15,6 +15,7 @@ use super::negotiation::ConnectionProtocol;
+ use super::policy::{
+     adapt_frame_for_client_with_protocol, client_can_receive_frame, SessionTransportPolicy,
+ };
++use super::tile_group::{expand_tile_group, is_tile_group};
+ use crate::session_hub::SessionHub;
+ 
+ use super::session::Session;
+@@ -31,6 +32,9 @@ pub(super) struct EgressTaskContext {
+     pub protocol: ConnectionProtocol,
+     /// Open a unidirectional stream for cursor and audio frames.
+     pub urgent_stream: bool,
++    /// Tile groups go to this viewer as they are; otherwise they are
++    /// expanded into the commands they stand for (tile_group.rs).
++    pub tile_groups: bool,
+ }
+ 
+ /// Transmission priority of the urgent stream over the main stream (0): QUIC
+@@ -136,57 +140,28 @@ async fn dispatch(
+ ) -> Option<ProtocolFailure> {
+     while ctx.session.is_active() {
+         match from_host.recv().await {
+-            Ok(frame) => {
+-                let is_owner = ctx.hub.is_browser_owner(ctx.client_id);
+-                if !client_can_receive_frame(&frame, is_owner, &ctx.transport_policy) {
+-                    continue;
++            Ok(frame) if ctx.tile_groups || !is_tile_group(&frame) => {
++                if let Some(end) = deliver(ctx, &mut lanes, &frame) {
++                    return end;
+                 }
+-                match ctx.protocol.server_frame_delivery(&frame) {
+-                    Ok(true) => {}
+-                    Ok(false) => {
+-                        debug!(
+-                                "suppressed optional host frame outside negotiated protocol upper bound"
+-                            );
+-                        continue;
+-                    }
+-                    Err(failure) => {
+-                        warn!(
+-                            ctx.session_id,
+-                            ctx.client_id,
+-                            "invalid or unnegotiated dependent tile command; closing viewer"
+-                        );
+-                        ctx.session.deactivate();
+-                        return Some(failure);
++            }
++            Ok(group) => match expand_tile_group(&group) {
++                Ok(frames) => {
++                    for frame in &frames {
++                        if let Some(end) = deliver(ctx, &mut lanes, frame) {
++                            return end;
++                        }
+                     }
+                 }
+-
+-                let queued = if frame.channel == ChannelId::Video {
+-                    if is_video_keyframe_payload(&frame.payload) {
+-                        lanes.reliable(WireFrame::new(&frame), true)
+-                    } else {
+-                        lanes.datagram(frame.payload.clone())
+-                    }
+-                } else {
+-                    let wire =
+-                        client_wire_frame(&frame, is_owner, &ctx.transport_policy, &ctx.protocol);
+-                    if is_urgent_channel(frame.channel) {
+-                        lanes.urgent(wire)
+-                    } else {
+-                        lanes.reliable(wire, false)
+-                    }
+-                };
+-                if queued.is_err() {
+-                    ctx.hub.record_egress_lagged(1);
+-                    warn!("bounded egress lane full; closing viewer for snapshot reconnect");
+-                    close_lagged_session(&ctx.session, || {
+-                        ctx.connection.close(
+-                            wtransport::VarInt::from_u32(0),
+-                            b"render backlog; reconnect required",
+-                        );
+-                    });
+-                    return None;
++                Err(error) => {
++                    warn!(
++                        ctx.session_id,
++                        ctx.client_id, %error, "tile group does not expand; closing viewer"
++                    );
++                    ctx.session.deactivate();
++                    return Some(ProtocolFailure::UnexpectedProtocolFrame);
+                 }
+-            }
++            },
+             Err(broadcast::error::RecvError::Lagged(n)) => {
+                 ctx.hub.record_egress_lagged(n);
+                 warn!(
+@@ -211,6 +186,62 @@ async fn dispatch(
+     None
+ }
+ 
++/// Checks and queues one host frame for this viewer. `Some` ends the
++/// viewer's egress with that result; `None` goes on to the next frame,
++/// whether this one was queued or suppressed.
++fn deliver(
++    ctx: &EgressTaskContext,
++    lanes: &mut EgressLanes,
++    frame: &Frame,
++) -> Option<Option<ProtocolFailure>> {
++    let is_owner = ctx.hub.is_browser_owner(ctx.client_id);
++    if !client_can_receive_frame(frame, is_owner, &ctx.transport_policy) {
++        return None;
++    }
++    match ctx.protocol.server_frame_delivery(frame) {
++        Ok(true) => {}
++        Ok(false) => {
++            debug!("suppressed optional host frame outside negotiated protocol upper bound");
++            return None;
++        }
++        Err(failure) => {
++            warn!(
++                ctx.session_id,
++                ctx.client_id, "invalid or unnegotiated dependent tile command; closing viewer"
++            );
++            ctx.session.deactivate();
++            return Some(Some(failure));
++        }
++    }
++
++    let queued = if frame.channel == ChannelId::Video {
++        if is_video_keyframe_payload(&frame.payload) {
++            lanes.reliable(WireFrame::new(frame), true)
++        } else {
++            lanes.datagram(frame.payload.clone())
++        }
++    } else {
++        let wire = client_wire_frame(frame, is_owner, &ctx.transport_policy, &ctx.protocol);
++        if is_urgent_channel(frame.channel) {
++            lanes.urgent(wire)
++        } else {
++            lanes.reliable(wire, false)
++        }
++    };
++    if queued.is_err() {
++        ctx.hub.record_egress_lagged(1);
++        warn!("bounded egress lane full; closing viewer for snapshot reconnect");
++        close_lagged_session(&ctx.session, || {
++            ctx.connection.close(
++                wtransport::VarInt::from_u32(0),
++                b"render backlog; reconnect required",
++            );
++        });
++        return Some(None);
++    }
++    None
++}
++
+ /// Per-viewer wire bytes of a reliable non-video host frame. Only SessionReady
+ /// is rewritten per client; every other payload keeps the host frame's buffer.
+ pub(super) fn client_wire_frame(
+diff --git a/code/apps/bpane-gateway/src/transport/link_bench.rs b/code/apps/bpane-gateway/src/transport/link_bench.rs
+index 4467477..7e6d000 100644
+--- a/code/apps/bpane-gateway/src/transport/link_bench.rs
++++ b/code/apps/bpane-gateway/src/transport/link_bench.rs
+@@ -528,6 +528,8 @@ fn viewer_link_page_show_and_probe_latency() {
+                 transport_policy: policy.clone(),
+                 protocol: negotiated.protocol.clone(),
+                 urgent_stream,
++                // The scripted viewer reads plain tile commands only.
++                tile_groups: false,
+             },
+             client.from_host,
+         );
+diff --git a/code/apps/bpane-gateway/src/transport/negotiation.rs b/code/apps/bpane-gateway/src/transport/negotiation.rs
+index c1d6c3b..636326b 100644
+--- a/code/apps/bpane-gateway/src/transport/negotiation.rs
++++ b/code/apps/bpane-gateway/src/transport/negotiation.rs
+@@ -5,6 +5,7 @@ use bpane_protocol::channel::ChannelId;
+ use bpane_protocol::frame::{
+     ClientHello, Frame, FrameDecoder, FrameDecoderError, FrameError, Message, NegotiationMessage,
+     ProtocolCapability, ProtocolFailure, ProtocolNegotiator, ProtocolSupport, ServerSelection,
++    MAX_TILE_GROUP_COMMANDS, MAX_TILE_GROUP_RAW_BYTES, TILE_GROUP_ZSTD,
+ };
+ use bpane_protocol::{AudioFrame, ControlMessage, InputMessage, TileMessage, VideoDatagram};
+ use tokio::sync::Mutex;
+@@ -21,6 +22,7 @@ const AUDIO_PAYLOAD_MAGIC: &[u8; 4] = b"WRA1";
+ // Message tags whose payload is bulk data behind a fixed-size prefix.
+ const TILE_QOI: u8 = 0x04;
+ const TILE_ZSTD: u8 = 0x0C;
++const TILE_GROUP: u8 = 0x0F;
+ const CURSOR_SHAPE: u8 = 0x02;
+ const FILE_CHUNK: u8 = 0x02;
+ 
+@@ -128,6 +130,14 @@ impl ConnectionProtocol {
+                     Err(ProtocolFailure::UnexpectedProtocolFrame)
+                 }
+             }
++            // Only reaches a viewer that accepted groups (see tile_group.rs).
++            (ChannelId::Tiles, Some(TILE_GROUP)) => {
++                if tile_group_header_valid(payload) {
++                    Ok(true)
++                } else {
++                    Err(ProtocolFailure::UnexpectedProtocolFrame)
++                }
++            }
+             (ChannelId::Video, _) => Ok(self.allows(ProtocolCapability::H264Video)
+                 && video_payload_has_tile_info(payload)
+                     .is_some_and(|tile| !tile || self.allows(ProtocolCapability::RoiVideo))),
+@@ -171,6 +181,7 @@ impl ConnectionProtocol {
+             | Message::Tiles(TileMessage::GridConfig { .. })
+             | Message::Tiles(TileMessage::Fill { .. })
+             | Message::Tiles(TileMessage::Qoi { .. })
++            | Message::Tiles(TileMessage::Group { .. })
+             | Message::Tiles(TileMessage::BatchEnd { .. }) => true,
+             Message::Control(ControlMessage::ClientAccessState { .. }) => {
+                 self.allows(ProtocolCapability::ClientAccessState)
+@@ -515,6 +526,22 @@ fn validate_audio_codec(
+     Ok(())
+ }
+ 
++/// What `TileMessage::decode` accepts of a group: tag, codec, command count
++/// and raw length within their bounds, then nonempty length-prefixed data.
++fn tile_group_header_valid(payload: &[u8]) -> bool {
++    let (Some(&codec), Some(count), Some(raw_len)) =
++        (payload.get(1), payload.get(2..4), payload.get(4..8))
++    else {
++        return false;
++    };
++    let count = u16::from_le_bytes([count[0], count[1]]);
++    let raw_len = u32::from_le_bytes([raw_len[0], raw_len[1], raw_len[2], raw_len[3]]);
++    codec == TILE_GROUP_ZSTD
++        && (1..=MAX_TILE_GROUP_COMMANDS).contains(&count)
++        && (5 * u32::from(count)..=MAX_TILE_GROUP_RAW_BYTES).contains(&raw_len)
++        && length_prefixed_end(payload, 8).is_some_and(|end| end > 12)
++}
++
+ /// End of the `u32` length-prefixed byte field that follows `fixed` header
+ /// bytes, when the payload holds all of it.
+ fn length_prefixed_end(payload: &[u8], fixed: usize) -> Option<usize> {
+diff --git a/code/apps/bpane-gateway/src/transport/negotiation/tests.rs b/code/apps/bpane-gateway/src/transport/negotiation/tests.rs
+index d1b224f..5a9dc04 100644
+--- a/code/apps/bpane-gateway/src/transport/negotiation/tests.rs
++++ b/code/apps/bpane-gateway/src/transport/negotiation/tests.rs
+@@ -233,6 +233,14 @@ pub(in crate::transport) fn host_frame_corpus() -> Vec<Frame> {
+                 data: bulk(len),
+             }
+             .to_frame(),
++            // Its header only: delivery does not look into the data.
++            TileMessage::Group {
++                codec: 1,
++                count: 2,
++                raw_len: 40,
++                data: bulk(len.max(1)),
++            }
++            .to_frame(),
+             CursorMessage::CursorShape {
+                 width: 32,
+                 height: 32,
+diff --git a/code/apps/bpane-gateway/src/transport/request.rs b/code/apps/bpane-gateway/src/transport/request.rs
+index 8fdf6d1..02ee0b0 100644
+--- a/code/apps/bpane-gateway/src/transport/request.rs
++++ b/code/apps/bpane-gateway/src/transport/request.rs
+@@ -26,6 +26,8 @@ pub(super) struct ValidatedConnectRequest {
+     /// The viewer reads a server-opened unidirectional stream for cursor and
+     /// audio frames (`urgent_stream=1`). Older viewers never ask for it.
+     pub urgent_stream: bool,
++    /// The viewer offered compressed tile groups (`tile_group=zstd`).
++    pub tile_groups: bool,
+ }
+ 
+ pub(super) async fn validate_request_path(
+@@ -36,6 +38,7 @@ pub(super) async fn validate_request_path(
+ ) -> Result<ValidatedConnectRequest, RequestValidationError> {
+     let client_role = parsed_client_role(path);
+     let urgent_stream = query_flag(path, "urgent_stream");
++    let tile_groups = super::tile_group::offers_tile_groups(path);
+     match extract_connect_request(path)? {
+         ConnectRequest::SessionTicket { ticket } => {
+             let claims = connect_ticket_manager
+@@ -65,6 +68,7 @@ pub(super) async fn validate_request_path(
+                 client_role,
+                 transport_policy,
+                 urgent_stream,
++                tile_groups,
+             })
+         }
+         ConnectRequest::BearerToken { token, session_id } => {
+@@ -89,6 +93,7 @@ pub(super) async fn validate_request_path(
+                 client_role,
+                 transport_policy,
+                 urgent_stream,
++                tile_groups,
+             })
+         }
+     }
+diff --git a/code/apps/bpane-gateway/src/transport/session_task.rs b/code/apps/bpane-gateway/src/transport/session_task.rs
+index d972edc..04fa48e 100644
+--- a/code/apps/bpane-gateway/src/transport/session_task.rs
++++ b/code/apps/bpane-gateway/src/transport/session_task.rs
+@@ -11,7 +11,7 @@ use super::bootstrap::{send_initial_frames, InitialFramesContext};
+ use super::egress::{spawn_agent_to_browser_task, EgressTaskContext};
+ use super::ingress::{spawn_browser_to_agent_task, IngressTaskContext};
+ use super::negotiation::{
+-    negotiate_connection, reject_active_connection, ProtocolNegotiationConfig,
++    negotiate_connection, reject_active_connection, ConnectionProtocol, ProtocolNegotiationConfig,
+ };
+ use super::request::ValidatedConnectRequest;
+ use super::tasks::{
+@@ -168,6 +168,10 @@ pub(super) async fn handle_session(context: SessionTaskContext) -> anyhow::Resul
+             connection: connection.clone(),
+             dgram_stats: dgram_stats.clone(),
+             transport_policy: transport_policy.clone(),
++            // A negotiated viewer gets every command checked against its
++            // capabilities, so groups are expanded for it (tile_group.rs).
++            tile_groups: connect_request.tile_groups
++                && matches!(protocol, ConnectionProtocol::Legacy),
+             protocol: protocol.clone(),
+             urgent_stream: connect_request.urgent_stream,
+         },
+diff --git a/code/apps/bpane-gateway/src/transport/tests/request.rs b/code/apps/bpane-gateway/src/transport/tests/request.rs
+index fa0e52d..828e7e2 100644
+--- a/code/apps/bpane-gateway/src/transport/tests/request.rs
++++ b/code/apps/bpane-gateway/src/transport/tests/request.rs
+@@ -107,6 +107,7 @@ async fn validate_request_path_accepts_valid_token() {
+             client_role: BrowserClientRole::Interactive,
+             transport_policy: SessionTransportPolicy::default(),
+             urgent_stream: false,
++            tile_groups: false,
+         })
+     );
+ }
+@@ -137,6 +138,7 @@ async fn validate_request_path_accepts_recorder_client_role() {
+             client_role: BrowserClientRole::Recorder,
+             transport_policy: SessionTransportPolicy::default(),
+             urgent_stream: false,
++            tile_groups: false,
+         })
+     );
+ }
+@@ -172,6 +174,53 @@ async fn validate_request_path_reads_the_urgent_stream_request_exactly() {
+     }
+ }
+ 
++#[tokio::test]
++async fn validate_request_path_reads_the_tile_group_offer_beside_the_urgent_stream() {
++    let validator = AuthValidator::from_hmac_secret(b"transport-request-secret".to_vec());
++    let ticket_manager = SessionConnectTicketManager::new(
++        b"transport-request-secret".to_vec(),
++        Duration::from_secs(300),
++    );
++    let token = validator.generate_token().unwrap();
++    let store = SessionStore::in_memory();
++    let principal = validator.authenticate(&token).await.unwrap();
++    let session = store
++        .create_session(&principal, empty_request(), SessionOwnerMode::Collaborative)
++        .await
++        .unwrap();
++    // As the viewer writes them: either offer alone, both, in either order,
++    // after the recorder role and before the cache-busting nonce.
++    for (suffix, urgent, groups) in [
++        ("&tile_group=zstd", false, true),
++        ("&tile_group=zstd&_=7", false, true),
++        ("&urgent_stream=1&tile_group=zstd&_=7", true, true),
++        ("&tile_group=zstd&urgent_stream=1", true, true),
++        (
++            "&client_role=recorder&urgent_stream=1&tile_group=zstd&_=7",
++            true,
++            true,
++        ),
++        ("&urgent_stream=1", true, false),
++        ("&tile_group=lz4", false, false),
++        ("&tile_group=ZSTD", false, false),
++        ("&tile_group=zstd1", false, false),
++        ("&tile_groups=zstd", false, false),
++        ("&x_tile_group=zstd", false, false),
++        ("", false, false),
++    ] {
++        let path = format!("/session?token={token}&session_id={}{suffix}", session.id);
++        let request = validate_request_path(&path, &validator, &ticket_manager, &store)
++            .await
++            .unwrap();
++        assert_eq!(
++            (request.urgent_stream, request.tile_groups),
++            (urgent, groups),
++            "{suffix}"
++        );
++        assert_eq!(request.session_id, session.id, "{suffix}");
++    }
++}
++
+ #[tokio::test]
+ async fn validate_request_path_accepts_valid_session_ticket() {
+     let validator = AuthValidator::from_hmac_secret(b"transport-request-secret".to_vec());
+@@ -204,6 +253,7 @@ async fn validate_request_path_accepts_valid_session_ticket() {
+             client_role: BrowserClientRole::Interactive,
+             transport_policy: SessionTransportPolicy::default(),
+             urgent_stream: false,
++            tile_groups: false,
+         })
+     );
+ }
+diff --git a/code/apps/bpane-gateway/src/transport/tile_group.rs b/code/apps/bpane-gateway/src/transport/tile_group.rs
+new file mode 100644
+index 0000000..a2bb036
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/transport/tile_group.rs
+@@ -0,0 +1,63 @@
++//! Compressed groups of tile draw commands (`TileMessage::Group`).
++//!
++//! The host may send a batch's draw commands as one zstd frame. A viewer
++//! receives the group as it is only when it offered `tile_group=zstd` on its
++//! connect URL and uses the pre-negotiation (legacy) profile, which applies
++//! no per-command capability filter. Every other viewer gets the commands
++//! expanded, in order and at the group's place, and each of them passes the
++//! usual delivery checks of its protocol. A group that does not expand fails
++//! the viewer closed, as any other malformed dependent tile command does.
++
++use bpane_protocol::channel::ChannelId;
++use bpane_protocol::frame::{unpack_tile_group, Frame, FrameError};
++use bpane_protocol::TileMessage;
++
++const TILE_GROUP: u8 = 0x0F;
++
++/// Whether the connect request's query offers zstd tile groups.
++pub(super) fn offers_tile_groups(path: &str) -> bool {
++    path.split('?')
++        .nth(1)
++        .is_some_and(|query| query.split('&').any(|param| param == "tile_group=zstd"))
++}
++
++pub(super) fn is_tile_group(frame: &Frame) -> bool {
++    frame.channel == ChannelId::Tiles && frame.payload.first() == Some(&TILE_GROUP)
++}
++
++/// The commands of a group as the frames they stand for.
++pub(super) fn expand_tile_group(frame: &Frame) -> Result<Vec<Frame>, FrameError> {
++    let TileMessage::Group {
++        count,
++        raw_len,
++        data,
++        ..
++    } = TileMessage::decode(&frame.payload)?
++    else {
++        return Err(FrameError::InvalidFieldValue {
++            field: "tile_group",
++            value: 0,
++        });
++    };
++    // The header bounds raw_len (16 MiB at most); decompression stops there.
++    let raw = zstd::bulk::decompress(&data, raw_len as usize).map_err(|_| {
++        FrameError::InvalidFieldValue {
++            field: "tile_group_data",
++            value: u64::from(raw_len),
++        }
++    })?;
++    if raw.len() != raw_len as usize {
++        return Err(FrameError::InvalidFieldValue {
++            field: "tile_group_raw_len",
++            value: raw.len() as u64,
++        });
++    }
++    Ok(unpack_tile_group(&raw, count)?
++        .into_iter()
++        .map(|payload| Frame::new(ChannelId::Tiles, payload.to_vec()))
++        .collect())
++}
++
++#[cfg(test)]
++#[path = "tile_group_tests.rs"]
++mod tests;
+diff --git a/code/apps/bpane-gateway/src/transport/tile_group_tests.rs b/code/apps/bpane-gateway/src/transport/tile_group_tests.rs
+new file mode 100644
+index 0000000..9a7dedc
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/transport/tile_group_tests.rs
+@@ -0,0 +1,90 @@
++use bpane_protocol::channel::ChannelId;
++use bpane_protocol::frame::{pack_tile_group, Frame, TILE_GROUP_ZSTD};
++use bpane_protocol::TileMessage;
++
++use super::{expand_tile_group, is_tile_group, offers_tile_groups};
++
++fn members() -> Vec<Frame> {
++    vec![
++        TileMessage::Fill {
++            col: 0,
++            row: 0,
++            rgba: 0xff00_00ff,
++        }
++        .to_frame(),
++        TileMessage::Qoi {
++            col: 1,
++            row: 0,
++            hash: 9,
++            data: vec![7; 300],
++        }
++        .to_frame(),
++        TileMessage::CacheHit {
++            col: 2,
++            row: 0,
++            hash: 9,
++        }
++        .to_frame(),
++    ]
++}
++
++pub(crate) fn group_of(frames: &[Frame]) -> Frame {
++    let raw = pack_tile_group(frames.iter().map(|frame| &frame.payload[..]));
++    TileMessage::Group {
++        codec: TILE_GROUP_ZSTD,
++        count: frames.len() as u16,
++        raw_len: raw.len() as u32,
++        data: zstd::bulk::compress(&raw, 1).unwrap(),
++    }
++    .to_frame()
++}
++
++#[test]
++fn the_offer_is_one_exact_query_parameter() {
++    assert!(offers_tile_groups("/session?token=a&tile_group=zstd&_=1"));
++    assert!(offers_tile_groups("/session?tile_group=zstd"));
++    assert!(!offers_tile_groups("/session?token=a&tile_group=lz4"));
++    assert!(!offers_tile_groups("/session?token=a&x_tile_group=zstd"));
++    assert!(!offers_tile_groups("/session/tile_group=zstd"));
++}
++
++#[test]
++fn a_group_expands_to_its_frames_in_order() {
++    let members = members();
++    let group = group_of(&members);
++    assert!(is_tile_group(&group));
++    assert!(!members.iter().any(is_tile_group));
++    assert_eq!(expand_tile_group(&group).unwrap(), members);
++}
++
++#[test]
++fn a_group_that_does_not_expand_is_an_error() {
++    let members = members();
++    let raw = pack_tile_group(members.iter().map(|frame| &frame.payload[..]));
++    let group = |count: u16, raw_len: u32, data: Vec<u8>| {
++        TileMessage::Group {
++            codec: TILE_GROUP_ZSTD,
++            count,
++            raw_len,
++            data,
++        }
++        .to_frame()
++    };
++    let packed = zstd::bulk::compress(&raw, 1).unwrap();
++    // Declared shorter or longer than the data, a wrong count, not zstd.
++    assert!(expand_tile_group(&group(3, raw.len() as u32 - 1, packed.clone())).is_err());
++    assert!(expand_tile_group(&group(3, raw.len() as u32 + 1, packed.clone())).is_err());
++    assert!(expand_tile_group(&group(2, raw.len() as u32, packed.clone())).is_err());
++    assert!(expand_tile_group(&group(3, raw.len() as u32, vec![1, 2, 3])).is_err());
++    // A group inside a group.
++    let nested = group_of(&members);
++    let inner = pack_tile_group([&nested.payload[..]]);
++    let outer = group(
++        1,
++        inner.len() as u32,
++        zstd::bulk::compress(&inner, 1).unwrap(),
++    );
++    assert!(expand_tile_group(&outer).is_err());
++    // Not a group at all.
++    assert!(expand_tile_group(&Frame::new(ChannelId::Tiles, vec![0x06, 1, 0, 0, 0])).is_err());
++}
+diff --git a/code/apps/bpane-host/src/config/mod.rs b/code/apps/bpane-host/src/config/mod.rs
+index d0e4f5e..c43f18a 100644
+--- a/code/apps/bpane-host/src/config/mod.rs
++++ b/code/apps/bpane-host/src/config/mod.rs
+@@ -49,6 +49,27 @@ impl H264Mode {
+ 
+ // ── Tile codec / size helpers ───────────────────────────────────────
+ 
++/// `BPANE_TILE_GROUP`: `zstd` sends each batch's draw commands in compressed
++/// groups (see `tiles::group`); unset, empty or `off` sends them one by one.
++/// Anything else is ignored with a warning: off is always correct.
++pub fn tile_group_from_env() -> bool {
++    tile_group_from(std::env::var("BPANE_TILE_GROUP").ok().as_deref())
++}
++
++pub(crate) fn tile_group_from(raw: Option<&str>) -> bool {
++    match raw.map(str::trim) {
++        None | Some("" | "off") => false,
++        Some("zstd") => {
++            info!("BPANE_TILE_GROUP=zstd: tile draw commands are sent in compressed groups");
++            true
++        }
++        Some(other) => {
++            warn!(value = %other, "invalid BPANE_TILE_GROUP, using `off`");
++            false
++        }
++    }
++}
++
+ pub fn tile_codec_from_env() -> TileCodec {
+     match std::env::var("BPANE_TILE_CODEC") {
+         Ok(raw) => {
+@@ -174,6 +195,7 @@ pub struct TileCaptureConfig {
+     pub h264_mode: H264Mode,
+     pub tile_size: u16,
+     pub tile_codec: TileCodec,
++    pub tile_group: bool,
+     pub chromium_wheel_step_px: u16,
+     pub scroll_copy_quantum_px: u16,
+     pub base_frame_interval: Duration,
+@@ -203,6 +225,7 @@ impl TileCaptureConfig {
+             h264_mode,
+             tile_size: tile_size_from_env(),
+             tile_codec: tile_codec_from_env(),
++            tile_group: tile_group_from_env(),
+             chromium_wheel_step_px,
+             scroll_copy_quantum_px,
+             // Damage-driven capture sleeps while idle. Interactive repaints
+diff --git a/code/apps/bpane-host/src/config/tests.rs b/code/apps/bpane-host/src/config/tests.rs
+index 8fe66e4..cfa36f8 100644
+--- a/code/apps/bpane-host/src/config/tests.rs
++++ b/code/apps/bpane-host/src/config/tests.rs
+@@ -322,3 +322,14 @@ fn preflight_checks_does_not_panic() {
+     // Just verify it doesn't crash — it only logs warnings.
+     preflight_checks();
+ }
++
++#[test]
++fn tile_group_is_off_unless_exactly_zstd() {
++    assert!(!tile_group_from(None));
++    assert!(!tile_group_from(Some("")));
++    assert!(!tile_group_from(Some("off")));
++    assert!(tile_group_from(Some("zstd")));
++    assert!(tile_group_from(Some(" zstd ")));
++    assert!(!tile_group_from(Some("ZSTD1")));
++    assert!(!tile_group_from(Some("lz4")));
++}
+diff --git a/code/apps/bpane-host/src/gpu_tail.rs b/code/apps/bpane-host/src/gpu_tail.rs
+index f7d259b..1a8ae12 100644
+--- a/code/apps/bpane-host/src/gpu_tail.rs
++++ b/code/apps/bpane-host/src/gpu_tail.rs
+@@ -41,8 +41,13 @@ pub fn start(
+             "unexpected GPU worker UID"
+         );
+         let (output, input) = stream.into_split();
++        // With BPANE_TILE_GROUP=zstd a batch is held until its BatchEnd and
++        // leaves with its draw commands in compressed groups (tiles::group).
++        let grouper = crate::config::tile_group_from_env()
++            .then(crate::tiles::group::TileGrouper::new)
++            .flatten();
+         tokio::select! {
+-            result = receive(output, tiles) => result,
++            result = receive(output, tiles, grouper) => result,
+             result = route(from_gateway, tx, input, video_hints, width, height) => result,
+         }
+     });
+@@ -52,9 +57,11 @@ pub fn start(
+ async fn receive(
+     mut output: tokio::net::unix::OwnedReadHalf,
+     tiles: mpsc::Sender<Frame>,
++    mut grouper: Option<crate::tiles::group::TileGrouper>,
+ ) -> anyhow::Result<()> {
+     let mut state = crate::gpu_output::GpuOutput::default();
+     let mut video_id = 0u32;
++    let mut held: Vec<Frame> = Vec::new();
+     loop {
+         let mut header = [0; 5];
+         output
+@@ -77,15 +84,39 @@ async fn receive(
+         );
+         let mut payload = vec![0; length];
+         tokio::time::timeout(Duration::from_secs(5), output.read_exact(&mut payload)).await??;
+-        state.tile(TileMessage::decode(&payload)?, length)?;
+-        tokio::time::timeout(
+-            Duration::from_secs(5),
+-            tiles.send(Frame::new(ChannelId::Tiles, payload)),
+-        )
+-        .await??;
++        let message = TileMessage::decode(&payload)?;
++        let ends = matches!(message, TileMessage::BatchEnd { .. });
++        state.tile(message, length)?;
++        let frame = Frame::new(ChannelId::Tiles, payload);
++        let Some(mut active) = grouper.take() else {
++            forward(&tiles, frame).await?;
++            continue;
++        };
++        held.push(frame);
++        if !ends {
++            grouper = Some(active);
++            continue;
++        }
++        let batch = std::mem::take(&mut held);
++        // Compression is CPU work of a few milliseconds on the Pi for a full
++        // frame; it must not hold a runtime thread.
++        let (active, batch) = tokio::task::spawn_blocking(move || {
++            let batch = active.group(batch);
++            (active, batch)
++        })
++        .await?;
++        grouper = Some(active);
++        for frame in batch {
++            forward(&tiles, frame).await?;
++        }
+     }
+ }
+ 
++async fn forward(tiles: &mpsc::Sender<Frame>, frame: Frame) -> anyhow::Result<()> {
++    tokio::time::timeout(Duration::from_secs(5), tiles.send(frame)).await??;
++    Ok(())
++}
++
+ fn command(frame: &Frame) -> anyhow::Result<Option<[u8; 16]>> {
+     if frame.channel != ChannelId::Tiles {
+         return Ok(None);
+@@ -187,4 +218,89 @@ mod tests {
+         bad.payload = payload.into();
+         assert!(command(&bad).is_err());
+     }
++
++    /// One worker packet as the worker writes it: begin, grid, tiles, end.
++    fn packet(seq: u32) -> Vec<Frame> {
++        let mut frames = vec![
++            TileMessage::GpuBegin {
++                epoch: 1,
++                frame_seq: seq,
++            }
++            .to_frame(),
++            TileMessage::GridConfig {
++                tile_size: 64,
++                cols: 2,
++                rows: 1,
++                screen_w: 128,
++                screen_h: 64,
++            }
++            .to_frame(),
++        ];
++        for col in 0..2 {
++            frames.push(
++                TileMessage::Qoi {
++                    col,
++                    row: 0,
++                    hash: u64::from(seq) << 8 | u64::from(col),
++                    data: [b"qoif".as_slice(), &[0xc0 | 61; 600]].concat(),
++                }
++                .to_frame(),
++            );
++        }
++        frames.push(TileMessage::BatchEnd { frame_seq: seq }.to_frame());
++        frames
++    }
++
++    async fn forwarded(grouper: Option<crate::tiles::group::TileGrouper>) -> Vec<Frame> {
++        let (worker, host) = tokio::net::UnixStream::pair().unwrap();
++        let (output, _input) = host.into_split();
++        let (tx, mut rx) = mpsc::channel(64);
++        let task = tokio::spawn(receive(output, tx, grouper));
++        let mut worker = worker;
++        for seq in 1..=2 {
++            for frame in packet(seq) {
++                worker.write_all(&frame.encode()).await.unwrap();
++            }
++        }
++        drop(worker);
++        assert!(
++            task.await.unwrap().is_err(),
++            "the loop ends when the worker closes"
++        );
++        let mut frames = Vec::new();
++        while let Ok(frame) = rx.try_recv() {
++            frames.push(frame);
++        }
++        frames
++    }
++
++    #[tokio::test]
++    async fn without_groups_every_worker_frame_is_forwarded_as_it_came() {
++        let expected: Vec<Frame> = (1..=2).flat_map(packet).collect();
++        assert_eq!(forwarded(None).await, expected);
++    }
++
++    #[tokio::test]
++    async fn with_groups_each_packet_leaves_whole_with_its_tiles_grouped() {
++        let grouper = crate::tiles::group::TileGrouper::new();
++        let frames = forwarded(grouper).await;
++        // Begin, grid, one group of both tiles, end; twice.
++        assert_eq!(frames.len(), 8);
++        for (packet, frames) in (1..=2).map(packet).zip(frames.chunks(4)) {
++            assert_eq!(frames[..2], packet[..2]);
++            assert_eq!(frames[3], packet[4]);
++            let TileMessage::Group {
++                count,
++                raw_len,
++                data,
++                ..
++            } = TileMessage::decode(&frames[2].payload).unwrap()
++            else {
++                panic!("the tiles must leave as a group");
++            };
++            let raw = zstd::bulk::decompress(&data, raw_len as usize).unwrap();
++            let members = bpane_protocol::frame::unpack_tile_group(&raw, count).unwrap();
++            assert_eq!(members, [&packet[2].payload[..], &packet[3].payload[..]]);
++        }
++    }
+ }
+diff --git a/code/apps/bpane-host/src/tile_loop/emit.rs b/code/apps/bpane-host/src/tile_loop/emit.rs
+index 30ba3b7..3b3f550 100644
+--- a/code/apps/bpane-host/src/tile_loop/emit.rs
++++ b/code/apps/bpane-host/src/tile_loop/emit.rs
+@@ -14,19 +14,16 @@ fn send_tile_batch(
+     tile_tx: &mpsc::Sender<bpane_protocol::frame::Frame>,
+     mut content_frames: Vec<bpane_protocol::frame::Frame>,
+     static_frames: Vec<bpane_protocol::frame::Frame>,
++    grouper: Option<&mut tiles::group::TileGrouper>,
+ ) -> bool {
+     let batch_end_frame = content_frames.pop();
+-    for frame in content_frames {
+-        if tile_tx.blocking_send(frame).is_err() {
+-            return false;
+-        }
+-    }
+-    for frame in static_frames {
+-        if tile_tx.blocking_send(frame).is_err() {
+-            return false;
+-        }
++    let mut frames = content_frames;
++    frames.extend(static_frames);
++    frames.extend(batch_end_frame);
++    if let Some(grouper) = grouper {
++        frames = grouper.group(frames);
+     }
+-    if let Some(frame) = batch_end_frame {
++    for frame in frames {
+         if tile_tx.blocking_send(frame).is_err() {
+             return false;
+         }
+@@ -367,7 +364,12 @@ impl super::TileCaptureThread {
+ 
+         // Send all tile data (content + static) before BatchEnd so the client
+         // applies the entire frame in a single batch.
+-        send_tile_batch(&self.tile_tx, result.tile_frames, static_frames)
++        send_tile_batch(
++            &self.tile_tx,
++            result.tile_frames,
++            static_frames,
++            self.tile_grouper.as_mut(),
++        )
+     }
+ }
+ 
+@@ -401,7 +403,7 @@ mod tests {
+             Frame::new(ChannelId::Tiles, vec![5]),
+         ];
+ 
+-        assert!(send_tile_batch(&tx, content_frames, static_frames));
++        assert!(send_tile_batch(&tx, content_frames, static_frames, None));
+ 
+         let mut payloads = Vec::new();
+         while let Ok(frame) = rx.try_recv() {
+diff --git a/code/apps/bpane-host/src/tile_loop/mod.rs b/code/apps/bpane-host/src/tile_loop/mod.rs
+index a65c6d5..62342a6 100644
+--- a/code/apps/bpane-host/src/tile_loop/mod.rs
++++ b/code/apps/bpane-host/src/tile_loop/mod.rs
+@@ -54,6 +54,8 @@ pub struct TileCaptureThread {
+     pub(crate) h264_mode: H264Mode,
+     pub(crate) tile_size: u16,
+     pub(crate) tile_codec: tiles::emitter::TileCodec,
++    /// `BPANE_TILE_GROUP=zstd`: draw commands leave in compressed groups.
++    pub(crate) tile_grouper: Option<tiles::group::TileGrouper>,
+     pub(crate) video_classification_enabled: bool,
+     pub(crate) damage_analysis: bool,
+     pub(crate) scroll_copy_quantum_px: u16,
+@@ -178,6 +180,7 @@ impl TileCaptureThread {
+             h264_mode,
+             tile_size,
+             tile_codec,
++            tile_group,
+             scroll_copy_quantum_px,
+             base_frame_interval,
+             scroll_active_frame_interval,
+@@ -231,6 +234,7 @@ impl TileCaptureThread {
+             h264_mode,
+             tile_size,
+             tile_codec,
++            tile_grouper: tile_group.then(tiles::group::TileGrouper::new).flatten(),
+             video_classification_enabled,
+             scroll_copy_quantum_px,
+             damage_analysis,
+diff --git a/code/apps/bpane-host/src/tiles/group.rs b/code/apps/bpane-host/src/tiles/group.rs
+new file mode 100644
+index 0000000..1c3f6a0
+--- /dev/null
++++ b/code/apps/bpane-host/src/tiles/group.rs
+@@ -0,0 +1,101 @@
++//! Opt-in batch compression (`BPANE_TILE_GROUP=zstd`): each run of
++//! consecutive draw commands of a batch (Fill, CacheHit, Qoi, Zstd) becomes
++//! one `TileMessage::Group`, a zstd frame of the commands at level 1.
++//!
++//! Every tile stays exactly what it was: a group stands for its commands at
++//! its own place, and everything that changes how later commands apply
++//! stays outside it. A run is kept as it is when it is small or does not
++//! get smaller. The gateway expands groups for viewers that did not offer
++//! them, so the setting is safe with any viewer.
++//!
++//! What it buys was measured offline (`scripts/tile-codec-lab` in the
++//! bundle): full frames of QOI tiles of real pages lost a sixth
++//! (photographs) to two thirds (code) of their bytes, the GPU worker's QOI
++//! more because its runs stop every sixteen pixels and it has no colour
++//! index. Over `BPANE_TILE_CODEC=zstd` tiles it gains almost nothing.
++
++use bpane_protocol::channel::ChannelId;
++use bpane_protocol::frame::{
++    pack_tile_group, tile_group_member, Frame, MAX_TILE_GROUP_COMMANDS, MAX_TILE_GROUP_RAW_BYTES,
++    TILE_GROUP_ZSTD,
++};
++use bpane_protocol::TileMessage;
++
++/// Runs below this many bytes stay as they are: a group header and a zstd
++/// frame header cost about 20 bytes, and a few small commands gain nothing.
++const MIN_GROUP_RAW_BYTES: usize = 512;
++const LEVEL: i32 = 1;
++
++/// One zstd context, reused for every batch of a capture thread or worker.
++pub struct TileGrouper {
++    compressor: zstd::bulk::Compressor<'static>,
++    pub grouped_bytes: u64,
++    pub group_bytes: u64,
++}
++
++impl TileGrouper {
++    pub fn new() -> Option<Self> {
++        Some(Self {
++            compressor: zstd::bulk::Compressor::new(LEVEL).ok()?,
++            grouped_bytes: 0,
++            group_bytes: 0,
++        })
++    }
++
++    /// The batch with each run of draw commands replaced by a group where
++    /// that is smaller. Order and every other frame are unchanged.
++    pub fn group(&mut self, frames: Vec<Frame>) -> Vec<Frame> {
++        let mut out = Vec::with_capacity(frames.len());
++        let mut run: Vec<Frame> = Vec::new();
++        for frame in frames {
++            if frame.channel == ChannelId::Tiles && tile_group_member(&frame.payload) {
++                run.push(frame);
++                if run.len() == usize::from(MAX_TILE_GROUP_COMMANDS) {
++                    self.flush(&mut run, &mut out);
++                }
++                continue;
++            }
++            self.flush(&mut run, &mut out);
++            out.push(frame);
++        }
++        self.flush(&mut run, &mut out);
++        out
++    }
++
++    fn flush(&mut self, run: &mut Vec<Frame>, out: &mut Vec<Frame>) {
++        let raw_bytes: usize = run.iter().map(|frame| 4 + frame.payload.len()).sum();
++        if run.len() < 2
++            || raw_bytes < MIN_GROUP_RAW_BYTES
++            || raw_bytes > MAX_TILE_GROUP_RAW_BYTES as usize
++        {
++            out.append(run);
++            return;
++        }
++        let raw = pack_tile_group(run.iter().map(|frame| &frame.payload[..]));
++        let group = self
++            .compressor
++            .compress(&raw)
++            .ok()
++            .map(|data| TileMessage::Group {
++                codec: TILE_GROUP_ZSTD,
++                count: run.len() as u16,
++                raw_len: raw.len() as u32,
++                data,
++            });
++        // Five bytes of frame header for each command the group replaces.
++        let replaced = raw_bytes + run.len();
++        match group.map(|group| group.to_frame()) {
++            Some(frame) if frame.payload.len() + 5 < replaced => {
++                self.grouped_bytes += replaced as u64;
++                self.group_bytes += frame.payload.len() as u64 + 5;
++                run.clear();
++                out.push(frame);
++            }
++            _ => out.append(run),
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "group_tests.rs"]
++mod tests;
+diff --git a/code/apps/bpane-host/src/tiles/group_tests.rs b/code/apps/bpane-host/src/tiles/group_tests.rs
+new file mode 100644
+index 0000000..9440079
+--- /dev/null
++++ b/code/apps/bpane-host/src/tiles/group_tests.rs
+@@ -0,0 +1,171 @@
++use bpane_protocol::channel::ChannelId;
++use bpane_protocol::frame::{unpack_tile_group, Frame};
++use bpane_protocol::TileMessage;
++
++use super::super::emitter::TileEmitter;
++use super::super::{TileCoord, TileGrid};
++use super::TileGrouper;
++
++const W: usize = 320;
++const H: usize = 192;
++
++/// A BGRA frame like a page: white background, dark glyph-like strokes with
++/// grey edges, a gradient panel and one flat block.
++fn page() -> Vec<u8> {
++    let mut frame = vec![0xFF; W * H * 4];
++    for y in 0..H {
++        for x in 0..W {
++            let at = (y * W + x) * 4;
++            let pixel: [u8; 4] = if x >= 192 && y >= 64 {
++                [(x * 2) as u8, (y * 3) as u8, (x + y) as u8, 0xFF]
++            } else if x < 64 && y >= 128 {
++                [0x30, 0x60, 0x90, 0xFF]
++            } else if (x / 3 + y / 7) % 5 == 0 && y % 16 < 12 {
++                let edge = if x % 3 == 0 { 0x90 } else { 0x20 };
++                [edge, edge, edge, 0xFF]
++            } else {
++                continue;
++            };
++            frame[at..at + 4].copy_from_slice(&pixel);
++        }
++    }
++    frame
++}
++
++/// The emitter's batch for the whole page, as the capture thread sends it.
++fn batch(frame: &[u8]) -> Vec<Frame> {
++    let grid = TileGrid::new(W as u16, H as u16, 64);
++    let coords: Vec<TileCoord> = (0..grid.rows)
++        .flat_map(|row| (0..grid.cols).map(move |col| TileCoord::new(col, row)))
++        .collect();
++    let mut emitter = TileEmitter::new(grid.cols, grid.rows);
++    emitter
++        .emit_frame(frame, W * 4, &coords, &grid, 0, None, None)
++        .tile_frames
++}
++
++/// What a viewer that unpacks groups applies: the frames in order with each
++/// group replaced by its commands.
++fn expanded(frames: &[Frame]) -> Vec<Frame> {
++    let mut out = Vec::new();
++    for frame in frames {
++        match TileMessage::decode(&frame.payload) {
++            Ok(TileMessage::Group {
++                count,
++                raw_len,
++                data,
++                ..
++            }) => {
++                // The viewer allocates only when the frame states this size.
++                assert_eq!(
++                    zstd::zstd_safe::get_frame_content_size(&data)
++                        .ok()
++                        .flatten(),
++                    Some(u64::from(raw_len))
++                );
++                let raw = zstd::bulk::decompress(&data, raw_len as usize).unwrap();
++                assert_eq!(raw.len(), raw_len as usize);
++                for payload in unpack_tile_group(&raw, count).unwrap() {
++                    out.push(Frame::new(ChannelId::Tiles, payload.to_vec()));
++                }
++            }
++            _ => out.push(frame.clone()),
++        }
++    }
++    out
++}
++
++fn wire_bytes(frames: &[Frame]) -> usize {
++    frames.iter().map(|frame| 5 + frame.payload.len()).sum()
++}
++
++#[test]
++fn a_grouped_batch_stands_for_exactly_the_same_commands_and_pixels() {
++    let frame = page();
++    let original = batch(&frame);
++    let mut grouper = TileGrouper::new().unwrap();
++    let grouped = grouper.group(original.clone());
++    assert_eq!(expanded(&grouped), original);
++    assert!(grouped.len() < original.len());
++    assert!(wire_bytes(&grouped) < wire_bytes(&original));
++    assert_eq!(grouper.grouped_bytes as usize, wire_bytes(&original) - 10);
++    assert_eq!(grouper.group_bytes as usize, wire_bytes(&grouped) - 10);
++    // Every QOI tile inside decodes to the page's pixels at its place.
++    let mut qoi = 0;
++    for command in expanded(&grouped) {
++        if let Ok(TileMessage::Qoi { col, row, data, .. }) = TileMessage::decode(&command.payload) {
++            let (header, rgba) = qoi::decode_to_vec(&data).unwrap();
++            let (w, h) = (header.width as usize, header.height as usize);
++            for y in 0..h {
++                for x in 0..w {
++                    let at = ((usize::from(row) * 64 + y) * W + usize::from(col) * 64 + x) * 4;
++                    let bgra = &frame[at..at + 4];
++                    let got = &rgba[(y * w + x) * 4..(y * w + x) * 4 + 4];
++                    assert_eq!([bgra[2], bgra[1], bgra[0], bgra[3]], got);
++                }
++            }
++            qoi += 1;
++        }
++    }
++    assert!(qoi >= 6, "the page must exercise QOI tiles, got {qoi}");
++}
++
++#[test]
++fn only_runs_of_draw_commands_are_grouped_and_order_is_kept() {
++    let frame = page();
++    let mut original = batch(&frame);
++    let end = original.pop().unwrap();
++    let middle = original.len() / 2;
++    let mode = TileMessage::TileDrawMode {
++        apply_offset: false,
++    }
++    .to_frame();
++    original.insert(middle, mode.clone());
++    original.push(end.clone());
++    let grouped = TileGrouper::new().unwrap().group(original.clone());
++    assert_eq!(expanded(&grouped), original);
++    // Two runs, each a group, around the draw mode; BatchEnd stays last.
++    assert_eq!(grouped.len(), 4);
++    assert_eq!(grouped[1], mode);
++    assert_eq!(grouped[3], end);
++}
++
++#[test]
++fn small_or_incompressible_runs_stay_as_they_are() {
++    let fill = |col| {
++        TileMessage::Fill {
++            col,
++            row: 0,
++            rgba: 1,
++        }
++        .to_frame()
++    };
++    let small = vec![
++        fill(0),
++        fill(1),
++        TileMessage::BatchEnd { frame_seq: 3 }.to_frame(),
++    ];
++    assert_eq!(TileGrouper::new().unwrap().group(small.clone()), small);
++    // Pseudo-random bytes do not compress: the run is sent as it was.
++    let mut state = 0x2545_f491u32;
++    let mut noise = || {
++        state ^= state << 13;
++        state ^= state >> 17;
++        state ^= state << 5;
++        state as u8
++    };
++    let random: Vec<Frame> = (0..4)
++        .map(|col| {
++            TileMessage::Qoi {
++                col,
++                row: 0,
++                hash: u64::from(col) + 1,
++                data: (0..4000).map(|_| noise()).collect(),
++            }
++            .to_frame()
++        })
++        .collect();
++    let mut grouper = TileGrouper::new().unwrap();
++    assert_eq!(grouper.group(random.clone()), random);
++    assert_eq!((grouper.grouped_bytes, grouper.group_bytes), (0, 0));
++}
+diff --git a/code/apps/bpane-host/src/tiles/mod.rs b/code/apps/bpane-host/src/tiles/mod.rs
+index 6fd47ec..55f9cc4 100644
+--- a/code/apps/bpane-host/src/tiles/mod.rs
++++ b/code/apps/bpane-host/src/tiles/mod.rs
+@@ -5,6 +5,7 @@
+ //! hash management. The production tile loop lives in main.rs.
+ 
+ pub mod emitter;
++pub mod group;
+ mod sent_hash_cache;
+ 
+ use std::time::Instant;
+diff --git a/code/shared/bpane-protocol/src/frame.rs b/code/shared/bpane-protocol/src/frame.rs
+index 1ce5290..f301c90 100644
+--- a/code/shared/bpane-protocol/src/frame.rs
++++ b/code/shared/bpane-protocol/src/frame.rs
+@@ -18,9 +18,14 @@ mod io;
+ mod message;
+ mod negotiation;
+ mod tile;
++mod tile_group;
+ mod video;
+ 
+ pub use self::decoder::{FrameDecoder, FrameDecoderError};
++pub use self::tile_group::{
++    pack_tile_group, tile_group_member, unpack_tile_group, MAX_TILE_GROUP_COMMANDS,
++    MAX_TILE_GROUP_RAW_BYTES, TILE_GROUP_ZSTD,
++};
+ pub use self::envelope::{Frame, FRAME_HEADER_SIZE};
+ pub use self::error::FrameError;
+ pub use self::message::Message;
+diff --git a/code/shared/bpane-protocol/src/frame/tests.rs b/code/shared/bpane-protocol/src/frame/tests.rs
+index 7f669be..9558bc0 100644
+--- a/code/shared/bpane-protocol/src/frame/tests.rs
++++ b/code/shared/bpane-protocol/src/frame/tests.rs
+@@ -7,5 +7,6 @@ mod gpu_tile;
+ mod input;
+ mod message_dispatch;
+ mod tile_frame;
++mod tile_group;
+ mod tile_roundtrip;
+ mod video;
+diff --git a/code/shared/bpane-protocol/src/frame/tests/tile_group.rs b/code/shared/bpane-protocol/src/frame/tests/tile_group.rs
+new file mode 100644
+index 0000000..32ab70f
+--- /dev/null
++++ b/code/shared/bpane-protocol/src/frame/tests/tile_group.rs
+@@ -0,0 +1,165 @@
++use alloc::vec;
++use alloc::vec::Vec;
++
++use crate::TileMessage;
++
++use super::super::{
++    pack_tile_group, tile_group_member, unpack_tile_group, FrameError, MAX_TILE_GROUP_COMMANDS,
++    MAX_TILE_GROUP_RAW_BYTES, TILE_GROUP_ZSTD,
++};
++
++fn members() -> Vec<Vec<u8>> {
++    vec![
++        TileMessage::Fill {
++            col: 1,
++            row: 2,
++            rgba: 0xff10_2030,
++        }
++        .encode(),
++        TileMessage::CacheHit {
++            col: 3,
++            row: 4,
++            hash: 0x1234_5678_9abc_def0,
++        }
++        .encode(),
++        TileMessage::Qoi {
++            col: 5,
++            row: 6,
++            hash: 7,
++            data: vec![0x71, 0x6f, 0x69, 0x66],
++        }
++        .encode(),
++        TileMessage::Zstd {
++            col: 7,
++            row: 8,
++            hash: 0,
++            data: vec![0x28, 0xb5],
++        }
++        .encode(),
++    ]
++}
++
++#[test]
++fn group_header_round_trips() {
++    let group = TileMessage::Group {
++        codec: TILE_GROUP_ZSTD,
++        count: 4,
++        raw_len: 120,
++        data: vec![1, 2, 3],
++    };
++    let bytes = group.encode();
++    assert_eq!(&bytes[..12], &[0x0F, 1, 4, 0, 120, 0, 0, 0, 3, 0, 0, 0]);
++    assert_eq!(TileMessage::decode(&bytes).unwrap(), group);
++}
++
++#[test]
++fn group_header_rejects_values_outside_its_bounds() {
++    let header = |codec: u8, count: u16, raw_len: u32, data: Vec<u8>| {
++        TileMessage::decode(
++            &TileMessage::Group {
++                codec,
++                count,
++                raw_len,
++                data,
++            }
++            .encode(),
++        )
++    };
++    assert!(header(2, 1, 100, vec![1]).is_err());
++    assert!(header(TILE_GROUP_ZSTD, 0, 100, vec![1]).is_err());
++    assert!(header(
++        TILE_GROUP_ZSTD,
++        MAX_TILE_GROUP_COMMANDS + 1,
++        1 << 20,
++        vec![1]
++    )
++    .is_err());
++    assert!(header(TILE_GROUP_ZSTD, 2, 9, vec![1]).is_err());
++    assert!(header(TILE_GROUP_ZSTD, 1, MAX_TILE_GROUP_RAW_BYTES + 1, vec![1]).is_err());
++    assert!(header(TILE_GROUP_ZSTD, 1, 100, vec![]).is_err());
++    assert!(header(TILE_GROUP_ZSTD, 1, 100, vec![1]).is_ok());
++    // Truncated before the data it declares.
++    let mut short = TileMessage::Group {
++        codec: TILE_GROUP_ZSTD,
++        count: 1,
++        raw_len: 100,
++        data: vec![1, 2, 3],
++    }
++    .encode();
++    short.pop();
++    assert!(TileMessage::decode(&short).is_err());
++}
++
++#[test]
++fn packed_members_unpack_to_the_same_payloads_in_order() {
++    let members = members();
++    let raw = pack_tile_group(members.iter().map(Vec::as_slice));
++    let unpacked = unpack_tile_group(&raw, members.len() as u16).unwrap();
++    assert_eq!(unpacked.len(), members.len());
++    for (payload, member) in unpacked.iter().zip(&members) {
++        assert_eq!(*payload, member.as_slice());
++    }
++}
++
++#[test]
++fn only_draw_commands_are_members() {
++    assert!(members().iter().all(|member| tile_group_member(member)));
++    for outside in [
++        TileMessage::BatchEnd { frame_seq: 1 }.encode(),
++        TileMessage::GridOffset {
++            offset_x: 0,
++            offset_y: 3,
++        }
++        .encode(),
++        TileMessage::TileDrawMode {
++            apply_offset: false,
++        }
++        .encode(),
++        TileMessage::ScrollCopy {
++            dx: 0,
++            dy: 5,
++            region_top: 0,
++            region_bottom: 100,
++            region_right: 100,
++        }
++        .encode(),
++        TileMessage::VideoRegion {
++            x: 0,
++            y: 0,
++            w: 0,
++            h: 0,
++        }
++        .encode(),
++        TileMessage::Group {
++            codec: TILE_GROUP_ZSTD,
++            count: 1,
++            raw_len: 100,
++            data: vec![1],
++        }
++        .encode(),
++    ] {
++        assert!(!tile_group_member(&outside));
++        let raw = pack_tile_group([members()[0].as_slice(), outside.as_slice()]);
++        assert!(unpack_tile_group(&raw, 2).is_err());
++    }
++}
++
++#[test]
++fn unpack_rejects_wrong_counts_truncation_and_leftovers() {
++    let members = members();
++    let raw = pack_tile_group(members.iter().map(Vec::as_slice));
++    assert!(unpack_tile_group(&raw, 3).is_err());
++    assert!(unpack_tile_group(&raw, 5).is_err());
++    assert!(unpack_tile_group(&raw[..raw.len() - 1], 4).is_err());
++    assert!(unpack_tile_group(&raw[..2], 1).is_err());
++    let mut longer = raw.clone();
++    longer.push(0);
++    assert!(matches!(
++        unpack_tile_group(&longer, 4),
++        Err(FrameError::TrailingData(1))
++    ));
++    // An empty member and a member that does not decode.
++    assert!(unpack_tile_group(&[0, 0, 0, 0], 1).is_err());
++    assert!(unpack_tile_group(&pack_tile_group([&[0x04, 1, 0][..]]), 1).is_err());
++    assert!(unpack_tile_group(&[], 1).is_err());
++}
+diff --git a/code/shared/bpane-protocol/src/frame/tile.rs b/code/shared/bpane-protocol/src/frame/tile.rs
+index 7c0851a..8554943 100644
+--- a/code/shared/bpane-protocol/src/frame/tile.rs
++++ b/code/shared/bpane-protocol/src/frame/tile.rs
+@@ -20,6 +20,7 @@ const TILE_DRAW_MODE: u8 = 0x0B;
+ const ZSTD: u8 = 0x0C;
+ const GPU_BEGIN: u8 = 0x0D;
+ const GPU_ACK: u8 = 0x0E;
++const GROUP: u8 = 0x0F;
+ 
+ impl TileMessage {
+     /// Encode a tile command payload.
+@@ -103,6 +104,18 @@ impl TileMessage {
+                 w.write_u64(*hash);
+                 w.write_vec_u32(data);
+             }
++            Self::Group {
++                codec,
++                count,
++                raw_len,
++                data,
++            } => {
++                w.write_u8(GROUP);
++                w.write_u8(*codec);
++                w.write_u16(*count);
++                w.write_u32(*raw_len);
++                w.write_vec_u32(data);
++            }
+             Self::VideoRegion {
+                 x,
+                 y,
+diff --git a/code/shared/bpane-protocol/src/frame/tile/decode.rs b/code/shared/bpane-protocol/src/frame/tile/decode.rs
+index 080a5c7..b333e74 100644
+--- a/code/shared/bpane-protocol/src/frame/tile/decode.rs
++++ b/code/shared/bpane-protocol/src/frame/tile/decode.rs
+@@ -1,10 +1,38 @@
+ use crate::{channel::ChannelId, types::TileMessage};
+ 
+ use super::{
+-    BATCH_END, CACHE_HIT, CACHE_MISS, FILL, GPU_ACK, GPU_BEGIN, GRID_CONFIG, GRID_OFFSET, QOI,
+-    SCROLL_COPY, SCROLL_STATS, TILE_DRAW_MODE, VIDEO_REGION, ZSTD,
++    BATCH_END, CACHE_HIT, CACHE_MISS, FILL, GPU_ACK, GPU_BEGIN, GRID_CONFIG, GRID_OFFSET, GROUP,
++    QOI, SCROLL_COPY, SCROLL_STATS, TILE_DRAW_MODE, VIDEO_REGION, ZSTD,
+ };
+-use crate::frame::{io::Reader, FrameError};
++use crate::frame::{
++    io::Reader, FrameError, MAX_TILE_GROUP_COMMANDS, MAX_TILE_GROUP_RAW_BYTES, TILE_GROUP_ZSTD,
++};
++
++/// A group's header fields within their bounds. The commands inside are
++/// checked when it is unpacked.
++fn decode_group(r: &mut Reader<'_>) -> Result<TileMessage, FrameError> {
++    let codec = r.read_u8()?;
++    let count = r.read_u16()?;
++    let raw_len = r.read_u32()?;
++    let data = r.read_vec_u32()?;
++    let invalid = |field, value| Err(FrameError::InvalidFieldValue { field, value });
++    if codec != TILE_GROUP_ZSTD {
++        return invalid("tile_group_codec", u64::from(codec));
++    }
++    if count == 0 || count > MAX_TILE_GROUP_COMMANDS {
++        return invalid("tile_group_count", u64::from(count));
++    }
++    // Every command takes its four-byte length and at least a tag.
++    if raw_len < 5 * u32::from(count) || raw_len > MAX_TILE_GROUP_RAW_BYTES || data.is_empty() {
++        return invalid("tile_group_raw_len", u64::from(raw_len));
++    }
++    Ok(TileMessage::Group {
++        codec,
++        count,
++        raw_len,
++        data,
++    })
++}
+ 
+ pub(super) fn decode(buf: &[u8]) -> Result<TileMessage, FrameError> {
+     let mut r = Reader::new(buf);
+@@ -72,6 +100,7 @@ pub(super) fn decode(buf: &[u8]) -> Result<TileMessage, FrameError> {
+             hash: r.read_u64()?,
+             data: r.read_vec_u32()?,
+         }),
++        GROUP => decode_group(&mut r),
+         VIDEO_REGION => Ok(TileMessage::VideoRegion {
+             x: r.read_u16()?,
+             y: r.read_u16()?,
+diff --git a/code/shared/bpane-protocol/src/frame/tile_group.rs b/code/shared/bpane-protocol/src/frame/tile_group.rs
+new file mode 100644
+index 0000000..7020f4b
+--- /dev/null
++++ b/code/shared/bpane-protocol/src/frame/tile_group.rs
+@@ -0,0 +1,88 @@
++//! The commands inside a [`TileMessage::Group`].
++//!
++//! A group's `data` decompresses to `raw_len` bytes: `count` tile command
++//! payloads, each as a little-endian `u32` length and the payload, nothing
++//! before, between or after them. Only draw commands travel in a group
++//! (Fill, CacheHit, Qoi, Zstd), so everything that changes how later
++//! commands apply (grid, offsets, draw mode, scroll copies, video regions,
++//! batch boundaries) stays outside, in its place. A receiver applies the
++//! commands in order exactly as if they had arrived one by one where the
++//! group arrived. Compression is the caller's: this crate is `no_std`.
++
++use alloc::vec::Vec;
++
++use super::FrameError;
++use crate::TileMessage;
++
++/// Codec of a group whose `data` is one zstd frame.
++pub const TILE_GROUP_ZSTD: u8 = 1;
++/// Most bytes a group may decompress to: the protocol's payload bound.
++pub const MAX_TILE_GROUP_RAW_BYTES: u32 = 16 * 1024 * 1024;
++/// Most commands in a group: eight times the largest batch the GPU tail
++/// writes (510 tiles at 1920x1080) and room for the CPU host's static grid.
++pub const MAX_TILE_GROUP_COMMANDS: u16 = 4096;
++
++const CACHE_HIT: u8 = 0x02;
++const FILL: u8 = 0x03;
++const QOI: u8 = 0x04;
++const ZSTD: u8 = 0x0C;
++
++/// Whether a tile command payload may travel inside a group.
++pub fn tile_group_member(payload: &[u8]) -> bool {
++    matches!(payload.first(), Some(&(CACHE_HIT | FILL | QOI | ZSTD)))
++}
++
++/// The bytes a group's data decompresses to, for these payloads in order.
++/// The caller passes only [`tile_group_member`] payloads.
++pub fn pack_tile_group<'a>(payloads: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
++    let mut raw = Vec::new();
++    for payload in payloads {
++        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
++        raw.extend_from_slice(payload);
++    }
++    raw
++}
++
++/// The command payloads of a group's decompressed bytes, in order. Rejects
++/// a count other than `count`, bytes left over, an empty or truncated
++/// command, a command that may not be grouped (a group inside a group among
++/// them) and a member that does not decode.
++pub fn unpack_tile_group(raw: &[u8], count: u16) -> Result<Vec<&[u8]>, FrameError> {
++    let mut payloads = Vec::with_capacity(usize::from(count));
++    let mut rest = raw;
++    while !rest.is_empty() {
++        if payloads.len() == usize::from(count) {
++            return Err(FrameError::TrailingData(rest.len()));
++        }
++        let (length, tail) = rest
++            .split_first_chunk::<4>()
++            .ok_or(FrameError::BufferTooShort {
++                expected: 4,
++                available: rest.len(),
++            })?;
++        let length = u32::from_le_bytes(*length) as usize;
++        if tail.len() < length {
++            return Err(FrameError::BufferTooShort {
++                expected: length,
++                available: tail.len(),
++            });
++        }
++        let (payload, tail) = tail.split_at(length);
++        if !tile_group_member(payload) {
++            return Err(FrameError::InvalidFieldValue {
++                field: "tile_group_member",
++                value: payload.first().copied().map_or(u64::MAX, u64::from),
++            });
++        }
++        TileMessage::decode(payload)?;
++        payloads.push(payload);
++        rest = tail;
++    }
++    if payloads.len() != usize::from(count) {
++        return Err(FrameError::InvalidFieldValue {
++            field: "tile_group_count",
++            value: payloads.len() as u64,
++        });
++    }
++    Ok(payloads)
++}
+diff --git a/code/shared/bpane-protocol/src/types.rs b/code/shared/bpane-protocol/src/types.rs
+index d859f3c..bad51c3 100644
+--- a/code/shared/bpane-protocol/src/types.rs
++++ b/code/shared/bpane-protocol/src/types.rs
+@@ -511,6 +511,20 @@ pub enum TileMessage {
+         hash: u64,
+         data: Vec<u8>,
+     },
++    /// Consecutive draw commands of one batch (Fill, CacheHit, Qoi, Zstd) in
++    /// one compressed frame. It stands for exactly those commands at its own
++    /// place in the stream: see [`crate::frame::pack_tile_group`]. Only sent to
++    /// a viewer that offered `tile_group=zstd` when it connected; the gateway
++    /// expands it for every other viewer.
++    Group {
++        /// [`crate::frame::TILE_GROUP_ZSTD`]: `data` is one zstd frame.
++        codec: u8,
++        /// Commands inside, at least one.
++        count: u16,
++        /// Bytes `data` decompresses to.
++        raw_len: u32,
++        data: Vec<u8>,
++    },
+     /// Defines the bounding box where H.264 video data is composited.
+     /// The actual H.264 NALs continue on the VIDEO channel with VideoTileInfo
+     /// matching this region. Sent when the video region changes.
+diff --git a/code/web/bpane-client/js/__tests__/session-transport-runtime.test.ts b/code/web/bpane-client/js/__tests__/session-transport-runtime.test.ts
+index ede8e3f..68d70d3 100644
+--- a/code/web/bpane-client/js/__tests__/session-transport-runtime.test.ts
++++ b/code/web/bpane-client/js/__tests__/session-transport-runtime.test.ts
+@@ -149,7 +149,7 @@ describe('SessionTransportRuntime', () => {
+ 
+     expect(createTransport).toHaveBeenCalledOnce();
+     const [url, options] = createTransport.mock.calls[0];
+-    expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&_=\d+\.\w+$/);
++    expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&tile_group=zstd&_=\d+\.\w+$/);
+     expect(options).toEqual({});
+     expect(onConnect).toHaveBeenCalledOnce();
+   });
+@@ -174,7 +174,7 @@ describe('SessionTransportRuntime', () => {
+ 
+     expect(createTransport).toHaveBeenCalledOnce();
+     const [url] = createTransport.mock.calls[0];
+-    expect(url).toMatch(/^https:\/\/localhost:4433\?session_ticket=session-ticket&_=\d+\.\w+$/);
++    expect(url).toMatch(/^https:\/\/localhost:4433\?session_ticket=session-ticket&tile_group=zstd&_=\d+\.\w+$/);
+   });
+ 
+   it('adds the recorder client role to the transport URL when requested', async () => {
+@@ -197,7 +197,7 @@ describe('SessionTransportRuntime', () => {
+ 
+     const [url] = createTransport.mock.calls[0];
+     expect(url).toMatch(
+-      /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&_=\d+\.\w+$/,
++      /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&tile_group=zstd&_=\d+\.\w+$/,
+     );
+   });
+ 
+@@ -222,7 +222,7 @@ describe('SessionTransportRuntime', () => {
+ 
+     const [url] = createTransport.mock.calls[0];
+     expect(url).toMatch(
+-      /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&urgent_stream=1&_=\d+\.\w+$/,
++      /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&urgent_stream=1&tile_group=zstd&_=\d+\.\w+$/,
+     );
+     const urgent = new MockReadableStream<Uint8Array>() as unknown as ReadableStream<Uint8Array>;
+     transport.incomingUnidirectionalStreams.pushValue(urgent);
+@@ -231,6 +231,8 @@ describe('SessionTransportRuntime', () => {
+     const plain = createRuntime({ createTransport, pingIntervalMs: 1000 });
+     await plain.runtime.connect({ gatewayUrl: 'https://localhost:4433', token: 'test-token' });
+     expect(createTransport.mock.calls[1][0]).not.toContain('urgent_stream');
++    // Tile groups are offered with or without the urgent stream.
++    expect(createTransport.mock.calls[1][0]).toMatch(/&tile_group=zstd&_=\d+\.\w+$/);
+     runtime.disconnect();
+     plain.runtime.disconnect();
+   });
+diff --git a/code/web/bpane-client/js/__tests__/session.test.ts b/code/web/bpane-client/js/__tests__/session.test.ts
+index 61e2258..7bd26b7 100644
+--- a/code/web/bpane-client/js/__tests__/session.test.ts
++++ b/code/web/bpane-client/js/__tests__/session.test.ts
+@@ -506,7 +506,7 @@ describe('BpaneSession', () => {
+       expect(globalThis.WebTransport).toHaveBeenCalledOnce();
+       const [url, opts] = (globalThis.WebTransport as ReturnType<typeof vi.fn>).mock.calls[0];
+       // URL includes token and a unique nonce to prevent QUIC connection pooling
+-      expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&urgent_stream=1&_=\d+\.\w+$/);
++      expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&urgent_stream=1&tile_group=zstd&_=\d+\.\w+$/);
+       expect(opts).toEqual({});
+     });
+ 
+@@ -515,7 +515,7 @@ describe('BpaneSession', () => {
+       expect(globalThis.WebTransport).toHaveBeenCalledOnce();
+       const [url] = (globalThis.WebTransport as ReturnType<typeof vi.fn>).mock.calls[0];
+       expect(url).toMatch(
+-        /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&urgent_stream=1&_=\d+\.\w+$/,
++        /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&urgent_stream=1&tile_group=zstd&_=\d+\.\w+$/,
+       );
+     });
+ 
+diff --git a/code/web/bpane-client/js/__tests__/tile-group.test.ts b/code/web/bpane-client/js/__tests__/tile-group.test.ts
+new file mode 100644
+index 0000000..50712d7
+--- /dev/null
++++ b/code/web/bpane-client/js/__tests__/tile-group.test.ts
+@@ -0,0 +1,239 @@
++import { constants, zstdCompressSync } from 'node:zlib';
++
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++import { decodeQoi } from '../qoi.js';
++import { QoiTileRenderer } from '../render/qoi-tile-renderer.js';
++import { parseTileMessage } from '../render/tile-message-parser.js';
++import {
++  TILE_GROUP_OFFER,
++  UNDRAWABLE_TILE_COMMAND,
++  expandTileGroup,
++  isTileGroup,
++} from '../render/tile-group.js';
++import { SessionFrameRouterRuntime } from '../session-frame-router-runtime.js';
++import { CH_TILES, TileCompositor } from '../tile-compositor.js';
++import { installCanvasGetContextMock } from './canvas-test-helpers.js';
++
++const hex = (text: string): Uint8Array => Uint8Array.from(text.match(/../g)!.map((pair) => parseInt(pair, 16)));
++
++// Made by the Rust side (qoi 0.4.1 and zstd 0.13.3 at level 1, the host's
++// crates): a Fill, a QOI tile of an 8x8 gradient and a CacheHit, grouped.
++const RUST_GROUP = hex(
++  '0f01030046010000e400000028b52ffd604600d50600469333278027493a2731028acea08a82a7291f69a821ccb1a1e468d001a7'
++  + '02386150da7144f672ffdb260332002400240047732b6ef42e6a53eb529a7476d00485b60a6d0f08122868890102082c18387058'
++  + 'c0a02d91d012051e2c1c1ab42d425b000193a24bcd54dda0bc20fca0dbc826549768a2b950b7c98fc18bb98db1cbd434746726d3'
++  + '0378ef2667dbd5c7d1c5cdc675b2bc184eecaed987d566b4617361bda8dc28dcea3eca6e550643db004433278997bc29ed226b23'
++  + '69cbf9c84e302fe2847741dbc0ba40fac0d9b097cbe90202002bcb182d199802',
++);
++const RUST_FILL = hex('0300000000996633ff');
++const RUST_HIT = hex('02020000008877665544332211');
++
++function pack(members: Uint8Array[]): Uint8Array {
++  const raw = new Uint8Array(members.reduce((sum, member) => sum + 4 + member.length, 0));
++  const view = new DataView(raw.buffer);
++  let at = 0;
++  for (const member of members) {
++    view.setUint32(at, member.length, true);
++    raw.set(member, at + 4);
++    at += 4 + member.length;
++  }
++  return raw;
++}
++
++function group(members: Uint8Array[], overrides: { count?: number; rawLength?: number; codec?: number } = {}): Uint8Array {
++  const raw = pack(members);
++  const data = zstdCompressSync(raw, { params: { [constants.ZSTD_c_compressionLevel]: 1 } });
++  const payload = new Uint8Array(12 + data.length);
++  const view = new DataView(payload.buffer);
++  payload[0] = 0x0F;
++  payload[1] = overrides.codec ?? 1;
++  view.setUint16(2, overrides.count ?? members.length, true);
++  view.setUint32(4, overrides.rawLength ?? raw.length, true);
++  view.setUint32(8, data.length, true);
++  payload.set(data, 12);
++  return payload;
++}
++
++function fill(col: number): Uint8Array {
++  const payload = new Uint8Array(9);
++  payload[0] = 0x03;
++  payload[1] = col;
++  new DataView(payload.buffer).setUint32(5, 0xff00ff00, true);
++  return payload;
++}
++
++describe('tile groups', () => {
++  it('is offered by name on the connect URL', () => {
++    expect(TILE_GROUP_OFFER).toBe('tile_group=zstd');
++  });
++
++  it('expands a group made by the Rust host to its commands and exact QOI pixels', () => {
++    expect(isTileGroup(RUST_GROUP)).toBe(true);
++    const members = expandTileGroup(RUST_GROUP);
++    expect(members).toHaveLength(3);
++    expect(members[0]).toEqual(RUST_FILL);
++    expect(members[2]).toEqual(RUST_HIT);
++    const tile = parseTileMessage(members[1]);
++    expect(tile).toMatchObject({ type: 'qoi', col: 1, row: 0, hash: 0x1122334455667788n });
++    const decoded = decodeQoi((tile as { data: Uint8Array }).data)!;
++    expect([decoded.width, decoded.height]).toEqual([8, 8]);
++    for (let y = 0; y < 8; y++) {
++      for (let x = 0; x < 8; x++) {
++        const at = (y * 8 + x) * 4;
++        expect(Array.from(decoded.pixels.subarray(at, at + 4))).toEqual([x * 30, y * 30, (x ^ y) * 20, 255]);
++      }
++    }
++  });
++
++  it('round-trips commands compressed here', () => {
++    const members = [fill(0), RUST_HIT, fill(1)];
++    expect(expandTileGroup(group(members))).toEqual(members);
++  });
++
++  it('turns every malformed group into one undrawable command', () => {
++    const members = [fill(0), fill(1)];
++    const bad = [
++      group(members, { codec: 2 }),
++      group(members, { count: 1 }),
++      group(members, { count: 3 }),
++      group(members, { count: 0 }),
++      group(members, { rawLength: pack(members).length + 1 }),
++      group(members, { rawLength: pack(members).length - 1 }),
++      group([fill(0), new Uint8Array([0x06, 1, 0, 0, 0])]),
++      group([fill(0), group(members)]),
++      group([fill(0), new Uint8Array(0)]),
++      group(members).subarray(0, 20),
++      new Uint8Array([0x0F, 1, 1, 0]),
++    ];
++    // A zstd frame whose own content size disagrees with the group, and one
++    // that is not a zstd frame. (Bytes inside the compressed data are not
++    // checked: the transport is authenticated, and QOI tiles are not either.)
++    const resized = group(members);
++    resized[12 + 5] ^= 0x01;
++    const foreign = group(members);
++    foreign[12] ^= 0xff;
++    bad.push(resized, foreign);
++    for (const payload of bad) {
++      expect(expandTileGroup(payload)).toEqual([UNDRAWABLE_TILE_COMMAND]);
++    }
++    const thrown = vi.fn(() => {
++      throw new Error('broken');
++    });
++    expect(expandTileGroup(group(members), thrown)).toEqual([UNDRAWABLE_TILE_COMMAND]);
++  });
++
++  it('makes the undrawable command one that fails to decode', () => {
++    const command = parseTileMessage(UNDRAWABLE_TILE_COMMAND);
++    expect(command).toMatchObject({ type: 'qoi', col: 0, row: 0, hash: 0n });
++    expect(decodeQoi((command as { data: Uint8Array }).data)).toBeNull();
++  });
++
++  it('hands each command of a group to the compositor in order, in its place', () => {
++    const seen: number[][] = [];
++    const runtime = new SessionFrameRouterRuntime({
++      tileCompositor: {
++        handlePayload: vi.fn((payload: Uint8Array) => {
++          seen.push(Array.from(payload.subarray(0, 2)));
++          return null;
++        }),
++        getGridConfig: vi.fn(),
++      },
++      stats: {
++        tileCommandBytes: 0,
++        tileCommandCounts: { unknown: 0 } as never,
++        pendingTileBatch: {} as never,
++        resetPendingTileBatch: vi.fn(),
++        finalizePendingTileBatch: vi.fn(),
++        recordHostScrollStats: vi.fn(),
++      },
++      handleVideoFrame: vi.fn(),
++      handleAudioFrame: vi.fn(),
++      handleCursorUpdate: vi.fn(),
++      handleClipboardUpdate: vi.fn(),
++      handleControlMessage: vi.fn(),
++      handleFileDownloadFrame: vi.fn(),
++      clearVideoOverlay: vi.fn(),
++      markDisplayDirty: vi.fn(),
++    });
++    runtime.handleFrame(CH_TILES, new Uint8Array([0x0B, 0]));
++    runtime.handleFrame(CH_TILES, group([fill(1), fill(2), fill(3)]));
++    runtime.handleFrame(CH_TILES, new Uint8Array([0x06, 1, 0, 0, 0]));
++    expect(seen).toEqual([[0x0B, 0], [0x03, 1], [0x03, 2], [0x03, 3], [0x06, 1]]);
++  });
++});
++
++describe('tile groups through the compositor that decodes ahead', () => {
++  beforeEach(() => {
++    // jsdom has no ImageData; the renderers only need its three fields.
++    vi.stubGlobal('ImageData', class {
++      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
++    });
++  });
++  afterEach(() => {
++    vi.unstubAllGlobals();
++    vi.restoreAllMocks();
++  });
++
++  const u16 = (value: number): number[] => [value & 0xff, value >> 8];
++  const u64 = (value: bigint): number[] => Array.from({ length: 8 }, (_, at) => Number((value >> BigInt(8 * at)) & 0xffn));
++  // A 1x1 grid of 4 tiles, as the decode-ahead tests use.
++  const gridConfig = new Uint8Array([0x01, ...u16(1), ...u16(4), ...u16(1), ...u16(4), ...u16(1)]);
++  const batchEnd = new Uint8Array([0x06, 1, 0, 0, 0]);
++  function qoiTile(col: number, hash: bigint, r: number, g: number, b: number): Uint8Array {
++    const image = [0x71, 0x6f, 0x69, 0x66, 0, 0, 0, 1, 0, 0, 0, 1, 4, 0, 0xfe, r, g, b, 0, 0, 0, 0, 0, 0, 0, 1];
++    return new Uint8Array([0x04, ...u16(col), ...u16(0), ...u64(hash), image.length, 0, 0, 0, ...image]);
++  }
++  const cacheHit = (col: number, hash: bigint) => new Uint8Array([0x02, ...u16(col), ...u16(0), ...u64(hash)]);
++
++  async function draw(grouped: boolean) {
++    installCanvasGetContextMock();
++    const tasks: (() => void)[] = [];
++    const qoi = new QoiTileRenderer();
++    const decode = vi.spyOn(qoi, 'decode');
++    const compositor = new TileCompositor(undefined, undefined, undefined, qoi, undefined, undefined,
++      { predecodeScheduler: (run) => { tasks.push(run); } });
++    const ctx = { putImageData: vi.fn(), fillRect: vi.fn(), fillStyle: '', canvas: { width: 4, height: 1 } };
++    compositor.setContext(ctx as unknown as CanvasRenderingContext2D);
++    const router = new SessionFrameRouterRuntime({
++      tileCompositor: compositor,
++      stats: {
++        tileCommandBytes: 0,
++        tileCommandCounts: {} as never,
++        pendingTileBatch: {} as never,
++        resetPendingTileBatch: vi.fn(),
++        finalizePendingTileBatch: vi.fn(),
++        recordHostScrollStats: vi.fn(),
++      },
++      handleVideoFrame: vi.fn(),
++      handleAudioFrame: vi.fn(),
++      handleCursorUpdate: vi.fn(),
++      handleClipboardUpdate: vi.fn(),
++      handleControlMessage: vi.fn(),
++      handleFileDownloadFrame: vi.fn(),
++      clearVideoOverlay: vi.fn(),
++      markDisplayDirty: vi.fn(),
++    });
++    router.handleFrame(CH_TILES, gridConfig);
++    const commands = [qoiTile(0, 11n, 9, 8, 7), qoiTile(1, 12n, 1, 2, 3), fill(2), cacheHit(3, 11n)];
++    if (grouped) router.handleFrame(CH_TILES, group(commands));
++    else for (const command of commands) router.handleFrame(CH_TILES, command);
++    while (tasks.length) tasks.shift()!();
++    const decodedAhead = decode.mock.calls.length;
++    router.handleFrame(CH_TILES, batchEnd);
++    await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
++    const puts = ctx.putImageData.mock.calls.map(([image, x, y]) => [Array.from((image as ImageData).data), x, y]);
++    return { decodedAhead, decodes: decode.mock.calls.length, puts, fills: ctx.fillRect.mock.calls, stats: { ...compositor.stats } };
++  }
++
++  it('decodes a group\'s tiles ahead and draws exactly what the same commands one by one draw', async () => {
++    const plain = await draw(false);
++    const grouped = await draw(true);
++    expect(grouped).toEqual(plain);
++    // Expanded on arrival, so both QOI tiles were decoded before the BatchEnd
++    // and not again when the batch was applied.
++    expect(grouped.decodedAhead).toBe(2);
++    expect(grouped.decodes).toBe(2);
++    expect(grouped.puts).toEqual([[[9, 8, 7, 255], 0, 0], [[1, 2, 3, 255], 1, 0], [[9, 8, 7, 255], 3, 0]]);
++  });
++});
+diff --git a/code/web/bpane-client/js/render/tile-group.ts b/code/web/bpane-client/js/render/tile-group.ts
+new file mode 100644
+index 0000000..69ecb28
+--- /dev/null
++++ b/code/web/bpane-client/js/render/tile-group.ts
+@@ -0,0 +1,110 @@
++import { decompress } from 'fzstd';
++
++/**
++ * Compressed groups of tile draw commands (tag 0x0F).
++ *
++ * The host may send a run of a batch's draw commands (Fill, CacheHit, QOI,
++ * Zstd) as one zstd frame. The gateway passes groups only to a viewer that
++ * offered them (`tile_group=zstd` on the connect URL) and expands them for
++ * every other viewer. A group stands for exactly its commands at its own
++ * place: the viewer handles each as if it had arrived on its own.
++ *
++ * Layout: tag, codec (1 = zstd), command count (u16), decompressed length
++ * (u32), compressed length (u32), compressed bytes. The decompressed bytes are
++ * the commands, each a u32 length and the command payload, nothing else.
++ */
++export const TILE_GROUP = 0x0F;
++export const TILE_GROUP_OFFER = 'tile_group=zstd';
++
++const TILE_GROUP_ZSTD = 1;
++const MAX_RAW_BYTES = 16 * 1024 * 1024;
++const MAX_COMMANDS = 4096;
++const HEADER_BYTES = 12;
++const MEMBER_TAGS = new Set([0x02, 0x03, 0x04, 0x0C]);
++const ZSTD_MAGIC = 0xFD2FB528;
++
++/**
++ * A QOI command for tile (0, 0) with no image. Drawing it fails, which takes
++ * the viewer's existing recovery for an undecodable tile: the batch is not
++ * acknowledged and a fresh snapshot is requested. A group that does not
++ * expand stands for commands the viewer cannot apply, so it becomes this.
++ */
++export const UNDRAWABLE_TILE_COMMAND: Uint8Array = (() => {
++  const command = new Uint8Array(17);
++  command[0] = 0x04;
++  return command;
++})();
++
++export function isTileGroup(payload: Uint8Array): boolean {
++  return payload.length > 0 && payload[0] === TILE_GROUP;
++}
++
++/** Frame_Content_Size of a single zstd frame, or null when it is absent or unreadable. */
++function zstdContentSize(data: Uint8Array): number | null {
++  if (data.length < 6) return null;
++  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
++  if (view.getUint32(0, true) !== ZSTD_MAGIC) return null;
++  const descriptor = view.getUint8(4);
++  const sizeFlag = descriptor >> 6;
++  const singleSegment = (descriptor & 0x20) !== 0;
++  const dictionaryBytes = [0, 1, 2, 4][descriptor & 0x03] ?? 0;
++  const at = 5 + (singleSegment ? 0 : 1) + dictionaryBytes;
++  const sizeBytes = [singleSegment ? 1 : 0, 2, 4, 8][sizeFlag] ?? 0;
++  if (sizeBytes === 0 || at + sizeBytes > data.length) return null;
++  switch (sizeBytes) {
++    case 1: return view.getUint8(at);
++    case 2: return view.getUint16(at, true) + 256;
++    case 4: return view.getUint32(at, true);
++    default: {
++      const size = view.getBigUint64(at, true);
++      return size <= BigInt(MAX_RAW_BYTES) ? Number(size) : null;
++    }
++  }
++}
++
++/**
++ * The command payloads a group stands for, in order. A group that is
++ * malformed, does not decompress to its declared length or holds anything
++ * but draw commands yields `[UNDRAWABLE_TILE_COMMAND]`.
++ */
++export function expandTileGroup(
++  payload: Uint8Array,
++  decompressFn: (data: Uint8Array, out: Uint8Array) => Uint8Array = decompress,
++): Uint8Array[] {
++  if (payload.length < HEADER_BYTES || payload[0] !== TILE_GROUP) return [UNDRAWABLE_TILE_COMMAND];
++  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
++  const count = view.getUint16(2, true);
++  const rawLength = view.getUint32(4, true);
++  const dataLength = view.getUint32(8, true);
++  if (payload[1] !== TILE_GROUP_ZSTD || count === 0 || count > MAX_COMMANDS
++    || rawLength < 5 * count || rawLength > MAX_RAW_BYTES
++    || dataLength === 0 || HEADER_BYTES + dataLength > payload.length) {
++    return [UNDRAWABLE_TILE_COMMAND];
++  }
++  const data = payload.subarray(HEADER_BYTES, HEADER_BYTES + dataLength);
++  // Allocate only what the header declares, and only if the frame agrees.
++  if (zstdContentSize(data) !== rawLength) return [UNDRAWABLE_TILE_COMMAND];
++  let raw: Uint8Array;
++  try {
++    raw = decompressFn(data, new Uint8Array(rawLength));
++  } catch {
++    return [UNDRAWABLE_TILE_COMMAND];
++  }
++  return splitMembers(raw, rawLength, count) ?? [UNDRAWABLE_TILE_COMMAND];
++}
++
++function splitMembers(raw: Uint8Array, rawLength: number, count: number): Uint8Array[] | null {
++  if (raw.length !== rawLength) return null;
++  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
++  const members: Uint8Array[] = [];
++  let at = 0;
++  while (at < raw.length) {
++    if (members.length === count || at + 4 > raw.length) return null;
++    const length = view.getUint32(at, true);
++    at += 4;
++    if (length === 0 || at + length > raw.length || !MEMBER_TAGS.has(view.getUint8(at))) return null;
++    members.push(raw.subarray(at, at + length));
++    at += length;
++  }
++  return members.length === count ? members : null;
++}
+diff --git a/code/web/bpane-client/js/session-frame-router-runtime.ts b/code/web/bpane-client/js/session-frame-router-runtime.ts
+index bf386d0..58628fe 100644
+--- a/code/web/bpane-client/js/session-frame-router-runtime.ts
++++ b/code/web/bpane-client/js/session-frame-router-runtime.ts
+@@ -7,6 +7,7 @@ import {
+   CH_VIDEO,
+ } from './protocol.js';
+ import { CH_TILES, type TileCompositor } from './tile-compositor.js';
++import { expandTileGroup, isTileGroup } from './render/tile-group.js';
+ import type { TileCommandStats } from './session-stats.js';
+ import type { PendingTileBatchStats } from './session-stats/models.js';
+ 
+@@ -109,6 +110,15 @@ export class SessionFrameRouterRuntime {
+ 
+   private handleTilePayload(payload: Uint8Array): void {
+     this.stats.tileCommandBytes += payload.byteLength;
++    if (!isTileGroup(payload)) {
++      this.handleTileCommand(payload);
++      return;
++    }
++    // A group stands for its draw commands at its own place in the stream.
++    for (const command of expandTileGroup(payload)) this.handleTileCommand(command);
++  }
++
++  private handleTileCommand(payload: Uint8Array): void {
+     const command = this.tileCompositor.handlePayload(payload);
+     if (!command) {
+       this.stats.tileCommandCounts.unknown += 1;
+diff --git a/code/web/bpane-client/js/session-transport-runtime.ts b/code/web/bpane-client/js/session-transport-runtime.ts
+index f200c7c..640902f 100644
+--- a/code/web/bpane-client/js/session-transport-runtime.ts
++++ b/code/web/bpane-client/js/session-transport-runtime.ts
+@@ -1,4 +1,5 @@
+ import type { SessionClientRole } from './bpane-types.js';
++import { TILE_GROUP_OFFER } from './render/tile-group.js';
+ import { UnsupportedFeatureError } from './shared/errors.js';
+ 
+ export interface SessionTransportRuntimeInput {
+@@ -78,8 +79,11 @@ export class SessionTransportRuntime {
+     }
+     const queryParam = connectTicket ? 'session_ticket' : 'access_token';
+     const queryValue = connectTicket ?? accessToken!;
++    // Every viewer of this build expands compressed tile groups (its frame
++    // router, render/tile-group.ts); the urgent stream only with a handler.
+     const extraParams = (options.clientRole === 'recorder' ? '&client_role=recorder' : '')
+-      + (this.onUniStream ? '&urgent_stream=1' : '');
++      + (this.onUniStream ? '&urgent_stream=1' : '')
++      + `&${TILE_GROUP_OFFER}`;
+     const url = `${options.gatewayUrl}?${queryParam}=${encodeURIComponent(queryValue)}${extraParams}&_=${nonce}`;
+     const certHash = options.certHashUrl ? await this.fetchCertHash(options.certHashUrl) : null;
+ 

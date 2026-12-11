@@ -8,7 +8,7 @@ import { ObservationStore } from '../server/compact/observations.ts';
 import { ActionRunner } from '../server/compact/action-runner.ts';
 import { FlowRunner } from '../server/compact/flow-runner.ts';
 import { ActionSteps } from '../server/compact/action-steps.ts';
-import type { PaneTimings, PaneUploads } from '../server/compact/contract-types.ts';
+import type { PaneFocus, PaneTimings, PaneUploads } from '../server/compact/contract-types.ts';
 import type { ActOutcome, ErrorInfo, FlowOutcome, Observation, TabRecord } from '../server/compact/tool-types.ts';
 
 /** Private Page._snapshotForAI as TabState drives it; scripts/playwright-patch adds the bounded options and coverage. */
@@ -107,12 +107,12 @@ export class CompactBrowserFixture {
     assert(page, `Synthetic page ${index} does not exist`);
     return page;
   }
-  session({ metrics }: { readonly metrics?: PaneTimings } = {}): PaneSession {
+  session({ metrics, focus }: { readonly metrics?: PaneTimings; readonly focus?: PaneFocus } = {}): PaneSession {
     const lease = `lease-${++this.sessionCount}`;
     const observations = new ObservationStore();
     return new PaneSession({ browser: this.browser, executor: this.executor, actions: this.actions,
       observations, flow: new FlowRunner({ browser: this.browser, actions: this.actions, observations }),
-      ledger: new RequestLedger(), lease, metrics });
+      ledger: new RequestLedger(), lease, metrics, focus });
   }
   /** Decodes the JSON envelope that every tool result carries as its first text item. */
   static reply<Name extends keyof ToolReply>(_tool: Name, result: object): ToolReply[Name] {

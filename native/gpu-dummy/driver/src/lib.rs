@@ -17,6 +17,7 @@
 //!   allocated in `PreInit`, released in `FreeScreen`, and its `RefCell` borrows
 //!   never span a call into Xorg, so reentrant callbacks cannot alias it.
 
+mod config;
 mod dri3;
 mod lease;
 mod module;

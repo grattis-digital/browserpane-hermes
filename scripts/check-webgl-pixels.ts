@@ -12,10 +12,11 @@ type PixelRenderer = {
   getContextInfo(): Record<string, unknown>;
   resize(width: number, height: number): void;
   drawFill(x: number, y: number, w: number, h: number, r: number, g: number, b: number, a: number): void;
-  drawTileImageData(x: number, y: number, w: number, h: number, imageData: ImageData): void;
+  drawTileImageData(x: number, y: number, w: number, h: number, imageData: ImageData, retain?: boolean): void;
   drawTexImageSource(x: number, y: number, w: number, h: number, source: TexImageSource): void;
   scrollCopy(dx: number, dy: number, regionTop: number, regionBottom: number, regionRight: number, screenW: number, screenH: number): void;
   clearTileCache(): void;
+  flush(): void;
   destroy(): void;
 };
 type SurfaceRuntimeInput = { container: HTMLElement; tileCompositor: object; hiDpi: boolean;
@@ -28,7 +29,7 @@ declare const globalThis: Window & {
   TileCompositor: new () => object;
 };
 // Method syntax on purpose: a counting wrapper that forwards whatever argument list an overload received.
-type TexUploadPort = { texImage2D(...args: unknown[]): void };
+type TexUploadPort = { texImage2D(...args: unknown[]): void; texSubImage2D(...args: unknown[]): void };
 
 // An isolated browser/profile exercises actual WebGL pixels, not mocked calls.
 // This is a rendering-correctness check, not a GPU-performance benchmark.
@@ -62,9 +63,12 @@ try {
     const canvas = document.querySelector('canvas')!; // created by setContent above
     const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: true });
     if (!gl) throw new Error('WebGL2 unavailable');
+    // Tiles upload into their own texture or into an atlas slot; count both.
     let uploads = 0;
     const originalUpload: TexUploadPort['texImage2D'] = gl.texImage2D.bind(gl);
     gl.texImage2D = (...args: unknown[]) => { uploads++; return originalUpload(...args); };
+    const originalSubUpload: TexUploadPort['texSubImage2D'] = gl.texSubImage2D.bind(gl);
+    gl.texSubImage2D = (...args: unknown[]) => { uploads++; return originalSubUpload(...args); };
     const renderer = new globalThis.WebGLTileRenderer(gl);
     const contextInfo = renderer.getContextInfo();
 
@@ -80,6 +84,8 @@ try {
     }
     function mismatches(width: number, height: number, expected: Uint8Array) {
       const raw = new Uint8Array(expected.length);
+      // Queued tile draws are otherwise issued at the end of the task; this read is synchronous.
+      renderer.flush();
       // Hoisted declaration: `gl` was checked non-null above, before any call.
       gl!.readPixels(0, 0, width, height, gl!.RGBA, gl!.UNSIGNED_BYTE, raw);
       let count = 0;
@@ -129,6 +135,23 @@ try {
     paint(resizedExpected, 10, 8, 6, data);
     const resizedMismatchedChannels = mismatches(10, 8, resizedExpected);
     const resetReuploads = uploads - beforeReupload;
+
+    // More distinct tiles in one task than the atlas retains and one-shot tiles beyond their
+    // slot pool, each at its own pixel: slots are reused while earlier draws still sample them.
+    // A fill at the end must land on top of the queued tiles.
+    canvas.width = 64;
+    canvas.height = 48;
+    renderer.resize(64, 48);
+    const churnExpected = blank(64, 48);
+    for (let i = 0; i < 64 * 48; i++) {
+      const x = i % 64, y = Math.floor(i / 64);
+      const pixel = new ImageData(new Uint8ClampedArray([i & 255, (i >> 8) & 255, (i * 7) & 255, 255]), 1, 1);
+      renderer.drawTileImageData(x, y, 1, 1, pixel, i % 5 !== 0);
+      paint(churnExpected, 64, x, y, pixel);
+    }
+    renderer.drawFill(3, 2, 2, 1, 7, 7, 7, 1);
+    churnExpected.set([7, 7, 7, 255, 7, 7, 7, 255], (2 * 64 + 3) * 4);
+    const churnMismatchedChannels = mismatches(64, 48, churnExpected);
     const glError = gl.getError();
     renderer.destroy();
 
@@ -162,11 +185,12 @@ try {
     const contextLoss = await lost;
     surface.destroy();
     container.remove();
-    return { contextInfo, cachedTileUploads, mismatchedChannels, resizedMismatchedChannels, resetReuploads, glError, contextLoss };
+    return { contextInfo, cachedTileUploads, mismatchedChannels, resizedMismatchedChannels, churnMismatchedChannels, resetReuploads, glError, contextLoss };
   });
   assert.equal(result.cachedTileUploads, 1);
   assert.equal(result.mismatchedChannels, 0);
   assert.equal(result.resizedMismatchedChannels, 0);
+  assert.equal(result.churnMismatchedChannels, 0);
   assert.equal(result.resetReuploads, 1);
   assert.equal(result.glError, 0);
   assert.equal(result.contextLoss, 'WebGL rendering context lost');

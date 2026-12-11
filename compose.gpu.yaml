@@ -8,6 +8,11 @@ services:
       BPANE_GPU_MODE: v3d
       BPANE_X11_BACKEND: gpu-dummy
       BPANE_GPU_TAIL: "1"
+      # Lab setting, with the display's: 1 keeps Chromium's swap interval. 0 changes nothing.
+      BPANE_GPU_PRESENT_PACING: ${BPANE_GPU_PRESENT_PACING:-0}
+      # 1 starts the CPU pipeline when the GPU device stopped completing jobs, until the
+      # host is rebooted. 0 starts nothing against such a device (lab runs).
+      BPANE_GPU_STALL_FALLBACK: ${BPANE_GPU_STALL_FALLBACK:-1}
     ipc: service:gpu-display
     shm_size: !reset null
     devices:
@@ -32,6 +37,34 @@ services:
       dockerfile: Dockerfile.gpu-dummy
       target: gpu-live-display
     image: browserpane-hermes-gpu-display:experimental
+    environment:
+      # Lab setting: the refresh advertised to Chromium, 10-60. 60 changes nothing.
+      BPANE_GPU_REFRESH_HZ: ${BPANE_GPU_REFRESH_HZ:-60}
+      # Lab setting: 1 lets the capture worker pace present completion, each frame
+      # waiting at most the hold time (20-500 ms). 0 changes nothing.
+      BPANE_GPU_PRESENT_PACING: ${BPANE_GPU_PRESENT_PACING:-0}
+      BPANE_GPU_PRESENT_HOLD_MS: ${BPANE_GPU_PRESENT_HOLD_MS:-100}
+      # The capture worker's stage list (lean, base, split or dense); the bytes
+      # it emits are the same for all of them.
+      BPANE_GPU_TAIL_VARIANT: ${BPANE_GPU_TAIL_VARIANT:-lean}
+      # Lab setting: milliseconds the capture worker keeps the GPU from
+      # suspending after a captured frame (0-60000). 0 changes nothing.
+      BPANE_GPU_KEEP_WARM_MS: ${BPANE_GPU_KEEP_WARM_MS:-0}
+      # Lab setting: how many tile batches the capture worker may have unacknowledged
+      # (1 to 4). 1 changes nothing. 2 to 4 need a viewer from the same build;
+      # 3 and 4 are meant for links with a long round trip.
+      BPANE_GPU_ACK_WINDOW: ${BPANE_GPU_ACK_WINDOW:-1}
+      # Lab setting: milliseconds between tile captures while a hardware video
+      # region is steady (16-1000). 16 changes nothing.
+      BPANE_GPU_VIDEO_TILE_SPACING_MS: ${BPANE_GPU_VIDEO_TILE_SPACING_MS:-16}
+      # Lab setting: 1 lets the capture worker keep the tiles that leave the
+      # screen and send them as cache references when they return. 0 changes
+      # nothing.
+      BPANE_GPU_TILE_HISTORY: ${BPANE_GPU_TILE_HISTORY:-0}
+      # Diagnostics: 1 logs one line a minute and one per session of where a
+      # hinted video region stopped short of the encoder (counts only). 0
+      # changes nothing.
+      BPANE_VIDEO_STATS: ${BPANE_VIDEO_STATS:-0}
     restart: unless-stopped
     network_mode: none
     ipc: shareable

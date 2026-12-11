@@ -1,0 +1,19 @@
+[package]
+name = "tile-codec-lab"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Offline byte and time study of tile encodings on screenshots; never part of an image"
+publish = false
+
+# A development tool: no workspace, no shipped binary. The codec crates match
+# the versions the pinned host uses where it has one (qoi, zstd).
+[dependencies]
+flate2 = "=1.1.9"
+lz4_flex = { version = "=0.11.7", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+png = "=0.17.16"
+qoi = "=0.4.1"
+zstd = "=0.13.3"
+
+[profile.release]
+debug = false

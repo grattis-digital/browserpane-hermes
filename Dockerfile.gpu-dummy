@@ -76,7 +76,8 @@ WORKDIR /build
 COPY --from=client-build /clients/gpu-dummy/clients/target/release/probe \
      /clients/gpu-dummy/clients/target/release/egl-probe \
      /clients/gpu-dummy/clients/target/release/lease-probe \
-     /clients/gpu-dummy/clients/target/release/compare-probe /build/
+     /clients/gpu-dummy/clients/target/release/compare-probe \
+     /clients/gpu-dummy/clients/target/release/gpu-stall-check /build/
 
 # Dependency-independent policy used by the default-off Chromium source patch.
 # This never checks out, builds or launches Chromium, and needs no GPU/display.
@@ -111,7 +112,12 @@ COPY --from=abi-build /build/probe /usr/local/bin/bpane-display-probe
 COPY --from=abi-build /build/egl-probe /usr/local/bin/bpane-egl-probe
 COPY --from=abi-build /build/lease-probe /usr/local/bin/bpane-lease-probe
 COPY --from=abi-build /build/compare-probe /usr/local/bin/bpane-compare-probe
+COPY --from=abi-build /build/gpu-stall-check /usr/local/bin/bpane-gpu-stall-check
 RUN bpane-egl-probe --check-runtime
+# No V3D counters exist at build time: "no evidence" must stay a success, and a
+# malformed invocation must not be mistaken for either verdict.
+RUN bpane-gpu-stall-check --device /dev/null | grep -q '^BPANE_GPU_DEVICE_STATS_UNAVAILABLE ' \
+    && { bpane-gpu-stall-check --window-ms 1 2>/dev/null; test "$?" -eq 64; }
 
 FROM runtime-base AS asan-test-display
 USER root
@@ -142,6 +148,58 @@ COPY --from=vulkan-client-build /clients/vulkan-lease/target/release/vulkan-prob
 RUN timeout 110 ./vulkan-probe --software --validate
 RUN timeout 180 ./vulkan-probe --software --validate --audit > /build/vulkan-audit-software.json
 RUN timeout 180 ./vulkan-probe --software --validate --tail-export > /build/vulkan-tail-software.json
+RUN timeout 180 ./vulkan-probe --software --validate --tail-stages > /build/vulkan-stages-software.json
+# Every stage list the worker can select must emit the default's exact bytes
+# for the whole fixture. The names are the ones the diagnostic itself reports,
+# the default first, and the default's export stays as the evidence artifact.
+RUN variants=$(grep -o '{"name":"[a-z0-9]*","stages"' /build/vulkan-stages-software.json | cut -d'"' -f4) \
+    && default=$(echo $variants | cut -d' ' -f1) && test "$(echo $variants | wc -w)" -ge 2 \
+    && grep -q "\"variant\":\"$default\"" /build/vulkan-tail-software.json \
+    && cp /tmp/bpane-gpu-tail.wire /build/tail-default.wire \
+    && for variant in $variants; do \
+      test "$variant" = "$default" && continue; \
+      rm /tmp/bpane-gpu-tail.wire \
+      && timeout 180 ./vulkan-probe --software --validate --tail-export "--tail-variant=$variant" \
+           > "/build/vulkan-tail-$variant.json" \
+      && cmp /build/tail-default.wire /tmp/bpane-gpu-tail.wire || exit 1; \
+      echo "tail variant $variant: wire identical to $default"; \
+    done \
+    && mv -f /build/tail-default.wire /tmp/bpane-gpu-tail.wire
+# The acknowledgement window of two, then of four: each packet is encoded
+# against the one just written and a receiver applies them in order, through a
+# rejection, a reset, stale and out-of-order acknowledgements at each depth and
+# a disconnect, with every pixel checked. Every stage list must write the same
+# bytes here as well.
+RUN timeout 600 ./vulkan-probe --software --validate --tail-window > /build/vulkan-window-software.json \
+    && digests=$(grep -o '"digest":"[0-9a-f]*"' /build/vulkan-window-software.json) \
+    && test "$(echo "$digests" | wc -l)" -eq 3 \
+    && variants=$(grep -o '{"name":"[a-z0-9]*","stages"' /build/vulkan-stages-software.json | cut -d'"' -f4) \
+    && default=$(echo $variants | cut -d' ' -f1) \
+    && for variant in $variants; do \
+      test "$variant" = "$default" && continue; \
+      timeout 600 ./vulkan-probe --software --validate --tail-window "--tail-variant=$variant" \
+           > "/build/vulkan-window-$variant.json" \
+      && test "$(grep -o '"digest":"[0-9a-f]*"' "/build/vulkan-window-$variant.json")" = "$digests" || exit 1; \
+      echo "tail variant $variant: window run identical to $default"; \
+    done
+# The tile history (off unless BPANE_GPU_TILE_HISTORY=1): a frame that leaves
+# and returns, a scroll forward and back, a lost packet, a full atlas, expired
+# tokens and, with two packets in flight, a rejection, a reset, an out-of-order
+# acknowledgement and another frame size, beside a sender without a history
+# and against a receiver whose cache follows the viewer's, every pixel checked.
+# Every stage list must write the same bytes here as well.
+RUN timeout 600 ./vulkan-probe --software --validate --tail-history > /build/vulkan-history-software.json \
+    && digests=$(grep -o '"digest":"[0-9a-f]*"' /build/vulkan-history-software.json) \
+    && test "$(echo "$digests" | wc -l)" -eq 3 \
+    && variants=$(grep -o '{"name":"[a-z0-9]*","stages"' /build/vulkan-stages-software.json | cut -d'"' -f4) \
+    && default=$(echo $variants | cut -d' ' -f1) \
+    && for variant in $variants; do \
+      test "$variant" = "$default" && continue; \
+      timeout 600 ./vulkan-probe --software --validate --tail-history "--tail-variant=$variant" \
+           > "/build/vulkan-history-$variant.json" \
+      && test "$(grep -o '"digest":"[0-9a-f]*"' "/build/vulkan-history-$variant.json")" = "$digests" || exit 1; \
+      echo "tail variant $variant: history run identical to $default"; \
+    done
 
 FROM gpu-check AS vulkan-check
 USER root
@@ -168,6 +226,29 @@ COPY --from=abi-build /build/bpane_drv.so /bpane_drv.so
 FROM scratch AS vulkan-tail-evidence
 COPY --from=vulkan-build /tmp/bpane-gpu-tail.wire /tail-wire.bin
 COPY --from=vulkan-build /build/vulkan-tail-software.json /tail-software.json
+
+# Optional and ARM64 only; no default target depends on it. What the packaged
+# Mesa V3D compiler makes of the tail programs, on Mesa's no-op DRM shim: no
+# kernel driver, no GPU, nothing dispatched. Compile statistics, not timings.
+FROM vulkan-build AS vulkan-v3dv-compile
+RUN apt-get update && apt-get install -y --no-install-recommends mesa-drm-shim libvulkan-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY native/vulkan-lease/tools/v3dv-statistics /build/v3dv-statistics
+RUN gcc -O1 -Wall -Wextra -Werror -shared -fPIC -o /build/v3dv-param-shim.so v3dv-statistics/param-shim.c -ldl \
+    && gcc -O1 -Wall -Wextra -Werror -o /build/v3dv-statistics-tool v3dv-statistics/statistics.c -lvulkan
+RUN mkdir /build/v3dv && shim="/usr/lib/$(gcc -print-multiarch)/libv3d_noop_drm_shim.so" && test -f "$shim" \
+    && DUMP=/build/v3dv LD_PRELOAD="/build/v3dv-param-shim.so:$shim" \
+       VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/broadcom_icd.json \
+       timeout 120 /build/v3dv-statistics-tool /usr/share/bpane-vulkan/tail-*.spv > /build/v3dv/statistics.txt \
+    && cat /build/v3dv/statistics.txt && grep -q '^# device: V3D 4\.2' /build/v3dv/statistics.txt \
+    # The lean and dense stages were written to keep four QPU threads (see
+    # set_work in tail-common.glsl); a change that loses them should be a decision.
+    && for name in compare classify digest motion segments encode emit; do \
+         grep -q "^tail-$name\.spv .*Thread Count=4" /build/v3dv/statistics.txt || { echo "tail-$name: threads"; exit 1; }; \
+       done
+
+FROM scratch AS vulkan-v3dv-statistics
+COPY --from=vulkan-v3dv-compile /build/v3dv /
 
 # Keep the fail-closed driver binary as the default target.
 FROM runtime-base AS gpu-display

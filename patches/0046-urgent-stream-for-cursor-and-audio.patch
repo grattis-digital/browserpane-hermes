@@ -1,0 +1,803 @@
+diff --git a/code/apps/bpane-gateway/src/app.rs b/code/apps/bpane-gateway/src/app.rs
+--- a/code/apps/bpane-gateway/src/app.rs
++++ b/code/apps/bpane-gateway/src/app.rs
+@@ -286,6 +286,7 @@
+     let settings = QuicLinkSettings {
+         congestion: config.gateway.quic_congestion,
+         initial_window: config.gateway.quic_initial_window,
++        urgent_stream: config.gateway.quic_urgent_stream,
+     };
+     settings
+         .validate()
+diff --git a/code/apps/bpane-gateway/src/app/tests.rs b/code/apps/bpane-gateway/src/app/tests.rs
+--- a/code/apps/bpane-gateway/src/app/tests.rs
++++ b/code/apps/bpane-gateway/src/app/tests.rs
+@@ -375,8 +375,18 @@
+         QuicLinkSettings {
+             congestion: CongestionController::Bbr,
+             initial_window: Some(65_536),
++            urgent_stream: false,
+         }
+     );
++    for (value, urgent_stream) in [("1", true), ("true", true), ("0", false), ("off", false)] {
++        let config = Config::parse_from(["bpane-gateway", "--quic-urgent-stream", value]);
++        assert_eq!(
++            super::quic_link_settings(&config).unwrap().urgent_stream,
++            urgent_stream,
++            "{value}"
++        );
++    }
++    assert!(Config::try_parse_from(["bpane-gateway", "--quic-urgent-stream", "maybe"]).is_err());
+     let config = Config::parse_from(["bpane-gateway", "--quic-initial-window", "1"]);
+     assert!(super::quic_link_settings(&config)
+         .unwrap_err()
+diff --git a/code/apps/bpane-gateway/src/config/gateway.rs b/code/apps/bpane-gateway/src/config/gateway.rs
+--- a/code/apps/bpane-gateway/src/config/gateway.rs
++++ b/code/apps/bpane-gateway/src/config/gateway.rs
+@@ -69,6 +69,19 @@
+     )]
+     pub quic_initial_window: Option<u64>,
+ 
++    /// Send cursor and audio frames on a second QUIC stream with a higher
++    /// send priority to viewers that ask for one, so that they do not wait
++    /// behind queued tile bytes or a lost packet of the main stream. Off by
++    /// default: every frame shares the main stream, as before.
++    #[arg(
++        long = "quic-urgent-stream",
++        env = "BPANE_GATEWAY_QUIC_URGENT_STREAM",
++        action = clap::ArgAction::Set,
++        value_parser = clap::builder::BoolishValueParser::new(),
++        default_value_t = false
++    )]
++    pub quic_urgent_stream: bool,
++
+     /// Maximum number of non-owner browser viewers allowed in a shared session.
+     #[arg(long, default_value_t = 10)]
+     pub max_viewers: u32,
+diff --git a/code/apps/bpane-gateway/src/transport.rs b/code/apps/bpane-gateway/src/transport.rs
+--- a/code/apps/bpane-gateway/src/transport.rs
++++ b/code/apps/bpane-gateway/src/transport.rs
+@@ -209,6 +209,9 @@
+             let heartbeat_timeout = self.heartbeat_timeout;
+             let protocol_handshake_timeout = self.protocol_handshake_timeout;
+             let protocol_legacy_compatibility = self.protocol_legacy_compatibility;
++            let mut validated_request = validated_request;
++            // The viewer asks for the urgent stream; the operator allows it.
++            validated_request.urgent_stream &= self.quic_link.urgent_stream;
+             let runtime_startup_capacity_wait = self.runtime_startup_capacity_wait;
+             let active_sessions_clone = active_sessions.clone();
+             let registry = self.registry.clone();
+diff --git a/code/apps/bpane-gateway/src/transport/egress.rs b/code/apps/bpane-gateway/src/transport/egress.rs
+--- a/code/apps/bpane-gateway/src/transport/egress.rs
++++ b/code/apps/bpane-gateway/src/transport/egress.rs
+@@ -1,6 +1,6 @@
+ use std::future::Future;
+ use std::sync::Arc;
+-use std::time::Instant;
++use std::time::{Duration, Instant};
+ 
+ use bpane_protocol::channel::ChannelId;
+ use bpane_protocol::frame::{Frame, ProtocolFailure};
+@@ -10,7 +10,7 @@
+ use wtransport::{Connection, SendStream};
+ 
+ use super::bitrate::DatagramStats;
+-use super::egress_lanes::{EgressLanes, WireFrame};
++use super::egress_lanes::{EgressLanes, ReliableLane, WireFrame};
+ use super::negotiation::ConnectionProtocol;
+ use super::policy::{
+     adapt_frame_for_client_with_protocol, client_can_receive_frame, SessionTransportPolicy,
+@@ -29,20 +29,34 @@
+     pub dgram_stats: Arc<DatagramStats>,
+     pub transport_policy: SessionTransportPolicy,
+     pub protocol: ConnectionProtocol,
++    /// Open a unidirectional stream for cursor and audio frames.
++    pub urgent_stream: bool,
+ }
+ 
++/// Transmission priority of the urgent stream over the main stream (0): QUIC
++/// sends its buffered bytes first, and a loss on either stream delays only
++/// that stream's later bytes.
++const URGENT_STREAM_PRIORITY: i32 = 1;
++const URGENT_STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(1);
++
+ pub(super) fn spawn_agent_to_browser_task(
+     ctx: EgressTaskContext,
+     from_host: broadcast::Receiver<Arc<Frame>>,
+ ) -> JoinHandle<Option<ProtocolFailure>> {
+     let session = ctx.session.clone();
+     tokio::spawn(until_deactivated(session, async move {
+-        let (lanes, reliable, video) = EgressLanes::new();
++        let (mut lanes, reliable, video) = EgressLanes::new();
++        let urgent = match ctx.urgent_stream {
++            true => open_urgent_stream(&ctx.connection).await,
++            false => None,
++        };
++        let urgent = urgent.map(|stream| (stream, lanes.urgent_lane()));
+         let context = &ctx;
+-        // Structured concurrency: returning/cancelling drops all three futures,
++        // Structured concurrency: returning/cancelling drops all four futures,
+         // their queued bytes and any pending write. No detached send task.
+         tokio::select! {
+             result = dispatch(&ctx, from_host, lanes) => result,
++            _ = run_urgent(urgent) => None,
+             _ = reliable.run(|wire| async move {
+                 let started = Instant::now();
+                 let mut stream = context.send_stream.lock().await;
+@@ -57,6 +71,46 @@
+             }) => None,
+         }
+     }))
++}
++
++async fn open_urgent_stream(connection: &Connection) -> Option<SendStream> {
++    // A viewer that asked grants the stream at once; never hold egress for it.
++    let opened = tokio::time::timeout(URGENT_STREAM_OPEN_TIMEOUT, async {
++        connection.open_uni().await.ok()?.await.ok()
++    })
++    .await
++    .ok()
++    .flatten();
++    match opened {
++        Some(stream) => {
++            stream.set_priority(URGENT_STREAM_PRIORITY);
++            Some(stream)
++        }
++        None => {
++            // Cursor and audio frames then share the main stream, as before.
++            warn!("urgent stream could not be opened; using the main stream");
++            None
++        }
++    }
++}
++
++/// Writes the urgent lane to its own stream; pends forever without one, so
++/// that the `select!` it runs in is decided by the other lanes.
++async fn run_urgent(urgent: Option<(SendStream, ReliableLane)>) {
++    let Some((stream, lane)) = urgent else {
++        return std::future::pending().await;
++    };
++    // Only this task writes the stream; the lock lets each write own it.
++    let stream = Arc::new(Mutex::new(stream));
++    let _ = lane
++        .run(|wire| {
++            let stream = stream.clone();
++            async move {
++                let mut stream = stream.lock().await;
++                wire.write_to(&mut *stream).await.map_err(|_| ())
++            }
++        })
++        .await;
+ }
+ 
+ /// Ends `egress` with the session. On an idle page no host frame arrives to
+@@ -115,7 +169,11 @@
+                 } else {
+                     let wire =
+                         client_wire_frame(&frame, is_owner, &ctx.transport_policy, &ctx.protocol);
+-                    lanes.reliable(wire, false)
++                    if is_urgent_channel(frame.channel) {
++                        lanes.urgent(wire)
++                    } else {
++                        lanes.reliable(wire, false)
++                    }
+                 };
+                 if queued.is_err() {
+                     ctx.hub.record_egress_lagged(1);
+@@ -164,6 +222,12 @@
+     WireFrame::new(&adapt_frame_for_client_with_protocol(
+         frame, is_owner, policy, protocol,
+     ))
++}
++
++/// Frames that no tile, video or control frame depends on and that a viewer
++/// notices when they arrive late: pointer shape and position, and sound.
++fn is_urgent_channel(channel: ChannelId) -> bool {
++    matches!(channel, ChannelId::Cursor | ChannelId::AudioOut)
+ }
+ 
+ fn close_lagged_session(session: &Session, close_connection: impl FnOnce()) {
+diff --git a/code/apps/bpane-gateway/src/transport/egress_lanes.rs b/code/apps/bpane-gateway/src/transport/egress_lanes.rs
+--- a/code/apps/bpane-gateway/src/transport/egress_lanes.rs
++++ b/code/apps/bpane-gateway/src/transport/egress_lanes.rs
+@@ -17,6 +17,8 @@
+ const RELIABLE_PACKETS: usize = 2048;
+ const _: () = assert!(RELIABLE_PACKETS >= 3 * GPU_TILE_BATCH_MESSAGES);
+ const VIDEO_PACKETS: usize = 256;
++// Cursor and audio frames: small, paced by the host, never a burst of tiles.
++const URGENT_PACKETS: usize = 256;
+ // Below this a frame stays one contiguous write: copying it is cheaper than a
+ // second stream write. At or above it the payload buffer is shared instead.
+ const SHARED_BODY_MIN_BYTES: usize = 1024;
+@@ -75,6 +77,7 @@
+ pub(super) struct EgressLanes {
+     reliable: mpsc::Sender<Packet>,
+     video: mpsc::Sender<Packet>,
++    urgent: Option<mpsc::Sender<Packet>>,
+     budget: Arc<Semaphore>,
+     barrier: u64,
+     video_sequence: u64,
+@@ -102,6 +105,7 @@
+             Self {
+                 reliable,
+                 video,
++                urgent: None,
+                 budget: Arc::new(Semaphore::new(BYTE_LIMIT)),
+                 barrier: 0,
+                 video_sequence: 0,
+@@ -151,6 +155,31 @@
+         Ok(())
+     }
+ 
++    /// A second reliable lane, for a stream of its own, that takes the frames
++    /// given to [`Self::urgent`]. It shares the byte budget; its frames keep
++    /// their order among themselves but not relative to the main lane.
++    pub fn urgent_lane(&mut self) -> ReliableLane {
++        let (urgent, input) = mpsc::channel(URGENT_PACKETS);
++        self.urgent = Some(urgent);
++        let (completed, _) = watch::channel(0);
++        let (_, video_sent) = watch::channel(0);
++        ReliableLane {
++            input,
++            completed,
++            video_sent,
++        }
++    }
++
++    /// Queues a frame that depends on nothing in the main lane (cursor,
++    /// audio) on the urgent lane, or on the main lane when there is none.
++    pub fn urgent(&mut self, wire: impl Into<WireFrame>) -> Result<(), ()> {
++        let Some(urgent) = &self.urgent else {
++            return self.reliable(wire, false);
++        };
++        let packet = self.packet(wire.into(), 0)?;
++        urgent.try_send(packet).map_err(|_| ())
++    }
++
+     pub fn datagram(&mut self, bytes: Bytes) -> Result<(), ()> {
+         let next = self.video_sequence.checked_add(1).ok_or(())?;
+         let mut packet = self.packet(bytes.into(), self.barrier)?;
+diff --git a/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs b/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs
+--- a/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs
++++ b/code/apps/bpane-gateway/src/transport/egress_lanes_tests.rs
+@@ -1,6 +1,10 @@
+ use super::*;
+ use tokio::sync::oneshot;
+ 
++fn wire_bytes(wire: &WireFrame) -> Vec<u8> {
++    [&wire.head[..], &wire.body[..]].concat()
++}
++
+ #[tokio::test]
+ async fn video_flows_while_a_tile_write_is_blocked() {
+     let (mut lanes, reliable, video) = EgressLanes::new();
+@@ -223,3 +227,60 @@
+     drop(delivered);
+     assert_eq!(budget.available_permits(), BYTE_LIMIT);
+ }
++
++#[tokio::test]
++async fn urgent_frames_pass_a_blocked_main_lane_and_share_its_budget() {
++    let (mut lanes, reliable, video) = EgressLanes::new();
++    drop(video);
++    // Without an urgent lane, urgent frames keep their place on the main lane.
++    lanes.reliable(Bytes::from_static(b"tile"), false).unwrap();
++    lanes.urgent(Bytes::from_static(b"cursor")).unwrap();
++    let urgent = lanes.urgent_lane();
++    lanes.urgent(Bytes::from_static(b"audio")).unwrap();
++    let budget = lanes.budget.clone();
++    assert_eq!(budget.available_permits(), BYTE_LIMIT - 15);
++
++    let (started, ready) = oneshot::channel();
++    let (release, unblock) = oneshot::channel::<()>();
++    let (mut started, mut unblock) = (Some(started), Some(unblock));
++    let mut main_lane = Vec::new();
++    let (main_tx, main_rx) = tokio::sync::mpsc::unbounded_channel();
++    let main = tokio::spawn(reliable.run(move |wire| {
++        main_tx.send(wire_bytes(&wire)).unwrap();
++        // The first write blocks, as on a stream stalled by a lost packet.
++        let wait = unblock.take();
++        if let Some(started) = started.take() {
++            started.send(()).unwrap();
++        }
++        async move {
++            match wait {
++                Some(wait) => wait.await.map_err(|_| ()),
++                None => Ok(()),
++            }
++        }
++    }));
++    ready.await.unwrap();
++
++    let (sent, received) = oneshot::channel();
++    let mut sent = Some(sent);
++    let fast = tokio::spawn(urgent.run(move |wire| {
++        sent.take().unwrap().send(wire_bytes(&wire)).unwrap();
++        async { Ok(()) }
++    }));
++    let delivered = tokio::time::timeout(std::time::Duration::from_secs(1), received)
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(delivered, b"audio");
++
++    release.send(()).unwrap();
++    drop(lanes);
++    main.await.unwrap().unwrap();
++    fast.await.unwrap().unwrap();
++    let mut main_rx = main_rx;
++    while let Ok(bytes) = main_rx.try_recv() {
++        main_lane.push(bytes);
++    }
++    assert_eq!(main_lane, [b"tile".to_vec(), b"cursor".to_vec()]);
++    assert_eq!(budget.available_permits(), BYTE_LIMIT);
++}
+diff --git a/code/apps/bpane-gateway/src/transport/link.rs b/code/apps/bpane-gateway/src/transport/link.rs
+--- a/code/apps/bpane-gateway/src/transport/link.rs
++++ b/code/apps/bpane-gateway/src/transport/link.rs
+@@ -33,6 +33,9 @@
+     pub congestion: CongestionController,
+     /// Initial congestion window in bytes; `None` keeps the controller's default.
+     pub initial_window: Option<u64>,
++    /// Send cursor and audio frames on a second, higher-priority stream to
++    /// viewers that ask for one. Off keeps every frame on the main stream.
++    pub urgent_stream: bool,
+ }
+ 
+ impl QuicLinkSettings {
+@@ -125,6 +128,7 @@
+             let settings = QuicLinkSettings {
+                 congestion: CongestionController::Bbr,
+                 initial_window: Some(window),
++                ..Default::default()
+             };
+             settings.validate().unwrap();
+             settings.transport_config();
+diff --git a/code/apps/bpane-gateway/src/transport/link_bench.rs b/code/apps/bpane-gateway/src/transport/link_bench.rs
+--- a/code/apps/bpane-gateway/src/transport/link_bench.rs
++++ b/code/apps/bpane-gateway/src/transport/link_bench.rs
+@@ -57,6 +57,7 @@
+     gap: Duration,
+     probe_after_tiles: usize,
+     segmentation_offload: bool,
++    urgent_stream: bool,
+     link: QuicLinkSettings,
+ }
+ 
+@@ -89,9 +90,11 @@
+             gap: Duration::from_millis(env_or("BPANE_LINK_BENCH_GAP_MS", 400)),
+             probe_after_tiles: env_or("BPANE_LINK_BENCH_PROBE_AFTER", tiles / 2),
+             segmentation_offload: env_or("BPANE_LINK_BENCH_GSO", 1u8) != 0,
++            urgent_stream: env_or("BPANE_LINK_BENCH_URGENT", 0u8) != 0,
+             link: QuicLinkSettings {
+                 congestion,
+                 initial_window,
++                ..Default::default()
+             },
+         }
+     }
+@@ -274,12 +277,42 @@
+         tokio::time::sleep(params.gap / 2).await;
+     }
+     Ok(())
++}
++
++fn record_probe(frame: &Frame, record: &StdMutex<Record>) {
++    if let Ok(CursorMessage::CursorMove { x, .. }) = CursorMessage::decode(&frame.payload) {
++        record
++            .lock()
++            .unwrap()
++            .probe_received
++            .insert(x, Instant::now());
++    }
+ }
+ 
++/// Reads cursor probes from the gateway's urgent stream, when it opens one.
++async fn urgent_reader(
++    connection: wtransport::Connection,
++    record: Arc<StdMutex<Record>>,
++) -> anyhow::Result<()> {
++    let mut recv = connection.accept_uni().await?;
++    let mut decoder = FrameDecoder::new();
++    let mut buffer = vec![0u8; 16 * 1024];
++    while let Some(read) = recv.read(&mut buffer).await? {
++        decoder.push(&buffer[..read])?;
++        while let Some(frame) = decoder.next_frame()? {
++            if frame.channel == ChannelId::Cursor {
++                record_probe(&frame, &record);
++            }
++        }
++    }
++    Ok(())
++}
++
+ async fn scripted_viewer(
+     port: u16,
+     certificate: wtransport::tls::Sha256Digest,
+     segmentation_offload: bool,
++    urgent_stream: bool,
+     ready: oneshot::Sender<()>,
+     record: Arc<StdMutex<Record>>,
+ ) -> anyhow::Result<()> {
+@@ -300,6 +333,9 @@
+     let connection = endpoint
+         .connect(format!("https://127.0.0.1:{port}/bench"))
+         .await?;
++    if urgent_stream {
++        tokio::spawn(urgent_reader(connection.clone(), record.clone()));
++    }
+     let (mut send, mut recv) = connection.accept_bi().await?;
+     // The viewer's first frame is its resize request (legacy profile).
+     send.write_all(
+@@ -341,17 +377,7 @@
+                     };
+                     send.write_all(&ack.to_frame().encode()).await?;
+                 }
+-                (ChannelId::Cursor, Some(0x01)) => {
+-                    if let Ok(CursorMessage::CursorMove { x, .. }) =
+-                        CursorMessage::decode(&frame.payload)
+-                    {
+-                        record
+-                            .lock()
+-                            .unwrap()
+-                            .probe_received
+-                            .insert(x, Instant::now());
+-                    }
+-                }
++                (ChannelId::Cursor, _) => record_probe(&frame, &record),
+                 _ => {}
+             }
+         }
+@@ -449,6 +475,7 @@
+     let socket_path = socket.to_str().unwrap().to_string();
+     let workspace = directory.path().join("files");
+     let (connection_tx, connection_rx) = std::sync::mpsc::channel();
++    let urgent_stream = params.urgent_stream;
+     let gateway = gateway_runtime.spawn(async move {
+         let request = endpoint.accept().await.await?;
+         let connection = request.accept().await?;
+@@ -500,6 +527,7 @@
+                 dgram_stats: Arc::new(DatagramStats::new()),
+                 transport_policy: policy.clone(),
+                 protocol: negotiated.protocol.clone(),
++                urgent_stream,
+             },
+             client.from_host,
+         );
+@@ -529,6 +557,7 @@
+         port,
+         certificate,
+         params.segmentation_offload,
++        params.urgent_stream,
+         ready_tx,
+         record.clone(),
+     ));
+@@ -576,6 +605,7 @@
+     let shows = params.shows as f64;
+     println!(
+         "LINK_BENCH {{\"label\":\"{}\",\"congestion\":\"{:?}\",\"initial_window\":{},\
++         \"urgent_stream\":{},\
+          \"tiles\":{},\"batch_bytes\":{},\"window\":{},\"shows\":{},\"batches\":{},\
+          \"show_ms\":{},\"ack_from_begin_ms\":{},\"ack_from_end_ms\":{},\
+          \"busy_probe_ms\":{},\"idle_probe_ms\":{},\
+@@ -588,6 +618,7 @@
+             .link
+             .initial_window
+             .map_or("null".into(), |window| window.to_string()),
++        params.urgent_stream,
+         params.tiles,
+         params.batch_bytes,
+         params.window,
+diff --git a/code/apps/bpane-gateway/src/transport/request.rs b/code/apps/bpane-gateway/src/transport/request.rs
+--- a/code/apps/bpane-gateway/src/transport/request.rs
++++ b/code/apps/bpane-gateway/src/transport/request.rs
+@@ -23,6 +23,9 @@
+     pub session_id: Uuid,
+     pub client_role: BrowserClientRole,
+     pub transport_policy: SessionTransportPolicy,
++    /// The viewer reads a server-opened unidirectional stream for cursor and
++    /// audio frames (`urgent_stream=1`). Older viewers never ask for it.
++    pub urgent_stream: bool,
+ }
+ 
+ pub(super) async fn validate_request_path(
+@@ -32,6 +35,7 @@
+     session_store: &SessionStore,
+ ) -> Result<ValidatedConnectRequest, RequestValidationError> {
+     let client_role = parsed_client_role(path);
++    let urgent_stream = query_flag(path, "urgent_stream");
+     match extract_connect_request(path)? {
+         ConnectRequest::SessionTicket { ticket } => {
+             let claims = connect_ticket_manager
+@@ -60,6 +64,7 @@
+                 session_id: claims.session_id,
+                 client_role,
+                 transport_policy,
++                urgent_stream,
+             })
+         }
+         ConnectRequest::BearerToken { token, session_id } => {
+@@ -83,6 +88,7 @@
+                 session_id,
+                 client_role,
+                 transport_policy,
++                urgent_stream,
+             })
+         }
+     }
+@@ -167,6 +173,17 @@
+     Ok(ConnectRequest::BearerToken { token, session_id })
+ }
+ 
++fn query_flag(path: &str, name: &str) -> bool {
++    path.split('?').nth(1).is_some_and(|query| {
++        query.split('&').any(|param| {
++            param
++                .strip_prefix(name)
++                .and_then(|rest| rest.strip_prefix('='))
++                == Some("1")
++        })
++    })
++}
++
+ fn parsed_client_role(path: &str) -> BrowserClientRole {
+     let Some(query) = path.split('?').nth(1) else {
+         return BrowserClientRole::Interactive;
+diff --git a/code/apps/bpane-gateway/src/transport/session_task.rs b/code/apps/bpane-gateway/src/transport/session_task.rs
+--- a/code/apps/bpane-gateway/src/transport/session_task.rs
++++ b/code/apps/bpane-gateway/src/transport/session_task.rs
+@@ -169,6 +169,7 @@
+             dgram_stats: dgram_stats.clone(),
+             transport_policy: transport_policy.clone(),
+             protocol: protocol.clone(),
++            urgent_stream: connect_request.urgent_stream,
+         },
+         from_host,
+     );
+diff --git a/code/apps/bpane-gateway/src/transport/tests/request.rs b/code/apps/bpane-gateway/src/transport/tests/request.rs
+--- a/code/apps/bpane-gateway/src/transport/tests/request.rs
++++ b/code/apps/bpane-gateway/src/transport/tests/request.rs
+@@ -106,6 +106,7 @@
+             session_id: session.id,
+             client_role: BrowserClientRole::Interactive,
+             transport_policy: SessionTransportPolicy::default(),
++            urgent_stream: false,
+         })
+     );
+ }
+@@ -135,8 +136,40 @@
+             session_id: session.id,
+             client_role: BrowserClientRole::Recorder,
+             transport_policy: SessionTransportPolicy::default(),
++            urgent_stream: false,
+         })
+     );
++}
++
++#[tokio::test]
++async fn validate_request_path_reads_the_urgent_stream_request_exactly() {
++    let validator = AuthValidator::from_hmac_secret(b"transport-request-secret".to_vec());
++    let ticket_manager = SessionConnectTicketManager::new(
++        b"transport-request-secret".to_vec(),
++        Duration::from_secs(300),
++    );
++    let token = validator.generate_token().unwrap();
++    let store = SessionStore::in_memory();
++    let principal = validator.authenticate(&token).await.unwrap();
++    let session = store
++        .create_session(&principal, empty_request(), SessionOwnerMode::Collaborative)
++        .await
++        .unwrap();
++    for (suffix, requested) in [
++        ("&urgent_stream=1", true),
++        ("&urgent_stream=1&_=7", true),
++        ("&urgent_stream=0", false),
++        ("&urgent_stream=10", false),
++        ("&urgent_streams=1", false),
++        ("&x_urgent_stream=1", false),
++        ("", false),
++    ] {
++        let path = format!("/session?token={token}&session_id={}{suffix}", session.id);
++        let request = validate_request_path(&path, &validator, &ticket_manager, &store)
++            .await
++            .unwrap();
++        assert_eq!(request.urgent_stream, requested, "{suffix}");
++    }
+ }
+ 
+ #[tokio::test]
+@@ -170,6 +203,7 @@
+             session_id: session.id,
+             client_role: BrowserClientRole::Interactive,
+             transport_policy: SessionTransportPolicy::default(),
++            urgent_stream: false,
+         })
+     );
+ }
+diff --git a/code/web/bpane-client/js/__tests__/session-runtime-factory.test.ts b/code/web/bpane-client/js/__tests__/session-runtime-factory.test.ts
+--- a/code/web/bpane-client/js/__tests__/session-runtime-factory.test.ts
++++ b/code/web/bpane-client/js/__tests__/session-runtime-factory.test.ts
+@@ -245,6 +245,9 @@
+ 
+     const bidiStream = {} as WebTransportBidirectionalStream;
+     await captured.transport.onStream(bidiStream);
++    const uniStream = {} as ReadableStream<Uint8Array>;
++    await captured.transport.onUniStream(uniStream);
++    expect(streamReaderRuntime.readStream).toHaveBeenCalledWith({ readable: uniStream });
+     captured.transport.onDatagram(framePayload);
+     captured.transport.onConnect();
+     captured.transport.onDisconnect('closed');
+diff --git a/code/web/bpane-client/js/__tests__/session-transport-runtime.test.ts b/code/web/bpane-client/js/__tests__/session-transport-runtime.test.ts
+--- a/code/web/bpane-client/js/__tests__/session-transport-runtime.test.ts
++++ b/code/web/bpane-client/js/__tests__/session-transport-runtime.test.ts
+@@ -198,7 +198,41 @@
+     const [url] = createTransport.mock.calls[0];
+     expect(url).toMatch(
+       /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&_=\d+\.\w+$/,
++    );
++  });
++
++  it('asks for the urgent stream only with a receiver and hands every one over', async () => {
++    const transport = {
++      ...createMockTransport(),
++      incomingUnidirectionalStreams: new MockReadableStream<ReadableStream<Uint8Array>>(),
++    };
++    const createTransport = vi.fn((url: string, options: WebTransportOptions) => {
++      void url;
++      void options;
++      return transport as unknown as WebTransport;
++    });
++    const onUniStream = vi.fn();
++    const { runtime } = createRuntime({ createTransport, onUniStream, pingIntervalMs: 1000 });
++
++    await runtime.connect({
++      gatewayUrl: 'https://localhost:4433',
++      token: 'test-token',
++      clientRole: 'recorder',
++    });
++
++    const [url] = createTransport.mock.calls[0];
++    expect(url).toMatch(
++      /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&urgent_stream=1&_=\d+\.\w+$/,
+     );
++    const urgent = new MockReadableStream<Uint8Array>() as unknown as ReadableStream<Uint8Array>;
++    transport.incomingUnidirectionalStreams.pushValue(urgent);
++    await vi.waitFor(() => expect(onUniStream).toHaveBeenCalledWith(urgent));
++
++    const plain = createRuntime({ createTransport, pingIntervalMs: 1000 });
++    await plain.runtime.connect({ gatewayUrl: 'https://localhost:4433', token: 'test-token' });
++    expect(createTransport.mock.calls[1][0]).not.toContain('urgent_stream');
++    runtime.disconnect();
++    plain.runtime.disconnect();
+   });
+ 
+   it('passes server certificate hashes when fetch returns a valid hash', async () => {
+diff --git a/code/web/bpane-client/js/__tests__/session.test.ts b/code/web/bpane-client/js/__tests__/session.test.ts
+--- a/code/web/bpane-client/js/__tests__/session.test.ts
++++ b/code/web/bpane-client/js/__tests__/session.test.ts
+@@ -506,7 +506,7 @@
+       expect(globalThis.WebTransport).toHaveBeenCalledOnce();
+       const [url, opts] = (globalThis.WebTransport as ReturnType<typeof vi.fn>).mock.calls[0];
+       // URL includes token and a unique nonce to prevent QUIC connection pooling
+-      expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&_=\d+\.\w+$/);
++      expect(url).toMatch(/^https:\/\/localhost:4433\?access_token=test-token&urgent_stream=1&_=\d+\.\w+$/);
+       expect(opts).toEqual({});
+     });
+ 
+@@ -515,7 +515,7 @@
+       expect(globalThis.WebTransport).toHaveBeenCalledOnce();
+       const [url] = (globalThis.WebTransport as ReturnType<typeof vi.fn>).mock.calls[0];
+       expect(url).toMatch(
+-        /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&_=\d+\.\w+$/,
++        /^https:\/\/localhost:4433\?access_token=test-token&client_role=recorder&urgent_stream=1&_=\d+\.\w+$/,
+       );
+     });
+ 
+diff --git a/code/web/bpane-client/js/session-runtime-factory.ts b/code/web/bpane-client/js/session-runtime-factory.ts
+--- a/code/web/bpane-client/js/session-runtime-factory.ts
++++ b/code/web/bpane-client/js/session-runtime-factory.ts
+@@ -269,6 +269,8 @@
+       onDisconnect: params.context.onDisconnect,
+       onError: params.context.onError,
+       onStream: params.context.handleStream,
++      // Cursor and audio frames on their own stream, when the gateway offers one.
++      onUniStream: (stream) => streamReaderRuntime.readStream({ readable: stream }),
+       onDatagram: (datagram) => {
+         params.stats.recordRx(CH_VIDEO, datagram.byteLength);
+         params.stats.videoDatagramsRx += 1;
+diff --git a/code/web/bpane-client/js/session-stream-reader-runtime.ts b/code/web/bpane-client/js/session-stream-reader-runtime.ts
+--- a/code/web/bpane-client/js/session-stream-reader-runtime.ts
++++ b/code/web/bpane-client/js/session-stream-reader-runtime.ts
+@@ -20,7 +20,8 @@
+     this.onReadError = input.onReadError;
+   }
+ 
+-  async readStream(stream: WebTransportBidirectionalStream): Promise<void> {
++  /** Reads the frames of one stream: the main stream or the urgent stream. */
++  async readStream(stream: { readable: ReadableStream }): Promise<void> {
+     const reader = stream.readable.getReader();
+     let buffer = new Uint8Array(128 * 1024);
+     let bufferLength = 0;
+diff --git a/code/web/bpane-client/js/session-transport-runtime.ts b/code/web/bpane-client/js/session-transport-runtime.ts
+--- a/code/web/bpane-client/js/session-transport-runtime.ts
++++ b/code/web/bpane-client/js/session-transport-runtime.ts
+@@ -6,6 +6,12 @@
+   onDisconnect?: (reason: string) => void;
+   onError?: (error: Error) => void;
+   onStream?: (stream: WebTransportBidirectionalStream) => void | Promise<void>;
++  /**
++   * Receives the streams the gateway opens to this viewer. Given, the viewer
++   * asks for the urgent stream (cursor and audio frames apart from tiles);
++   * a gateway that does not offer one ignores the request.
++   */
++  onUniStream?: (stream: ReadableStream<Uint8Array>) => void | Promise<void>;
+   onDatagram?: (datagram: Uint8Array) => void;
+   onDatagramReadError?: (error: unknown) => void;
+   sendPing?: () => void;
+@@ -31,6 +37,7 @@
+   private readonly onDisconnect?: (reason: string) => void;
+   private readonly onError?: (error: Error) => void;
+   private readonly onStream?: (stream: WebTransportBidirectionalStream) => void | Promise<void>;
++  private readonly onUniStream?: (stream: ReadableStream<Uint8Array>) => void | Promise<void>;
+   private readonly onDatagram?: (datagram: Uint8Array) => void;
+   private readonly onDatagramReadError?: (error: unknown) => void;
+   private readonly sendPing?: () => void;
+@@ -50,6 +57,7 @@
+     this.onDisconnect = input.onDisconnect;
+     this.onError = input.onError;
+     this.onStream = input.onStream;
++    this.onUniStream = input.onUniStream;
+     this.onDatagram = input.onDatagram;
+     this.onDatagramReadError = input.onDatagramReadError;
+     this.sendPing = input.sendPing;
+@@ -70,9 +78,8 @@
+     }
+     const queryParam = connectTicket ? 'session_ticket' : 'access_token';
+     const queryValue = connectTicket ?? accessToken!;
+-    const extraParams = options.clientRole === 'recorder'
+-      ? '&client_role=recorder'
+-      : '';
++    const extraParams = (options.clientRole === 'recorder' ? '&client_role=recorder' : '')
++      + (this.onUniStream ? '&urgent_stream=1' : '');
+     const url = `${options.gatewayUrl}?${queryParam}=${encodeURIComponent(queryValue)}${extraParams}&_=${nonce}`;
+     const certHash = options.certHashUrl ? await this.fetchCertHash(options.certHashUrl) : null;
+ 
+@@ -101,6 +108,7 @@
+       });
+ 
+       void this.readStreams(transport);
++      void this.readUniStreams(transport);
+       void this.readDatagrams(transport);
+       this.startPingTimer();
+     } catch (error) {
+@@ -184,6 +192,30 @@
+     }
+   }
+ 
++  private async readUniStreams(transport: WebTransport): Promise<void> {
++    if (!this.onUniStream || !transport.incomingUnidirectionalStreams) {
++      return;
++    }
++    const reader = transport.incomingUnidirectionalStreams.getReader();
++    try {
++      while (this.connected) {
++        const { value, done } = await reader.read();
++        if (done) {
++          break;
++        }
++        if (value) {
++          void this.onUniStream(value as ReadableStream<Uint8Array>);
++        }
++      }
++    } catch (error) {
++      if (!this.connected) {
++        return;
++      }
++      const runtimeError = error instanceof Error ? error : new Error(String(error));
++      this.onError?.(runtimeError);
++    }
++  }
++
+   private async readDatagrams(transport: WebTransport): Promise<void> {
+     const reader = transport.datagrams.readable.getReader();
+     try {

@@ -13,6 +13,9 @@ pub struct PresentClock {
     epoch_us: u64,
     last_us: u64,
     hz: u32,
+    /// Lowest counter value reported. Zero unless a tick was pulled in, and
+    /// then at most one ahead of the value derived from time.
+    floor_msc: u64,
     events: [Option<Event>; CAPACITY],
 }
 
@@ -23,6 +26,7 @@ impl PresentClock {
             epoch_us,
             last_us: epoch_us,
             hz,
+            floor_msc: 0,
             events: [None; CAPACITY],
         })
     }
@@ -33,7 +37,12 @@ impl PresentClock {
         self.last_us = self.last_us.max(now_us);
         let elapsed = u128::from(self.last_us - self.epoch_us);
         let msc = (elapsed * u128::from(self.hz) / 1_000_000) as u64;
-        (self.last_us, msc)
+        (self.last_us, msc.max(self.floor_msc))
+    }
+
+    /// One refresh period in microseconds, rounded up.
+    pub fn period_us(&self) -> u64 {
+        1_000_000u64.div_ceil(u64::from(self.hz))
     }
 
     /// Queues `id` for `target` MSC; `false` when full or `id` is already queued.
@@ -60,6 +69,32 @@ impl PresentClock {
         }
     }
 
+    /// The lowest queued target, if any event is queued.
+    fn earliest_target(&self) -> Option<u64> {
+        self.events.iter().flatten().map(|event| event.target).min()
+    }
+
+    /// Whether the earliest queued event waits for exactly the tick after
+    /// the current one.
+    pub fn awaits_next_tick(&mut self, now_us: u64) -> bool {
+        let (_, msc) = self.sample(now_us);
+        self.earliest_target()
+            .is_some_and(|target| msc.checked_add(1) == Some(target))
+    }
+
+    /// Starts the next tick at `now_us` instead of at its time-derived moment
+    /// when the earliest queued event waits for exactly that tick; `true` if
+    /// it did. Later ticks keep their times, so the counter is never more
+    /// than one ahead of time as long as calls are at least a period apart.
+    pub fn pull_in(&mut self, now_us: u64) -> bool {
+        if !self.awaits_next_tick(now_us) {
+            return false;
+        }
+        let (_, msc) = self.sample(now_us);
+        self.floor_msc = msc.saturating_add(1);
+        true
+    }
+
     /// Removes the earliest event due at `now_us` as `(id, ust, msc)`.
     pub fn pop_due(&mut self, now_us: u64) -> Option<(u64, u64, u64)> {
         let (ust, msc) = self.sample(now_us);
@@ -76,10 +111,13 @@ impl PresentClock {
 
     /// Milliseconds until the next event (1–1000), or 0 when nothing is queued.
     pub fn delay_ms(&mut self, now_us: u64) -> u32 {
-        let (ust, _) = self.sample(now_us);
-        let Some(target) = self.events.iter().flatten().map(|event| event.target).min() else {
+        let (ust, msc) = self.sample(now_us);
+        let Some(target) = self.earliest_target() else {
             return 0; // No idle timer: an idle display should not wake at 60 Hz.
         };
+        if target <= msc {
+            return 1; // Due already, also when its tick was pulled in.
+        }
         let due = u128::from(target)
             .saturating_mul(1_000_000)
             .div_ceil(u128::from(self.hz))

@@ -1,0 +1,606 @@
+diff --git a/code/web/bpane-client/js/__tests__/tile-predecoder.test.ts b/code/web/bpane-client/js/__tests__/tile-predecoder.test.ts
+new file mode 100644
+index 0000000..fb44246
+--- /dev/null
++++ b/code/web/bpane-client/js/__tests__/tile-predecoder.test.ts
+@@ -0,0 +1,226 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++import { TilePredecoder, createTaskScheduler } from '../render/tile-predecoder.js';
++import { TileCompositor } from '../tile-compositor.js';
++import { QoiTileRenderer } from '../render/qoi-tile-renderer.js';
++import { ZstdTileRenderer } from '../render/zstd-tile-renderer.js';
++import { installCanvasGetContextMock } from './canvas-test-helpers.js';
++
++/** Tasks run only when the test says so, to pin down ordering against microtasks. */
++function manualScheduler() {
++  const tasks: (() => void)[] = [];
++  return {
++    schedule: (run: () => void) => { tasks.push(run); },
++    runAll: () => { while (tasks.length) tasks.shift()!(); },
++    runOne: () => { tasks.shift()?.(); },
++    get size() { return tasks.length; },
++  };
++}
++
++/** Lets every queued microtask (batch application included) finish. */
++const settle = () => new Promise<void>((resolve) => { setTimeout(resolve, 0); });
++
++// 1x1 opaque QOI pixel (r,g,b) followed by the end marker.
++function qoiPixel(r: number, g: number, b: number): Uint8Array {
++  return new Uint8Array([0x71, 0x6f, 0x69, 0x66, 0, 0, 0, 1, 0, 0, 0, 1, 4, 0, 0xfe, r, g, b, 0, 0, 0, 0, 0, 0, 0, 1]);
++}
++
++afterEach(() => {
++  vi.useRealTimers();
++  vi.restoreAllMocks();
++});
++
++describe('TilePredecoder', () => {
++  it('decodes in a later task, never while the payload is being parsed', () => {
++    const tasks = manualScheduler();
++    const decode = vi.fn((data: Uint8Array) => data.length);
++    const predecoder = new TilePredecoder({ qoi: decode }, tasks.schedule);
++    const a = new Uint8Array(3), b = new Uint8Array(5);
++    predecoder.add('qoi', a);
++    predecoder.add('qoi', b);
++    expect(decode).not.toHaveBeenCalled();
++    expect(tasks.size).toBe(1);
++    tasks.runAll();
++    expect(decode).toHaveBeenCalledTimes(2);
++    expect(predecoder.take(a)).toBe(3);
++    expect(predecoder.take(b)).toBe(5);
++    expect(predecoder.take(b)).toBeUndefined();
++    expect(predecoder.stats).toEqual({ predecoded: 2, used: 2, decodedLate: 0 });
++  });
++
++  it('leaves payloads taken before their task to the caller and skips them later', () => {
++    const tasks = manualScheduler();
++    const decode = vi.fn(() => 'pixels');
++    const predecoder = new TilePredecoder({ zstd: decode }, tasks.schedule);
++    const data = new Uint8Array(1);
++    predecoder.add('zstd', data);
++    expect(predecoder.take(data)).toBeUndefined();
++    tasks.runAll();
++    expect(decode).not.toHaveBeenCalled();
++    expect(predecoder.stats.decodedLate).toBe(1);
++  });
++
++  it('stops each task after its time budget and continues in the next one', () => {
++    const tasks = manualScheduler();
++    let now = 0;
++    const decode = vi.fn(() => { now += 3; return 1; });
++    const predecoder = new TilePredecoder({ qoi: decode }, tasks.schedule, () => now);
++    for (let i = 0; i < 5; i++) predecoder.add('qoi', new Uint8Array(1));
++    expect(tasks.size).toBe(1);
++    tasks.runOne();
++    expect(decode).toHaveBeenCalledTimes(2);
++    expect(tasks.size).toBe(1);
++    tasks.runAll();
++    expect(decode).toHaveBeenCalledTimes(5);
++  });
++
++  it('forgets queued work on clear and ignores tasks of the old generation', () => {
++    const tasks = manualScheduler();
++    const decode = vi.fn(() => 1);
++    const predecoder = new TilePredecoder({ qoi: decode }, tasks.schedule);
++    const data = new Uint8Array(1);
++    predecoder.add('qoi', data);
++    predecoder.clear();
++    tasks.runAll();
++    expect(decode).not.toHaveBeenCalled();
++    expect(predecoder.take(data)).toBeUndefined();
++  });
++
++  it('leaves a payload whose decoder throws to be decoded, and reported, in order', () => {
++    const tasks = manualScheduler();
++    const predecoder = new TilePredecoder({ zstd: () => { throw new Error('corrupt'); } }, tasks.schedule);
++    const data = new Uint8Array(1);
++    predecoder.add('zstd', data);
++    tasks.runAll();
++    expect(predecoder.take(data)).toBeUndefined();
++  });
++
++  it('ignores kinds without a decoder', () => {
++    const tasks = manualScheduler();
++    const predecoder = new TilePredecoder({}, tasks.schedule);
++    predecoder.add('qoi', new Uint8Array(1));
++    expect(tasks.size).toBe(0);
++  });
++
++  it('posts real tasks that do not keep a Node test process alive', async () => {
++    const schedule = createTaskScheduler();
++    const ran = await new Promise<boolean>((resolve) => schedule(() => resolve(true)));
++    expect(ran).toBe(true);
++  });
++});
++
++describe('TileCompositor decoding ahead', () => {
++  const grid = { tileSize: 1, cols: 4, rows: 1, screenW: 4, screenH: 1 };
++
++  beforeEach(() => {
++    // jsdom has no ImageData; the renderers only need its three fields.
++    vi.stubGlobal('ImageData', class {
++      constructor(public data: Uint8ClampedArray, public width: number, public height: number) {}
++    });
++  });
++  afterEach(() => { vi.unstubAllGlobals(); });
++
++  function setup(tasks = manualScheduler()) {
++    installCanvasGetContextMock();
++    const qoi = new QoiTileRenderer();
++    const decode = vi.spyOn(qoi, 'decode');
++    const compositor = new TileCompositor(undefined, undefined, undefined, qoi, undefined, undefined,
++      { predecodeScheduler: tasks.schedule });
++    const ctx = { putImageData: vi.fn(), fillRect: vi.fn(), fillStyle: '', canvas: { width: 4, height: 1 } };
++    compositor.setContext(ctx as unknown as CanvasRenderingContext2D);
++    return { compositor, ctx, decode, tasks };
++  }
++
++  it('acknowledges a batch before any tile of the next batch is decoded', async () => {
++    // The real task scheduler: one read's worth of commands is parsed synchronously.
++    const { compositor, decode } = setup({ schedule: createTaskScheduler() } as ReturnType<typeof manualScheduler>);
++    const events: string[] = [];
++    decode.mockImplementation((data) => { events.push(`decode ${data[15]}`); return QoiTileRenderer.prototype.decode.call(null, data); });
++    compositor.setGpuAckHandler((payload) => events.push(`ack ${payload[10]}`));
++    compositor.processCommand({ type: 'grid-config', config: grid });
++    compositor.processCommand({ type: 'gpu-begin', epoch: 3n, frameSeq: 1 });
++    compositor.processCommand({ type: 'qoi', col: 0, row: 0, hash: 11n, data: qoiPixel(1, 0, 0) });
++    await settle(); // an earlier read: decoded ahead in its own task
++    expect(events).toEqual(['decode 1']);
++    compositor.processCommand({ type: 'qoi', col: 1, row: 0, hash: 12n, data: qoiPixel(2, 0, 0) });
++    compositor.processCommand({ type: 'batch-end', frameSeq: 1 });
++    compositor.processCommand({ type: 'gpu-begin', epoch: 3n, frameSeq: 2 });
++    compositor.processCommand({ type: 'qoi', col: 2, row: 0, hash: 13n, data: qoiPixel(3, 0, 0) });
++    await settle();
++    // Tile 2 arrived with its BatchEnd, so the batch decoded it; tile 3 waited for the ACK.
++    expect(events).toEqual(['decode 1', 'decode 2', 'ack 1', 'decode 3']);
++    compositor.processCommand({ type: 'batch-end', frameSeq: 2 });
++    await settle();
++    expect(events).toEqual(['decode 1', 'decode 2', 'ack 1', 'decode 3', 'ack 2']);
++    expect(compositor.stats.qoiDecodes).toBe(3);
++  });
++
++  it('draws the same pixels and cache state with or without decoding ahead', async () => {
++    const draws = async (ahead: boolean) => {
++      const { compositor, ctx, tasks } = setup();
++      compositor.processCommand({ type: 'grid-config', config: grid });
++      const tiles = [qoiPixel(9, 8, 7), qoiPixel(9, 8, 7), new Uint8Array([1, 2, 3]), qoiPixel(5, 5, 5)];
++      tiles.forEach((data, col) => compositor.processCommand({ type: 'qoi', col, row: 0, hash: col === 1 ? 21n : BigInt(20 + col), data }));
++      compositor.processCommand({ type: 'cache-hit', col: 3, row: 0, hash: 21n });
++      if (ahead) tasks.runAll();
++      const misses: unknown[] = [];
++      compositor.setCacheMissHandler((event) => misses.push(event));
++      compositor.processCommand({ type: 'batch-end', frameSeq: 5 });
++      await settle();
++      const puts = ctx.putImageData.mock.calls.map(([image, x, y]) => [Array.from((image as ImageData).data), x, y]);
++      return { puts, misses, size: compositor.getCache().size, stats: { ...compositor.stats } };
++    };
++    const late = await draws(false);
++    const early = await draws(true);
++    expect(early).toEqual(late);
++    expect(late.misses).toEqual([{ frameSeq: 5, col: 2, row: 0, hash: 22n }]);
++  });
++
++  it('does not decode ahead while waiting for a snapshot, and drops queued work on a new grid', async () => {
++    const { compositor, decode, tasks } = setup();
++    compositor.setCacheMissHandler(vi.fn());
++    compositor.processCommand({ type: 'grid-config', config: grid });
++    compositor.processCommand({ type: 'cache-hit', col: 0, row: 0, hash: 404n });
++    compositor.processCommand({ type: 'batch-end', frameSeq: 1 });
++    await settle();
++    compositor.processCommand({ type: 'qoi', col: 1, row: 0, hash: 31n, data: qoiPixel(1, 1, 1) });
++    expect(tasks.size).toBe(0);
++    compositor.processCommand({ type: 'grid-config', config: grid });
++    compositor.processCommand({ type: 'qoi', col: 1, row: 0, hash: 32n, data: qoiPixel(2, 2, 2) });
++    compositor.processCommand({ type: 'grid-config', config: grid });
++    tasks.runAll();
++    expect(decode).not.toHaveBeenCalled();
++  });
++
++  it('decodes Zstd payloads ahead with the renderer’s own decompressor', async () => {
++    installCanvasGetContextMock();
++    const tasks = manualScheduler();
++    const decompress = vi.fn(() => new Uint8Array([1, 2, 3, 255]));
++    const compositor = new TileCompositor(undefined, undefined, undefined, undefined, new ZstdTileRenderer(decompress),
++      undefined, { predecodeScheduler: tasks.schedule });
++    const ctx = { putImageData: vi.fn(), canvas: { width: 4, height: 1 } };
++    compositor.setContext(ctx as unknown as CanvasRenderingContext2D);
++    compositor.processCommand({ type: 'grid-config', config: grid });
++    compositor.processCommand({ type: 'zstd', col: 0, row: 0, hash: 41n, data: new Uint8Array([7]) });
++    tasks.runAll();
++    expect(decompress).toHaveBeenCalledTimes(1);
++    compositor.processCommand({ type: 'batch-end', frameSeq: 1 });
++    await settle();
++    expect(decompress).toHaveBeenCalledTimes(1);
++    expect(ctx.putImageData).toHaveBeenCalledTimes(1);
++  });
++
++  it('can be turned off, decoding only while applying', async () => {
++    installCanvasGetContextMock();
++    const qoi = new QoiTileRenderer();
++    const decode = vi.spyOn(qoi, 'decode');
++    const compositor = new TileCompositor(undefined, undefined, undefined, qoi, undefined, undefined, { predecodeScheduler: null });
++    compositor.setContext({ putImageData: vi.fn(), canvas: { width: 4, height: 1 } } as unknown as CanvasRenderingContext2D);
++    compositor.processCommand({ type: 'grid-config', config: grid });
++    compositor.processCommand({ type: 'qoi', col: 0, row: 0, hash: 51n, data: qoiPixel(1, 2, 3) });
++    await new Promise((resolve) => setTimeout(resolve, 5));
++    expect(decode).not.toHaveBeenCalled();
++    compositor.processCommand({ type: 'batch-end', frameSeq: 1 });
++    await settle();
++    expect(decode).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/code/web/bpane-client/js/render/qoi-tile-renderer.ts b/code/web/bpane-client/js/render/qoi-tile-renderer.ts
+index a2d88a5..1fe138f 100644
+--- a/code/web/bpane-client/js/render/qoi-tile-renderer.ts
++++ b/code/web/bpane-client/js/render/qoi-tile-renderer.ts
+@@ -1,4 +1,4 @@
+-import { decodeQoi } from '../qoi.js';
++import { decodeQoi, type DecodedQoi } from '../qoi.js';
+ import type { TileCache } from '../tile-cache.js';
+ import type { WebGLTileRenderer } from '../webgl-compositor.js';
+ import { drawCachedTile } from './cache-hit-tile-renderer.js';
+@@ -10,6 +10,11 @@ export type QoiTileDrawResult =
+   | { kind: 'skipped'; reason: 'offscreen' | 'no-output' | 'stale' };
+ 
+ export class QoiTileRenderer {
++  /** Pure decode of one payload; null when malformed. Safe to run ahead of drawing. */
++  decode(data: Uint8Array): DecodedQoi | null {
++    return decodeQoi(data);
++  }
++
+   draw(args: {
+     cache: TileCache;
+     hash: bigint;
+@@ -18,8 +23,10 @@ export class QoiTileRenderer {
+     ctx: CanvasRenderingContext2D | null;
+     glRenderer: WebGLTileRenderer | null;
+     shouldDraw?: () => boolean;
++    /** `decode(data)` done earlier; undefined decodes here. */
++    predecoded?: DecodedQoi | null;
+   }): QoiTileDrawResult {
+-    const { cache, hash, data, rect, ctx, glRenderer, shouldDraw } = args;
++    const { cache, hash, data, rect, ctx, glRenderer, shouldDraw, predecoded } = args;
+     if (!ctx && !glRenderer) {
+       return { kind: 'skipped', reason: 'no-output' };
+     }
+@@ -36,7 +43,7 @@ export class QoiTileRenderer {
+       return { kind: 'drawn', redundant: true, decodedBytes: data.byteLength };
+     }
+ 
+-    const decoded = decodeQoi(data);
++    const decoded = predecoded !== undefined ? predecoded : this.decode(data);
+     if (shouldDraw && !shouldDraw()) return { kind: 'skipped', reason: 'stale' };
+     if (!decoded) {
+       return { kind: 'miss', reason: 'decode-failed' };
+diff --git a/code/web/bpane-client/js/render/tile-draw-runtime.ts b/code/web/bpane-client/js/render/tile-draw-runtime.ts
+index 9130e06..a10bd9e 100644
+--- a/code/web/bpane-client/js/render/tile-draw-runtime.ts
++++ b/code/web/bpane-client/js/render/tile-draw-runtime.ts
+@@ -42,10 +42,18 @@ type CacheHitTileRendererLike = {
+ 
+ type QoiTileRendererLike = {
+   draw(args: Parameters<QoiTileRenderer['draw']>[0]): QoiTileDrawResult;
++  decode?(data: Uint8Array): ReturnType<QoiTileRenderer['decode']>;
+ };
+ 
+ type ZstdTileRendererLike = {
+   draw(args: Parameters<ZstdTileRenderer['draw']>[0]): ZstdTileDrawResult;
++  decode?(data: Uint8Array): ReturnType<ZstdTileRenderer['decode']>;
++};
++
++/** Pure payload decoders of the active renderers, for decoding ahead of a batch. */
++export type TilePayloadDecoders = {
++  qoi?: (data: Uint8Array) => ReturnType<QoiTileRenderer['decode']>;
++  zstd?: (data: Uint8Array) => ReturnType<ZstdTileRenderer['decode']>;
+ };
+ 
+ type CanvasScrollCopyRendererLike = {
+@@ -93,6 +101,14 @@ export class TileDrawRuntime {
+     return this.stats;
+   }
+ 
++  getPayloadDecoders(): TilePayloadDecoders {
++    const qoi = this.qoiTileRenderer, zstd = this.zstdTileRenderer;
++    return {
++      qoi: qoi.decode ? (data) => qoi.decode!(data) : undefined,
++      zstd: zstd.decode ? (data) => zstd.decode!(data) : undefined,
++    };
++  }
++
+   setContext(ctx: CanvasRenderingContext2D | null): void {
+     this.ctx = ctx;
+   }
+@@ -229,7 +245,8 @@ export class TileDrawRuntime {
+     }
+   }
+ 
+-  drawQoi(col: number, row: number, hash: bigint, data: Uint8Array, shouldDraw: () => boolean, frameSeq = 0): void {
++  drawQoi(col: number, row: number, hash: bigint, data: Uint8Array, shouldDraw: () => boolean, frameSeq = 0,
++    predecoded?: ReturnType<QoiTileRenderer['decode']>): void {
+     const result = this.qoiTileRenderer.draw({
+       cache: this.cache,
+       hash,
+@@ -238,6 +255,7 @@ export class TileDrawRuntime {
+       ctx: this.ctx,
+       glRenderer: this.glRenderer,
+       shouldDraw,
++      predecoded,
+     });
+ 
+     if (result.kind === 'drawn' || result.kind === 'cached') {
+@@ -258,7 +276,8 @@ export class TileDrawRuntime {
+     }
+   }
+ 
+-  drawZstd(col: number, row: number, hash: bigint, data: Uint8Array, shouldDraw: () => boolean, frameSeq = 0): void {
++  drawZstd(col: number, row: number, hash: bigint, data: Uint8Array, shouldDraw: () => boolean, frameSeq = 0,
++    predecoded?: ReturnType<ZstdTileRenderer['decode']>): void {
+     const result = this.zstdTileRenderer.draw({
+       cache: this.cache,
+       hash,
+@@ -267,6 +286,7 @@ export class TileDrawRuntime {
+       ctx: this.ctx,
+       glRenderer: this.glRenderer,
+       shouldDraw,
++      predecoded,
+     });
+ 
+     if (result.kind === 'drawn' || result.kind === 'cached') {
+diff --git a/code/web/bpane-client/js/render/tile-predecoder.ts b/code/web/bpane-client/js/render/tile-predecoder.ts
+new file mode 100644
+index 0000000..8d63ab2
+--- /dev/null
++++ b/code/web/bpane-client/js/render/tile-predecoder.ts
+@@ -0,0 +1,116 @@
++/**
++ * Decodes QOI/Zstd tile payloads while the rest of their batch is still
++ * arriving, so that applying a batch after its BatchEnd costs only the draws.
++ *
++ * Decoding is a pure function of the payload bytes, so doing it early cannot
++ * change pixels. Everything with an order or state contract stays where it was:
++ * cache lookups and insertions, size checks, misses and drawing happen when the
++ * batch is applied, in command order. A payload not decoded in time (or whose
++ * decoder threw) is decoded there exactly as before, so nothing waits for this.
++ *
++ * Work runs in its own task, never in the microtask that parsed the payload:
++ * a batch whose BatchEnd was parsed is applied (and its GPU lease acknowledged)
++ * in that microtask checkpoint, before any tile of a later batch is decoded.
++ * Each task stops after a small time budget so input and stream reads interleave.
++ */
++
++export type TilePredecodeKind = 'qoi' | 'zstd';
++
++type Entry = { kind: TilePredecodeKind; data: Uint8Array; state: 'queued' | 'decoded' | 'consumed'; result: unknown };
++
++export type TilePredecodeScheduler = (run: () => void) => void;
++
++const SLICE_MS = 4;
++
++/** Posts a task: a message has no nested-timer clamp, unlike setTimeout. */
++export function createTaskScheduler(): TilePredecodeScheduler {
++  if (typeof MessageChannel !== 'function') return (run) => { setTimeout(run, 0); };
++  const channel = new MessageChannel();
++  const queue: (() => void)[] = [];
++  channel.port1.onmessage = () => { queue.shift()?.(); };
++  // Node test environments: an idle port must not keep the process alive.
++  (channel.port1 as { unref?: () => void }).unref?.();
++  (channel.port2 as { unref?: () => void }).unref?.();
++  return (run) => {
++    queue.push(run);
++    channel.port2.postMessage(null);
++  };
++}
++
++export class TilePredecoder {
++  private queue: Entry[] = [];
++  private head = 0;
++  // Weak: a batch the sequencer skips never takes its entries; they go with its commands.
++  private byData = new WeakMap<Uint8Array, Entry>();
++  private scheduled = false;
++  private generation = 0;
++  readonly stats = { predecoded: 0, used: 0, decodedLate: 0 };
++
++  constructor(
++    private readonly decoders: Partial<Record<TilePredecodeKind, (data: Uint8Array) => unknown>>,
++    private readonly schedule: TilePredecodeScheduler = createTaskScheduler(),
++    private readonly now: () => number = () => performance.now(),
++  ) {}
++
++  /** Queue a payload. Its bytes belong to one command and are never mutated. */
++  add(kind: TilePredecodeKind, data: Uint8Array): void {
++    if (!this.decoders[kind] || this.byData.has(data)) return;
++    const entry: Entry = { kind, data, state: 'queued', result: undefined };
++    this.queue.push(entry);
++    this.byData.set(data, entry);
++    if (this.scheduled) return;
++    this.scheduled = true;
++    const generation = this.generation;
++    this.schedule(() => this.run(generation));
++  }
++
++  /**
++   * The decoded result for this payload, or undefined when it has not been
++   * decoded (the caller decodes it itself). Either way the entry is consumed.
++   */
++  take(data: Uint8Array): unknown {
++    const entry = this.byData.get(data);
++    if (!entry) return undefined;
++    this.byData.delete(data);
++    const result = entry.state === 'decoded' ? entry.result : undefined;
++    if (entry.state === 'decoded') this.stats.used++;
++    else this.stats.decodedLate++;
++    entry.state = 'consumed';
++    entry.result = undefined;
++    return result;
++  }
++
++  /** Forget everything queued: the batches it belonged to will not be applied. */
++  clear(): void {
++    this.generation++;
++    this.queue = [];
++    this.head = 0;
++    this.byData = new WeakMap();
++    this.scheduled = false;
++  }
++
++  private run(generation: number): void {
++    if (generation !== this.generation) return;
++    const deadline = this.now() + SLICE_MS;
++    while (this.head < this.queue.length) {
++      const entry = this.queue[this.head];
++      this.queue[this.head++] = undefined as unknown as Entry;
++      if (entry.state !== 'queued') continue;
++      try {
++        entry.result = this.decoders[entry.kind]!(entry.data);
++        entry.state = 'decoded';
++        this.stats.predecoded++;
++      } catch {
++        // Leave it queued-but-undecoded: applying it reports the failure in order.
++      }
++      if (this.now() >= deadline) break;
++    }
++    if (this.head < this.queue.length) {
++      this.schedule(() => this.run(generation));
++      return;
++    }
++    this.queue = [];
++    this.head = 0;
++    this.scheduled = false;
++  }
++}
+diff --git a/code/web/bpane-client/js/render/zstd-tile-renderer.ts b/code/web/bpane-client/js/render/zstd-tile-renderer.ts
+index 22f2fe6..e3c668a 100644
+--- a/code/web/bpane-client/js/render/zstd-tile-renderer.ts
++++ b/code/web/bpane-client/js/render/zstd-tile-renderer.ts
+@@ -17,6 +17,15 @@ export class ZstdTileRenderer {
+     this.decompressFn = decompressFn;
+   }
+ 
++  /** Pure decompression of one payload; null when it fails. Safe to run ahead of drawing. */
++  decode(data: Uint8Array): Uint8Array | null {
++    try {
++      return this.decompressFn(data);
++    } catch {
++      return null;
++    }
++  }
++
+   draw(args: {
+     cache: TileCache;
+     hash: bigint;
+@@ -25,8 +34,10 @@ export class ZstdTileRenderer {
+     ctx: CanvasRenderingContext2D | null;
+     glRenderer: WebGLTileRenderer | null;
+     shouldDraw?: () => boolean;
++    /** `decode(data)` done earlier; undefined decodes here. */
++    predecoded?: Uint8Array | null;
+   }): ZstdTileDrawResult {
+-    const { cache, hash, data, rect, ctx, glRenderer, shouldDraw } = args;
++    const { cache, hash, data, rect, ctx, glRenderer, shouldDraw, predecoded } = args;
+     if (!ctx && !glRenderer) {
+       return { kind: 'skipped', reason: 'no-output' };
+     }
+@@ -43,14 +54,9 @@ export class ZstdTileRenderer {
+       return { kind: 'drawn', redundant: true, encodedBytes: data.byteLength };
+     }
+ 
+-    let decompressed: Uint8Array;
+-    try {
+-      decompressed = this.decompressFn(data);
+-    } catch {
+-      if (shouldDraw && !shouldDraw()) return { kind: 'skipped', reason: 'stale' };
+-      return { kind: 'miss', reason: 'decode-failed' };
+-    }
++    const decompressed = predecoded !== undefined ? predecoded : this.decode(data);
+     if (shouldDraw && !shouldDraw()) return { kind: 'skipped', reason: 'stale' };
++    if (!decompressed) return { kind: 'miss', reason: 'decode-failed' };
+ 
+     const expectedBytes = rect.w * rect.h * 4;
+     if (decompressed.length !== expectedBytes) {
+diff --git a/code/web/bpane-client/js/tile-compositor.ts b/code/web/bpane-client/js/tile-compositor.ts
+index 950ca7e..f063bff 100644
+--- a/code/web/bpane-client/js/tile-compositor.ts
++++ b/code/web/bpane-client/js/tile-compositor.ts
+@@ -25,6 +25,13 @@ import {
+ import { ZstdTileRenderer } from './render/zstd-tile-renderer.js';
+ import type { WebGLTileRenderer } from './webgl-compositor.js';
+ import { GpuFrameAck } from './render/gpu-frame-ack.js';
++import { TilePredecoder, type TilePredecodeScheduler } from './render/tile-predecoder.js';
++import type { DecodedQoi } from './qoi.js';
++
++export interface TileCompositorOptions {
++  /** Task scheduler for decoding tiles ahead of their batch; null decodes only while applying. */
++  predecodeScheduler?: TilePredecodeScheduler | null;
++}
+ 
+ const SNAPSHOT_RECOVERY_TIMEOUT_MS = 5000;
+ 
+@@ -56,6 +63,7 @@ export class TileCompositor {
+     this.onRenderError?.(error);
+   });
+   private readonly tileDrawRuntime: TileDrawRuntime;
++  private readonly predecoder: TilePredecoder | null;
+ 
+   stats: CompositorStats = {
+     fills: 0,
+@@ -84,6 +92,7 @@ export class TileCompositor {
+     qoiTileRenderer: QoiTileRenderer = new QoiTileRenderer(),
+     zstdTileRenderer: ZstdTileRenderer = new ZstdTileRenderer(),
+     canvasScrollCopyRenderer: CanvasScrollCopyRenderer = new CanvasScrollCopyRenderer(),
++    options: TileCompositorOptions = {},
+   ) {
+     this.tileDrawRuntime = new TileDrawRuntime({
+       cache,
+@@ -94,6 +103,9 @@ export class TileCompositor {
+       zstdTileRenderer,
+       canvasScrollCopyRenderer,
+     });
++    this.predecoder = options.predecodeScheduler === null
++      ? null
++      : new TilePredecoder(this.tileDrawRuntime.getPayloadDecoders(), options.predecodeScheduler);
+     this.tileDrawRuntime.setCacheMissHandler((event) => this.requestSnapshotRecovery(event));
+     this.tileBatchCommandApplier = new TileBatchCommandApplier({
+       applyScrollCopy: (dx, dy, regionTop, regionBottom, regionRight) => {
+@@ -115,10 +127,12 @@ export class TileCompositor {
+         this.tileDrawRuntime.drawCacheHit(col, row, hash, frameSeq);
+       },
+       drawQoi: (col, row, hash, data, epoch, frameSeq) => {
+-        this.tileDrawRuntime.drawQoi(col, row, hash, data, () => this.tileBatchSequencer.isCurrentEpoch(epoch), frameSeq);
++        this.tileDrawRuntime.drawQoi(col, row, hash, data, () => this.tileBatchSequencer.isCurrentEpoch(epoch), frameSeq,
++          this.predecoder?.take(data) as DecodedQoi | null | undefined);
+       },
+       drawZstd: (col, row, hash, data, epoch, frameSeq) => {
+-        this.tileDrawRuntime.drawZstd(col, row, hash, data, () => this.tileBatchSequencer.isCurrentEpoch(epoch), frameSeq);
++        this.tileDrawRuntime.drawZstd(col, row, hash, data, () => this.tileBatchSequencer.isCurrentEpoch(epoch), frameSeq,
++          this.predecoder?.take(data) as Uint8Array | null | undefined);
+       },
+     });
+   }
+@@ -228,6 +242,7 @@ export class TileCompositor {
+       case 'grid-config':
+         // Invalidate any in-flight async decode work and reset drawing state.
+         this.tileBatchSequencer.invalidate();
++        this.predecoder?.clear();
+         // The batches it cancels are never drawn, so they are never acknowledged.
+         this.gpuAck.supersede();
+         // GridConfig permits the fresh epoch to render, but is only a header.
+@@ -260,6 +275,10 @@ export class TileCompositor {
+         break;
+ 
+       default:
++        // Payloads of a batch that cannot be applied (awaiting a snapshot) are not decoded early.
++        if ((cmd.type === 'qoi' || cmd.type === 'zstd') && !this.awaitingSnapshot) {
++          this.predecoder?.add(cmd.type, cmd.data);
++        }
+         this.pendingCommands.push(cmd);
+         this.stats.currentPendingCommands = this.pendingCommands.length;
+         this.stats.pendingCommandsHighWaterMark = Math.max(
+@@ -272,6 +291,7 @@ export class TileCompositor {
+ 
+   /** Reset state (e.g., on disconnect or resize). */
+   reset(): void {
++    this.predecoder?.clear();
+     this.gpuAck.reset();
+     this.cancelSnapshotRecoveryTimer();
+     this.awaitingSnapshot = false;

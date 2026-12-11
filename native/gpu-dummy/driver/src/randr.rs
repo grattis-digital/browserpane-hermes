@@ -7,15 +7,18 @@ use crate::screen::Screen;
 use crate::state::ScreenPrivate;
 use crate::sys;
 use crate::xorg::{self, FALSE, TRUE, x_bool};
-use bpane_gpu_dummy::policy::{mode_is_supported, screen_size_is_supported};
+use bpane_gpu_dummy::policy::{
+    NATIVE_REFRESH_HZ, mode_is_retimed, mode_is_supported, retimed_dot_clock,
+    screen_size_is_supported,
+};
 use core::ffi::{CStr, c_int, c_short};
 use core::ptr::null_mut;
+use std::ffi::CString;
 
 const OUTPUT_NAME: &CStr = c"DUMMY0";
 const DEFAULT_MODE_NAME: &CStr = c"1280x720";
 const DEFAULT_WIDTH: u16 = 1280;
 const DEFAULT_HEIGHT: u16 = 720;
-const DEFAULT_REFRESH_HZ: u32 = 60;
 const MIN_AXIS: u16 = 32;
 const MAX_AXIS: u16 = 8192;
 const ROTATE_0: sys::Rotation = sys::RR_Rotate_0 as sys::Rotation;
@@ -34,16 +37,54 @@ unsafe fn mode_ok(screen: Screen, output: sys::RROutputPtr, mode: sys::RRModePtr
     };
     // SAFETY: live per the contract; the wire-layout record is copied out.
     let info = unsafe { (*mode).mode };
-    let scan_flags = sys::RR_Interlace | sys::RR_DoubleScan;
-    output == private.state.borrow().output
-        && mode_is_supported(
-            info.width,
-            info.height,
-            info.hTotal,
-            info.vTotal,
-            info.dotClock,
-            info.modeFlags & scan_flags != 0,
-        )
+    let scan = info.modeFlags & (sys::RR_Interlace | sys::RR_DoubleScan) != 0;
+    let (own_output, refresh) = {
+        let state = private.state.borrow();
+        (state.output, state.refresh)
+    };
+    let (width, height, h_total, v_total) = (info.width, info.height, info.hTotal, info.vTotal);
+    // A client may also select the driver's own retimed copy of its mode.
+    output == own_output
+        && (mode_is_supported(width, height, h_total, v_total, info.dotClock, scan)
+            || refresh.for_size(width, height).is_some_and(|hz| {
+                mode_is_retimed(width, height, h_total, v_total, info.dotClock, scan, hz)
+            }))
+}
+
+/// Replaces the output's driver mode by a copy of `mode` that refreshes at
+/// exactly `hz` and returns it, or null. The output's list then holds the
+/// copy's only reference; `mode` itself stays the client's.
+///
+/// Clients derive their frame interval from the current mode's dot clock and
+/// totals. The 60 Hz Present clock is unaffected.
+///
+/// # Safety
+/// `output` must be the live output created by `init` and `mode` a live mode.
+unsafe fn advertise(output: sys::RROutputPtr, mode: sys::RRModePtr, hz: u32) -> sys::RRModePtr {
+    // SAFETY: live per the contract; the wire-layout record is copied out.
+    let mut info = unsafe { (*mode).mode };
+    let (Some(clock), Ok(name)) = (
+        retimed_dot_clock(info.hTotal, info.vTotal, hz),
+        CString::new(format!("{}x{}@{hz}", info.width, info.height)),
+    ) else {
+        return null_mut();
+    };
+    info.dotClock = clock;
+    info.nameLength = name.count_bytes() as sys::CARD16;
+    // SAFETY: RandR copies the mode info and `nameLength` bytes of the name,
+    // or returns the existing equal mode with one more reference. As in
+    // `publish_default_mode`, RROutputSetModes takes that reference over.
+    unsafe {
+        let mut copy = sys::RRModeGet(&mut info, name.as_ptr());
+        if copy.is_null() {
+            return null_mut();
+        }
+        if sys::RROutputSetModes(output, &mut copy, 1, 1) == 0 {
+            sys::RRModeDestroy(copy);
+            return null_mut();
+        }
+        copy
+    }
 }
 
 unsafe extern "C" fn validate_mode(
@@ -72,13 +113,14 @@ unsafe extern "C" fn crtc_set(
     let Some(private) = screen.private() else {
         return FALSE;
     };
-    let (own_crtc, own_output) = {
+    let (own_crtc, own_output, refresh) = {
         let state = private.state.borrow();
-        (state.crtc, state.output)
+        (state.crtc, state.output, state.refresh)
     };
     if crtc != own_crtc || x != 0 || y != 0 || rotation != ROTATE_0 {
         return FALSE;
     }
+    let mut reported = mode;
     // SAFETY: `outputs` holds `count` entries and `mode` is null or live, as
     // RandR validated before calling; the screen record is live.
     unsafe {
@@ -96,8 +138,14 @@ unsafe extern "C" fn crtc_set(
             {
                 return FALSE;
             }
+            if let Some(hz) = refresh.for_size(info.width, info.height) {
+                reported = advertise(own_output, mode, hz);
+                if reported.is_null() {
+                    return FALSE;
+                }
+            }
         }
-        sys::RRCrtcNotify(crtc, mode, x, y, rotation, null_mut(), count, outputs)
+        sys::RRCrtcNotify(crtc, reported, x, y, rotation, null_mut(), count, outputs)
     }
 }
 
@@ -141,14 +189,14 @@ unsafe extern "C" fn set_size(
 
 /// # Safety
 /// `crtc` and `output` must be the live objects created by `init`.
-unsafe fn publish_default_mode(crtc: sys::RRCrtcPtr, output: sys::RROutputPtr) -> bool {
+unsafe fn publish_default_mode(crtc: sys::RRCrtcPtr, output: sys::RROutputPtr, hz: u32) -> bool {
     let pixels = u32::from(DEFAULT_WIDTH) * u32::from(DEFAULT_HEIGHT);
     let mut info = sys::xRRModeInfo {
         width: DEFAULT_WIDTH,
         height: DEFAULT_HEIGHT,
         hTotal: DEFAULT_WIDTH,
         vTotal: DEFAULT_HEIGHT,
-        dotClock: pixels * DEFAULT_REFRESH_HZ,
+        dotClock: pixels * hz,
         nameLength: DEFAULT_MODE_NAME.count_bytes() as sys::CARD16,
         ..Default::default()
     };
@@ -211,6 +259,12 @@ pub(crate) fn init(screen: Screen, private: &ScreenPrivate) -> bool {
     if crtc.is_null() || output.is_null() {
         return false;
     }
+    let hz = private
+        .state
+        .borrow()
+        .refresh
+        .for_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        .unwrap_or(NATIVE_REFRESH_HZ);
     let mut crtcs = [crtc];
     // SAFETY: both objects were just created for this screen; RandR copies the
     // one-element CRTC array.
@@ -220,6 +274,6 @@ pub(crate) fn init(screen: Screen, private: &ScreenPrivate) -> bool {
         sys::RRCrtcGammaSetSize(crtc, 0) != 0
             && sys::RROutputSetCrtcs(output, crtcs.as_mut_ptr(), 1) != 0
             && sys::RROutputSetConnection(output, sys::RR_Connected as sys::CARD8) != 0
-            && publish_default_mode(crtc, output)
+            && publish_default_mode(crtc, output, hz)
     }
 }

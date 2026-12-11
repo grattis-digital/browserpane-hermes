@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 
-export type RpcOp = 'sample' | 'install' | 'inspect' | 'gpu' | 'pixels' | 'timings' | 'native-damage-trace'
+export type RpcOp = 'sample' | 'install' | 'inspect' | 'gpu' | 'pixels' | 'timings' | 'native-damage-trace' | 'rest'
   | 'stock-trace-start' | 'stock-trace-stop' | 'finish';
 export type OwnerExit = { readonly code: number | null; readonly signal: NodeJS.Signals | null };
 type Waiter = { readonly resolve: (value: unknown) => void; readonly reject: (reason: unknown) => void; readonly timer: NodeJS.Timeout };
@@ -69,7 +69,8 @@ export class RenderRpc {
   #receive(chunk: string): void {
     try {
       this.#buffer += chunk;
-      assert(this.#buffer.length <= 8 * 1024 * 1024, 'Pilot RPC response bound');
+      // The largest reply is one 1920x1080 RGBA frame as base64: 11,059,200 characters.
+      assert(this.#buffer.length <= 12 * 1024 * 1024, 'Pilot RPC response bound');
       let newline;
       while ((newline = this.#buffer.indexOf('\n')) !== -1) {
         const message: unknown = JSON.parse(this.#buffer.slice(0, newline));
@@ -100,7 +101,7 @@ export class RenderRpc {
   async call(op: RpcOp): Promise<unknown> {
     if (this.#failure) throw this.#failure;
     assert(!this.#exited && !this.#child.stdin.destroyed, 'Pilot is no longer running');
-    assert(['sample', 'install', 'inspect', 'gpu', 'pixels', 'timings', 'native-damage-trace', 'stock-trace-start', 'stock-trace-stop', 'finish'].includes(op));
+    assert(['sample', 'install', 'inspect', 'gpu', 'pixels', 'timings', 'native-damage-trace', 'rest', 'stock-trace-start', 'stock-trace-stop', 'finish'].includes(op));
     assert.equal(this.#pending.size, 0, 'Concurrent pilot operations are forbidden');
     const id = ++this.#sequence, response = this.#wait(id, op === 'finish' ? 150000 : 30000);
     this.#child.stdin.write(JSON.stringify({ id, op }) + '\n');

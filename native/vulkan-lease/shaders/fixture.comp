@@ -10,6 +10,11 @@ uint base(uvec2 q) {
     if (q.y<48u) c=0x223344u;
     return c;
 }
+// 32x8 blocks of unrelated colours: a frame with no repetition.
+uint blocks(uvec2 q) {
+    uint v=(q.x>>5)+(q.y>>3)*4099u; v^=v>>16; v*=0x7feb352du; v^=v>>15;
+    v*=0x846ca68bu; return (v^(v>>16))&0xffffffu;
+}
 void main() {
     uvec2 q=gl_GlobalInvocationID.xy;
     if(q.x>=p.width || q.y>=p.height) return;
@@ -34,6 +39,16 @@ void main() {
         if(q.x>=130u && q.x<772u && q.y>=66u && q.y<428u) b=0xabcdefu;
         if(p.scenario==10u && q.x==129u && q.y==66u) b=0xfedcbau;
     }
+    if(p.scenario==11u) {
+        // Eight-pixel columns of unrelated colours over the whole frame.
+        uint v=q.x>>3; v^=v>>16; v*=0x7feb352du; v^=v>>15;
+        v*=0x846ca68bu; b=(v^(v>>16))&0xffffffu;
+    }
+    if(p.scenario==12u) b=blocks(q);
+    // Scenario 12 with everything below a static band moved up by one tile.
+    if(p.scenario==13u) b=blocks(q+uvec2(0,q.y<120u?0u:64u));
+    // Pages: the same blocks 1024 block rows further down for each scenario.
+    if(p.scenario>=16u && p.scenario<=31u) b=blocks(q+uvec2(0,(p.scenario-15u)*8192u));
     imageStore(previousFrame,ivec2(q),vec4((a>>16)&255u,(a>>8)&255u,a&255u,255u)/255.0);
     imageStore(currentFrame,ivec2(q),vec4((b>>16)&255u,(b>>8)&255u,b&255u,255u)/255.0);
 }

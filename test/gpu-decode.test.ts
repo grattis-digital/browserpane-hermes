@@ -113,10 +113,15 @@ test('decoder device is explicit, isolated from encoder and disabled in all defa
   }
   const pins = readFileSync('runtime/gpu-decode-packages.sha256', 'utf8').trim().split('\n');
   assert.equal(pins.length, 4);
-  for (const pin of pins.slice(0, 3)) assert.match(pin, /^[a-f0-9]{64}  chromium(?:-common|-sandbox)?_152\.0\.7977\.82-1~deb12u1\+rpt1_arm64\.deb$/);
+  for (const pin of pins.slice(0, 3)) assert.match(pin, /^[a-f0-9]{64}  chromium(?:-common|-sandbox)?_156\.0\.8078\.129-1~deb12u1\+rpt1_arm64\.deb$/);
   assert.match(pins[3] ?? '', /^[a-f0-9]{64}  zenoty_0\.2_arm64\.deb$/);
   const dockerfile = readFileSync('Dockerfile.gpu-decode', 'utf8');
   assert.match(dockerfile, /sha256sum --check gpu-decode-packages.sha256/);
+  // The pinned build is the base image's Chromium release, so the profile works in both images.
+  assert.match(dockerfile, /base=\$\(dpkg-query -W -f='\$\{Version\}' chromium\) \\\n {4}&& apt-get update/);
+  assert.match(dockerfile, /test "\$\{pinned%\+rpt\*\}" = "\$\{base#\*:\}"/);
+  const wrapper = readFileSync('runtime/chromium-wrapper.sh', 'utf8'), check = readFileSync('scripts/check-gpu-decode-package.ts', 'utf8');
+  for (const source of [dockerfile, wrapper, check]) assert(source.includes('1:156.0.8078.129-1~deb12u1+rpt1'));
   assert.match(dockerfile, /df229c8ecdf9915c30aac6b5c0108e791882b7923586401b4c7c1891426d0fed/);
   assert.doesNotMatch(dockerfile, /--no-sandbox|--disable-gpu-sandbox|apt-key|trusted=yes|allow-unauthenticated/);
 });

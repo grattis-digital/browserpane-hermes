@@ -13,14 +13,14 @@ use bpane_gpu_clients::xdisplay::XDisplay;
 
 use super::selftest::export;
 use super::{
-    Previous, Tail, TailClient, TailPacket, client_negative, decoder_tests, tail_transport,
+    Previous, Tail, TailClient, TailPacket, Variant, client_negative, decoder_tests, tail_transport,
 };
 use crate::fixture::fixture_x11;
 use crate::pipeline::{FrameImage, Params, Pipeline};
 use crate::{require, require_some};
 
 const WIRE_PATH: &str = "/tmp/bpane-gpu-tail.wire";
-const DIMENSIONS: [(u32, u32); 3] = [(1280, 720), (1365, 767), (1920, 1080)];
+pub(super) const DIMENSIONS: [(u32, u32); 3] = [(1280, 720), (1365, 767), (1920, 1080)];
 
 /// What happens to a step's packet: delivered, dropped in transit, decoded
 /// after a cache eviction, or sent after a reconnect.
@@ -35,7 +35,7 @@ enum Action {
 /// `(scenario, flags, name, action)`.
 // Dropped packets retain the ACK image; cache misses reset the sender only.
 // The receiver retains its last complete canvas until the next full refresh.
-const STEPS: [(u32, u32, &str, Action); 21] = [
+const STEPS: [(u32, u32, &str, Action); 24] = [
     (0, 0, "cold", Action::Deliver),
     (0, 0, "unchanged", Action::Deliver),
     (5, 0, "tile-copy", Action::Deliver),
@@ -57,28 +57,31 @@ const STEPS: [(u32, u32, &str, Action); 21] = [
     (8, 0, "solid-last-pixel", Action::Deliver),
     (2, 0, "solid-repair", Action::Deliver),
     (0, 0, "reconnect", Action::Reconnect),
+    (12, 0, "banded", Action::Deliver),
+    (13, 0, "tile-scroll", Action::Deliver),
+    (12, 0, "tile-scroll-back", Action::Deliver),
 ];
 
 /// The leased display, on hardware runs.
-struct Display<'c> {
-    connection: &'c LeaseConnection,
-    painter: RootPainter<'c>,
+pub(super) struct Display<'c> {
+    pub(super) connection: &'c LeaseConnection,
+    pub(super) painter: RootPainter<'c>,
 }
 
 /// One retained frame: its image and, on hardware, the lease behind it.
 #[derive(Default)]
-struct Held {
-    image: FrameImage,
+pub(super) struct Held {
+    pub(super) image: FrameImage,
     lease: Option<LeaseFrame>,
 }
 
-struct Source<'a> {
-    pipeline: &'a Pipeline,
-    display: Option<Display<'a>>,
+pub(super) struct Source<'a> {
+    pub(super) pipeline: &'a Pipeline,
+    pub(super) display: Option<Display<'a>>,
 }
 
 impl Source<'_> {
-    fn acquire(&self, w: u32, h: u32, scenario: u32) -> Held {
+    pub(super) fn acquire(&self, w: u32, h: u32, scenario: u32) -> Held {
         let Some(display) = &self.display else {
             // Never overwrite the retained acknowledged image during fixture setup.
             let mut pair = [
@@ -113,7 +116,7 @@ impl Source<'_> {
         }
     }
 
-    fn release(&self, frame: &mut Held) {
+    pub(super) fn release(&self, frame: &mut Held) {
         if !frame.image.is_held() {
             return;
         }
@@ -123,7 +126,7 @@ impl Source<'_> {
         }
     }
 
-    fn resize(&self, w: u32, h: u32) {
+    pub(super) fn resize(&self, w: u32, h: u32) {
         if self.display.is_none() {
             return;
         }
@@ -153,6 +156,12 @@ fn step_checks(step: usize, action: Action, packet: &TailPacket, tiles: u32) {
     // physical scroll offset. Uncovered/fixed/dynamic pixels are repaired.
     if step == 4 {
         require!(packet.scroll != 0 && packet.skipped > packet.qoi);
+    }
+    // Unrepeated content moved by exactly one tile under a static band has
+    // one displacement, and the vote must not lose it to the exposed rows.
+    if step == 22 || step == 23 {
+        let dy = if step == 22 { 64 } else { -64 };
+        require!(packet.scroll == dy && packet.skipped > packet.qoi + packet.refs);
     }
     if step == 14 || action == Action::Reconnect {
         require!(packet.skipped == 0 && packet.refs == 0 && packet.scroll == 0);
@@ -276,6 +285,9 @@ impl Run {
         };
         let packet = tail.encode(source.pipeline, previous, &mut current.image, (w, h), flags);
         require!(!tail.ack(packet.serial.wrapping_sub(1)) && tail.pending());
+        // These steps use no video region, so a packet changes nothing exactly
+        // when the GPU emitted the ten-byte end marker and nothing else.
+        require!(tail.unchanged(&packet) == (packet.size == 10));
         if action == Action::Drop {
             tail.reject(false);
             source.release(&mut current);
@@ -292,8 +304,14 @@ impl Run {
     }
 }
 
-/// Runs the whole evidence sequence and prints its JSON document.
-pub fn tail_main(pipeline: &Pipeline, validation: bool, export_wire: bool) -> i32 {
+/// Runs the whole evidence sequence with the stages of `variant` and prints
+/// its JSON document.
+pub fn tail_main(
+    pipeline: &Pipeline,
+    validation: bool,
+    export_wire: bool,
+    variant: Variant,
+) -> i32 {
     decoder_tests();
     let wire = export_wire.then(|| {
         OpenOptions::new()
@@ -302,7 +320,7 @@ pub fn tail_main(pipeline: &Pipeline, validation: bool, export_wire: bool) -> i3
             .open(WIRE_PATH)
     });
     require!(!export_wire || wire.as_ref().is_some_and(Result::is_ok));
-    let mut tail = Tail::open(pipeline);
+    let mut tail = Tail::open(pipeline, variant, false);
     let connection = (!pipeline.software).then(LeaseConnection::connect);
     let display = connection.as_ref().map(|connection| {
         let painter = require_some!(RootPainter::create(connection.xcb()));
@@ -318,8 +336,9 @@ pub fn tail_main(pipeline: &Pipeline, validation: bool, export_wire: bool) -> i3
     };
     print!(
         "{{\"schema\":1,\"mode\":\"vulkan-gpu-tail\",\"software\":{},\"validation\":{validation},\
-         \"intermediateReadbacks\":0,\"senderRawPixelCopies\":0,\"steps\":[",
-        pipeline.software
+         \"variant\":\"{}\",\"intermediateReadbacks\":0,\"senderRawPixelCopies\":0,\"steps\":[",
+        pipeline.software,
+        variant.name()
     );
     for (geometry, (w, h)) in DIMENSIONS.into_iter().enumerate() {
         run.last_scenario = 0;

@@ -1,15 +1,22 @@
 import { createServer } from 'node:http';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import { access, readFile } from 'node:fs/promises';
 import { X509Certificate, createHash } from 'node:crypto';
 import { GatewayAdmin, trustedBootstrap } from './gateway-admin.ts';
 import { RuntimeSettings } from './runtime-settings.ts';
 import { GpuCaptureHealth } from './gpu-capture-health.ts';
+import { GpuFallback } from './gpu-fallback.ts';
+import { IdleSuspendClient } from './idle-suspend/client.ts';
+import { IdleSuspendProtocol } from './idle-suspend/protocol.ts';
 
 const { base, origin, gatewayUrl } = RuntimeSettings.fromEnvironment(process.env);
 const admin = new GatewayAdmin({ gatewayUrl, certHashUrl: `${base}/cert-hash` });
 const captureHealth = new GpuCaptureHealth();
+// Decided by start.sh before this process exists and fixed for the life of the container.
+const healthBody = GpuFallback.health(await GpuFallback.reason());
 const agentSocket = RuntimeSettings.agentSocket(process.env, RuntimeSettings.defaultAgentSocket); // as the gateway's
+// BPANE_IDLE_SUSPEND_AFTER_S: a viewer's bootstrap wakes a resting browser, and health asks the controller about it.
+const idleSuspend = RuntimeSettings.idleSuspendSeconds(process.env) > 0 ? new IdleSuspendClient() : undefined;
 const files = new Map<string, readonly [path: string, type: string]>([
   ['/', ['/app/dist/index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['/app/dist/app.js', 'text/javascript; charset=utf-8']],
@@ -35,6 +42,8 @@ const server = createServer(async (request, response) => {
       response.writeHead(403).end(); return;
     }
     try {
+      // The viewer connects right after this reply: its first picture needs a running browser.
+      await idleSuspend?.wake('viewer');
       const result = await admin.bootstrap();
       response.setHeader('Content-Type', 'application/json');
       response.end(JSON.stringify(result));
@@ -49,10 +58,13 @@ const server = createServer(async (request, response) => {
     try {
       if (process.env.BPANE_GPU_TAIL === '1') await captureHealth.check();
       await access(agentSocket);
-      const cdp = await fetch('http://127.0.0.1:9222/json/version', { signal: AbortSignal.timeout(1500) });
+      // A resting browser answers no DevTools request until it is woken: the controller that froze it answers for it.
+      const resting = idleSuspend !== undefined && existsSync(IdleSuspendProtocol.marker) && await idleSuspend.status() === 'resting';
+      const cdp = resting ? { ok: true } : await fetch('http://127.0.0.1:9222/json/version', { signal: AbortSignal.timeout(1500) });
       const mcp = await fetch('http://127.0.0.1:8931/mcp', { signal: AbortSignal.timeout(1500) });
       const gateway = await fetch('http://127.0.0.1:8932/readyz', { signal: AbortSignal.timeout(1500) });
-      response.writeHead(cdp.ok && gateway.ok && mcp.status < 500 && mcp.status !== 403 ? 200 : 503).end('browserpane-hermes');
+      response.writeHead(cdp.ok && gateway.ok && mcp.status < 500 && mcp.status !== 403 ? 200 : 503)
+        .end(resting ? `${healthBody} browser=resting` : healthBody);
     } catch { response.writeHead(503).end('starting'); }
     return;
   }

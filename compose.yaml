@@ -24,6 +24,14 @@ services:
       BPANE_MCP_MODE: ${BPANE_MCP_MODE:-compact}
       BPANE_MCP_MAX_TABS: ${BPANE_MCP_MAX_TABS:-1}
       BPANE_MCP_TIMINGS: ${BPANE_MCP_TIMINGS:-0}
+      BPANE_IDLE_SUSPEND_AFTER_S: ${BPANE_IDLE_SUSPEND_AFTER_S:-0}
+      BPANE_BACKGROUND_TABS: ${BPANE_BACKGROUND_TABS:-throttle}
+      # Diagnostics: 1 logs one line a minute of what the video hint probe and,
+      # in GPU mode, the hint path did (counts only). 0 changes nothing.
+      BPANE_VIDEO_STATS: ${BPANE_VIDEO_STATS:-0}
+      # Lab setting: milliseconds (0-3000) the active tab's last video hint is
+      # repeated while its probes miss their deadline. 0 changes nothing.
+      BPANE_CDP_HINT_HOLD_MS: ${BPANE_CDP_HINT_HOLD_MS:-0}
       RUST_LOG: warn
     ports:
       - target: 4433

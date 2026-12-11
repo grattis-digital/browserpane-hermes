@@ -1,0 +1,60 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tail-common.glsl"
+layout(local_size_x=256) in;
+// tail-qoi's encoding with each lane's bytes left in its own sixteen staged
+// words: a word is stored once when complete, and tail-emit places the lanes
+// in the stream. The 256 segments and their operations are unchanged.
+shared uint scan[256];
+uint slot,word,held,count; // next staged word, partial word, its bytes, bytes so far
+// Appends the low `bytes` (one to four) bytes of `value`.
+void put(uint value,uint bytes) {
+    uint shift=held*8u;
+    word|=value<<shift; held+=bytes; count+=bytes;
+    if (held>=4u) {
+        encoded[slot]=word; slot++; held-=4u;
+        word=(value>>1u)>>(31u-shift); // the bytes that did not fit; none when shift is zero
+    }
+}
+uvec3 texel(uvec2 q) { return uvec3(imageLoad(newFrame,ivec2(q)).rgb*255.0+0.5); }
+void main() {
+    uint lane=gl_LocalInvocationIndex,tile=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    if ((work[tile].x&255u)!=3u) return;
+    uvec2 start=gl_WorkGroupID.xy*64u,size=min(uvec2(64),uvec2(p.width,p.height)-start);
+    uint n=size.x*size.y,begin=lane*16u,base=tile*STAGE_WORDS;
+    slot=base+begin; word=0u; held=0u; count=0u;
+    if (begin<n) {
+        uint x=begin%size.x,y=begin/size.x,run=0u;
+        uvec3 previous=uvec3(0);
+        if (begin>0u) previous=texel(start+(x>0u?uvec2(x-1u,y):uvec2(size.x-1u,y-1u)));
+        // QOI's RGB/DIFF/LUMA/RUN subset is independently encodable in segments.
+        // No INDEX state crosses lanes; split RUNs are valid standard QOI.
+        for (uint i=begin;i<min(begin+16u,n);i++) {
+            uvec3 value=texel(start+uvec2(x,y));
+            x++; if (x==size.x) { x=0u; y++; }
+            if (all(equal(value,previous))) { run++; continue; }
+            if (run>0u) { put(0xc0u+run-1u,1u); run=0u; }
+            ivec3 d=ivec3(value)-ivec3(previous); int dg=d.g,dr=d.r-dg,db=d.b-dg;
+            if (all(greaterThanEqual(d,ivec3(-2))) && all(lessThanEqual(d,ivec3(1))))
+                put(0x40u|uint(d.r+2)*16u|uint(d.g+2)*4u|uint(d.b+2),1u);
+            else if (dg>=-32 && dg<=31 && dr>=-8 && dr<=7 && db>=-8 && db<=7)
+                put(0x80u|uint(dg+32)|(uint(dr+8)*16u|uint(db+8))<<8,2u);
+            else put(0xfeu|value.r<<8|value.g<<16|value.b<<24,4u);
+            previous=value;
+        }
+        if (run>0u) put(0xc0u+run-1u,1u);
+        if (held>0u) encoded[slot]=word;
+    }
+    scan[lane]=count; barrier();
+    for (uint step=1u;step<256u;step*=2u) {
+        uint i=(lane+1u)*step*2u-1u; if (i<256u) scan[i]+=scan[i-step]; barrier();
+    }
+    if (lane==0u) { work[tile].w=scan[255]+22u; scan[255]=0u; }
+    barrier();
+    for (uint step=128u;step>0u;step/=2u) {
+        uint i=(lane+1u)*step*2u-1u;
+        if (i<256u) { uint left=scan[i-step]; scan[i-step]=scan[i]; scan[i]+=left; } barrier();
+    }
+    // The lane's byte offset in the tile's payload and its byte count.
+    encoded[base+4096u+lane]=scan[lane]|count<<16;
+}

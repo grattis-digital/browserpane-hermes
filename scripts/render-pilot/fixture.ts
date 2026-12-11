@@ -1,6 +1,7 @@
 type FixtureRequest = { readonly token: string };
 type FixtureAction = { sequence: number; key: string; scrollY: number };
-type FixtureState = { token: string; sequence: number; trusted: number; colors: number[][]; actions: FixtureAction[]; stock?: unknown };
+type FixtureState = { token: string; sequence: number; trusted: number; colors: number[][]; actions: FixtureAction[]; stock?: unknown; heavy?: unknown; page?: unknown;
+  video?: unknown };
 // Page-side view of `window` inside the serialized functions; erased at runtime.
 declare const window: Window & { __renderPilot?: FixtureState };
 
@@ -50,7 +51,7 @@ export class RenderFixture {
     const top = (screenY + outerHeight - innerHeight) * dpr;
     const left = (screenX + Math.max(0, (outerWidth - innerWidth) / 2)) * dpr;
     return { sequence: state.sequence, trusted: state.trusted, actions: state.actions,
-      focused: document.hasFocus(), scrollY, top, left, dpr, innerWidth, innerHeight, stock: state.stock,
+      focused: document.hasFocus(), scrollY, top, left, dpr, innerWidth, innerHeight, stock: state.stock, heavy: state.heavy, page: state.page, video: state.video,
       scrollbarWidth: innerWidth - document.documentElement.clientWidth,
       scrollHeight: document.documentElement.scrollHeight,
       marker: { x: left + 44 * dpr, y: top + 108 * dpr } };

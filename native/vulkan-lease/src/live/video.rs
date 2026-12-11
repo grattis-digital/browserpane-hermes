@@ -17,6 +17,46 @@ use crate::video::{VIDEO_MAX_BYTES, VideoRect, rect_equal, rect_valid};
 /// A hint older than this no longer authorizes hardware video.
 pub(super) const HINT_LIFETIME_MS: f64 = 700.0;
 
+/// Why a wanted region is not used for a frame, in the order checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// `BPANE_GPU_VIDEO` is off or the worker could not start.
+    Disabled,
+    /// The encoder failed for this region; lossless tiles repair it.
+    Failed,
+    /// No hint arrived for [`HINT_LIFETIME_MS`].
+    Stale,
+    /// The hint names another frame size than the one captured.
+    Size,
+    /// The region does not fit the frame.
+    Bounds,
+}
+
+/// Whether the region `wanted`, hinted `age_ms` ago for `hinted` frames, can
+/// be used for a captured `frame`.
+pub(super) fn refusal(
+    enabled: bool,
+    failed: bool,
+    age_ms: f64,
+    hinted: (u32, u32),
+    frame: (u32, u32),
+    wanted: VideoRect,
+) -> Option<Refusal> {
+    if !enabled {
+        Some(Refusal::Disabled)
+    } else if failed {
+        Some(Refusal::Failed)
+    } else if age_ms > HINT_LIFETIME_MS {
+        Some(Refusal::Stale)
+    } else if hinted != frame {
+        Some(Refusal::Size)
+    } else if !rect_valid(wanted, frame.0, frame.1) {
+        Some(Refusal::Bounds)
+    } else {
+        None
+    }
+}
+
 impl Live<'_> {
     /// Revokes the worker's authorization; in-flight frames are discarded.
     pub(super) fn video_stop(&mut self) {
@@ -47,11 +87,12 @@ impl Live<'_> {
         if !rect_valid(rect, width, height) || width < 32 || height < 32 {
             return false;
         }
+        self.gate.hint(rect.w != 0);
         let changed = !rect_equal(rect, self.desired_video)
             || self.video_width != width
             || self.video_height != height;
         if changed {
-            self.dirty = true;
+            self.mark_dirty();
             self.video_stop();
         }
         (self.desired_video, self.video_width, self.video_height) = (rect, width, height);
@@ -69,12 +110,15 @@ impl Live<'_> {
     pub(super) fn video_select(&mut self, width: u32, height: u32) -> VideoRect {
         let failed = locked(&self.shared.control).failed;
         let mut wanted = self.desired_video;
-        let usable = self.video_enabled
-            && !failed
-            && now_ms() - self.video_hint_at <= HINT_LIFETIME_MS
-            && (self.video_width, self.video_height) == (width, height)
-            && rect_valid(wanted, width, height);
-        if !usable {
+        self.video_refusal = refusal(
+            self.video_enabled,
+            failed,
+            now_ms() - self.video_hint_at,
+            (self.video_width, self.video_height),
+            (width, height),
+            wanted,
+        );
+        if self.video_refusal.is_some() {
             wanted = VideoRect::default();
         }
         if !rect_equal(wanted, self.active_video) {
@@ -97,6 +141,9 @@ impl Live<'_> {
             .as_ref()
             .map_or(0, |lease| lease.wire.generation);
         let mut control = locked(&self.shared.control);
+        if !control.authorized {
+            self.gate.authorized();
+        }
         (control.rect, control.width, control.height) = (rect, width, height);
         control.generation = generation;
         control.authorized = true;

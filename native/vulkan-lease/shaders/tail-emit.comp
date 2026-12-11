@@ -1,0 +1,84 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tail-common.glsl"
+layout(local_size_x=256) in;
+// tail-pack's stream written a word at a time: lane 0 places a frame's
+// header and each lane places the words tail-segments staged for it.
+// Every stream byte has one writer, so the bytes are tail-pack's.
+uint part(uint value,uint byte) { return (value>>(8u*byte))&255u; }
+void stream_byte(uint at,uint value) { atomicOr(outputWords[16u+at/4u],(value&255u)<<((at%4u)*8u)); }
+void le(uint at,uint value,uint count) { for (uint i=0u;i<count;i++) stream_byte(at+i,part(value,i)); }
+// ORs the low `bytes` (one to four) bytes of `value` into the stream at byte `at`.
+void emit(uint at,uint value,uint bytes) {
+    uint shift=(at&3u)*8u,index=16u+(at>>2);
+    if (bytes<4u) value&=(1u<<(bytes*8u))-1u;
+    atomicOr(outputWords[index],value<<shift);
+    if ((at&3u)+bytes>4u) atomicOr(outputWords[index+1u],(value>>1u)>>(31u-shift));
+}
+void main() {
+    uint lane=gl_LocalInvocationIndex,tile=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uvec4 w=work[tile];
+    // Nothing reads the history or the atlas after classification, so the
+    // tile this packet retires is written here.
+    if ((w.x&RETIRED)!=0u) retain(tile,lane);
+    w.x&=255u;
+    uint n=w.x==0u?0u:w.x==1u?14u:w.x==2u?18u:22u+min(w.w,MAX_QOI_BYTES);
+    if (n>0u) {
+        uint start=offsets[tile];
+        // tail-layout cleared the frame's first and last word, which other
+        // frames may share; the words between them belong to this workgroup.
+        for (uint index=(start>>2)+1u+lane;index<(start+n-1u)>>2;index+=256u) outputWords[16u+index]=0u;
+        memoryBarrierBuffer(); barrier();
+        if (lane==0u) {
+            // Element 11, body length, tile kind, column, row, then the value
+            // or cache token and, for an encoded tile, the QOI length.
+            uint body=n-5u,kind=w.x==1u?3u:w.x==2u?2u:4u,header=min(n,22u);
+            for (uint at=0u;at<header;at+=4u) {
+                uint value=at==0u?11u|body<<8:at==4u?body>>24|kind<<8|gl_WorkGroupID.x<<16
+                    :at==8u?gl_WorkGroupID.y|w.y<<16:at==12u?w.y>>16|w.z<<16:at==16u?w.z>>16|w.w<<16:w.w>>16;
+                emit(start+at,value,min(4u,header-at));
+            }
+            if (w.x==3u) {
+                uvec2 size=min(uvec2(64),uvec2(p.width,p.height)-gl_WorkGroupID.xy*64u);
+                // "qoif", big-endian width and height, four channels, then the
+                // payload; the stream ends 0,0,0,0,0,0,0,1.
+                for (uint at=22u;at<38u;at+=4u) {
+                    uint value=at==22u?0x66696f71u:at==26u?size.x<<24:at==30u?size.y<<24:4u;
+                    emit(start+at,value,at==34u?2u:4u);
+                }
+                emit(start+n-1u,1u,1u);
+            }
+        }
+        if (w.x==3u) {
+            uint base=tile*STAGE_WORDS,info=encoded[base+4096u+lane];
+            // Bounded whatever the staged words hold: sixteen words at most,
+            // placed within the largest frame.
+            uint at=start+36u+min(info&0xffffu,MAX_QOI_BYTES),count=min(info>>16,64u);
+            for (uint k=0u;k<16u;k++) {
+                if (k*4u>=count) break;
+                emit(at+k*4u,encoded[base+lane*16u+k],min(4u,count-k*4u));
+            }
+        }
+    }
+    if (tile==0u && lane==0u) {
+        uint at=0u;
+        if ((p.flags&2u)!=0u) {
+            stream_byte(0,11u); le(1,11u,4); stream_byte(5,1u); le(6,64u,2); le(8,columns(),2);
+            le(10,(p.height+63u)/64u,2); le(12,p.width,2); le(14,p.height,2); at=16u;
+        }
+        if (int(control.x)!=0) {
+            stream_byte(at,11u); le(at+1u,11u,4); stream_byte(at+5u,7u);
+            // BrowserPane dy is source minus destination (not destination motion).
+            le(at+6u,0,2); le(at+8u,control.x,2); le(at+10u,0,2);
+            le(at+12u,p.height,2); le(at+14u,p.width,2);
+            at+=16u;
+        }
+        if ((p.flags&16u)!=0u) {
+            stream_byte(at,11u); le(at+1u,9u,4); stream_byte(at+5u,5u);
+            le(at+6u,p.video.x,2); le(at+8u,p.video.y,2);
+            le(at+10u,p.video.z,2); le(at+12u,p.video.w,2);
+        }
+        at=outputWords[2]-10u; stream_byte(at,11u); le(at+1u,5u,4);
+        stream_byte(at+5u,6u); le(at+6u,p.serial,4);
+    }
+}

@@ -8,6 +8,325 @@ license.
 
 ## Patch map
 
+No patch carries the capture worker's opt-in tile history
+(`BPANE_GPU_TILE_HISTORY=1`, in `native/vulkan-lease`, not in this series): it
+needs no change to the viewer, the gateway or the wire format. It does rely on
+the pinned viewer's tile cache keeping the 8192 entries it used last and
+emptying on a snapshot (`DEFAULT_MAX_ENTRIES` in `tile-cache.ts` and
+`applyGridConfig` in `render/tile-draw-runtime.ts`). A pin or patch that
+changes either needs `VIEWER_CACHE_ENTRIES` in
+`native/vulkan-lease/src/tail/history.rs` and the reasoning beside it to
+follow.
+
+Patch `0042-viewer-qoi-word-decoder.patch` is frontend-only and changes no
+wire format, setting or decoded pixel. `decodeQoi` writes each pixel as one
+little-endian 32-bit word, tests opcodes in range order, writes a run with a
+plain loop and updates the colour index once per run instead of once per
+pixel. The byte-at-a-time decoder stays as `decodeQoiBytewise`: it is the
+fallback where words are not little-endian and the reference of a
+differential test over encoded images of every chunk mix, truncated and
+corrupted streams and arbitrary chunk sequences, which must accept, reject and
+decode exactly alike. The once-per-run index write keeps a leading run's slot
+(53, opaque black) as the reference does; the test fails without it. Backport
+`qoi-word-decoder.test.ts` with it.
+
+Patch `0043-viewer-decode-tiles-ahead.patch` is frontend-only and changes no
+wire format or setting. Until now a QOI or Zstd tile was decoded only when its
+batch was applied, after `BatchEnd`, so the whole decode sat between the last
+byte of a batch and its GPU acknowledgement. The new `TilePredecoder` decodes
+payloads while the rest of the batch is still arriving; the renderers' new
+`decode()` methods are the only code it calls. Everything with an order or
+state contract stays at apply time and in command order: cache lookups and
+insertions, size checks, misses, epoch checks and drawing. A payload that was
+not decoded in time, or whose decoder threw, is decoded there as before, so
+nothing waits for the decoder and a failure is reported at the same command.
+Decoding runs in posted tasks of at most 4 ms, never in the microtask that
+parsed the payload: a batch whose `BatchEnd` was parsed is applied and
+acknowledged in that microtask checkpoint before any tile of a later batch is
+decoded, which keeps patch 0039's per-batch acknowledgement order. A new grid,
+a reset and a pending snapshot drop or skip queued work. `TileCompositor`
+takes an optional seventh argument, `{ predecodeScheduler }`; `null` turns
+decoding ahead off. Backport `tile-predecoder.test.ts`, whose ordering test
+fails if the work is moved into a microtask.
+
+Patch `0044-viewer-webgl-tile-atlas.patch` is frontend-only and changes no
+wire format, setting or drawn pixel. The WebGL renderer created a texture and
+issued a draw call for every tile; decoded tiles of up to 64×64 pixels, drawn
+unscaled at integer positions, now upload with `texSubImage2D` into slots of
+one 2048×4096 RGBA atlas (32 MiB, the old per-tile cache's byte bound,
+smaller where `MAX_TEXTURE_SIZE` is) and are drawn with one instanced draw per
+flush. The shader fetches whole texels (`texelFetch`, highp), so slot
+addressing does not depend on mediump precision. Retained slots are keyed by
+the decoded object, least recently drawn first, as the per-tile textures
+were; zero-hash tiles cycle through 64 one-shot slots and never evict them.
+Ordering is the contract: `WebGLTileRenderer` flushes queued tile draws before
+every other draw, copy, clear, resize, cache reset and destroy; a slot that a
+queued draw still samples is reused only after a flush; otherwise the queue is
+flushed in a microtask, so before the page presents or reads the canvas. A
+caller that reads pixels synchronously calls the new `flush()` first, as
+`scripts/check-webgl-pixels.ts` now does. Larger, scaled or fractional tiles
+keep the per-tile texture path, and so does every tile where the atlas
+program cannot be built or the texture cannot be allocated. The pixel check
+draws more distinct tiles in one task than the atlas retains, at distinct
+pixels, and fails with the slot-reuse flushes removed. Backport the three
+`render/webgl-tile-atlas*.ts` files, the exported shader helpers of
+`render/webgl-tile-program.ts` and `webgl-tile-atlas.test.ts` together.
+
+Patch `0052-urgent-stream-falls-back-to-the-main-stream.patch` follows `0046`
+and changes the gateway and the viewer, but no frame format, setting or
+listener. With `0046` the urgent stream's writer ran in the same `select!` as
+the viewer's dispatch and main lane, so when it ended (the stream could not be
+written, because the viewer stopped, reset or dropped it, or the connection
+broke) the viewer's whole egress ended, the session task closed the
+connection and the viewer reconnected, logged at `warn` only as the ingress's
+`browser read error: not connected`; an urgent queue left full by a viewer
+that did not read the stream closed the connection the same way. Now the writer never ends egress: on any of these,
+or if the stream cannot be opened within a second, it logs one warning with
+the reason, resets the stream and stops, and `EgressLanes::urgent` sends that
+frame and every later cursor or audio frame on the main lane. A full urgent
+queue drops its lane and signals its stuck writer through a oneshot channel;
+the frames still queued there are dropped, not reordered behind newer ones. A
+frame that finds the main lane full as well still fails the viewer closed.
+The stream is now opened beside dispatch instead of before it, so no output
+waits for it. In the viewer, `SessionStreamReaderRuntime.readStream` returns
+`'ended'` or `'failed'` and cancels a stream it stops reading before its end
+(after a read error, a frame it cannot parse or a handler that throws, or
+because the session disconnected), so that the gateway gets STOP_SENDING
+instead of writing into a stream nobody reads; `BpaneSession` tears down and
+reconnects when its main stream fails, where it used to stay connected with a
+frozen picture and, in GPU mode, without acknowledgements, and a failed urgent
+stream leaves the session as it is. Either
+half works without the other: against a gateway without it, a cancelled urgent
+stream ends the connection as before and the viewer reconnects. Backport
+`egress_urgent_tests.rs` (a real loopback QUIC connection to a synthetic host:
+the viewer reads, stops, drops or never reads the urgent stream), the new
+cases in `egress_lanes_tests.rs`, `session-stream-reader-runtime.test.ts` and
+`session.test.ts` with it.
+
+Patch `0053-viewer-visibility-pauses-the-picture.patch` follows `0052` and adds
+one control message, `ViewerVisibility { hidden }` (tag `0x0D`, one byte `0` or
+`1`; `0x0A` to `0x0C` belong to protocol negotiation, and the gateway reads a
+first control frame of `0x0A` as a hello). The viewer (`BpaneSession`, option
+`announceVisibility`, default on) sends it from `visibilitychange` when the
+page's visibility changed since it last said so, never as the connection's
+first frame (a ping goes first if nothing else has), and adds `hidden=1` to
+its connect URL when it starts hidden (`SessionTransportConnectOptions.hidden`;
+older gateways ignore unknown parameters). The gateway reads the message in
+`transport/ingress.rs` before any other handling and never forwards a
+viewer's copy to the host; a malformed one from an unvalidated legacy viewer
+is dropped. `transport/negotiation.rs` accepts it without a capability.
+`session_hub/presence.rs` keeps one `ViewerPresence` per client (hidden, time
+of the last audio frame queued for it, whether the pause applies) and the
+hub's view of the host's pause; `membership.rs` registers and removes it and
+skips the join repaint of a viewer that joins hidden under the pause.
+`session_registry.rs` sums the counts for `GET /viewer-presence` (`api/presence.rs`,
+merged in `api/router.rs`; `api.rs` serves with connect info so the handler can
+refuse non-loopback peers). With `--pause-hidden-viewers`
+(`BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS`, `config/gateway.rs`, passed through
+`app/builders/runtime.rs`), `transport/egress.rs` drops tile and video frames
+for a hidden viewer, `transport/session.rs` exempts its connection from the
+heartbeat (ending the exemption restarts the timeout), the hub sends the
+host `ViewerVisibility { hidden: true }` when no connected viewer can see the
+picture and `false` when one can again, and a viewer that is shown gets a
+full refresh. Without the setting the gateway sends the host nothing new and
+only counts. Backport the protocol tests in `frame/tests/control.rs`, the
+gateway's `session_hub/tests/presence.rs`, `transport/egress_hidden_tests.rs`
+(a real loopback QUIC connection to a synthetic host), the request, ingress,
+session, API and configuration cases and the `page visibility` cases of the
+viewer's `session.test.ts` with it.
+
+Patch `0054-host-pauses-capture-while-no-viewer-sees.patch` is the host's half
+and needs `0053`'s message. `message_dispatch` stores the gateway's
+`ViewerVisibility` in an `AtomicBool` that `session.rs` shares with the CPU
+tile thread; `tile_loop/pause.rs` makes the loop end an active H.264 region,
+capture nothing and look again every 100 ms while it is set, and on resume
+forget its previous frame and force a full refresh. In GPU mode `gpu_tail.rs`
+maps the message to the worker's picture command `0x11`; the worker side is
+tracked source in `native/vulkan-lease/src/live/{state,park,main}.rs`, not a
+patch, and must ship with it. Backport the `gpu_tail.rs` command tests with
+it.
+Patch `0057-video-hint-follows-the-active-tab-and-the-worker-frame-size.patch`
+changes the host only; no frame format, listener or default changes. Two fixes
+make the documented video path engage:
+
+- The CDP video probe now follows the DevTools-active target whenever it is
+  visible, with or without `document.hasFocus()`, and a target scan returns it
+  as soon as it is connected instead of probing every target. Before, a
+  focused background tab won the scan: Chromium keeps focus emulation per page
+  and clears it when any DevTools client that set it detaches, so after an
+  automation client re-attached, the tab in the window could report no focus
+  while background tabs still did. The probe then switched between the two at
+  every poll and never published a hint. A target other than the active one is
+  rescanned for focus as before; the active one never is. A hidden active
+  target still falls back to a visible one.
+- GPU hint commands name the frame size of the worker's last tile grid
+  (`GpuOutput::screen`) instead of the host's session arguments or the last
+  requested resolution; the worker uses a hint only for frames of the size it
+  names. Before the first grid the old size is used.
+
+It also adds `BPANE_VIDEO_STATS=1` (per-minute `video hint probe:` and
+`GPU video hints:` lines and a closing `GPU video hints:` line, counts only;
+off unless exactly `1`) and `BPANE_CDP_HINT_HOLD_MS` (0 to 3000, default 0),
+which repeats the active tab's last visible, unambiguous video hint while its
+probes fail, for that long after its last answer. Both live in the new
+`cdp_video/probe_stats.rs` and `TailVideo` in `gpu_video.rs`.
+`connect_visible_target_stream` and `evaluate_page_hint_with_retry` take one
+more argument each. Backport `cdp_video/target_selection_tests.rs` (a fake
+DevTools endpoint with an unfocused active tab and focused background tabs;
+it fails without the first fix), the new `gpu_tail.rs` tests (fail without the
+second), `probe_stats.rs` tests and the updated `hint_retry_tests.rs` with it.
+The native worker's matching `GPU video gate:` line is in
+`native/vulkan-lease/src/live/video_gate.rs`, outside this series.
+
+Patch `0058-viewer-counts-why-video-was-dropped.patch` is frontend-only and
+changes no wire format, setting or decoded frame. `NalReassembler.getStats()`
+counts NAL units completed, abandoned with fragments missing and received
+twice; `SessionVideoDecoderRuntime.getDropReasons()` names why each dropped
+frame was dropped (`beforeKeyframe`, `late`, `lost`, `backlog`) and counts
+decode errors, which do not change `droppedFrames`.
+`BpaneSession.getVideoDropStats()` returns both. It touches only video modules
+and the one session getter, so it applies with or without the viewer's
+session, heartbeat and acknowledgement patches. Backport the new cases in
+`nal.test.ts` and `session-video-decoder-runtime.test.ts` with it.
+
+Patch `0046-urgent-stream-for-cursor-and-audio.patch` changes the gateway and
+the viewer together but no frame format. The gateway sent every reliable frame
+on the one bidirectional stream, so a cursor or audio frame waited behind all
+tile bytes queued before it and behind any of them lost on the way. A viewer
+may now ask for an urgent stream with `urgent_stream=1` in its connect URL
+(exactly `1`; other values and other names are ignored), and the gateway grants
+it only with `--quic-urgent-stream` (`BPANE_GATEWAY_QUIC_URGENT_STREAM`, off by
+default). It then opens one server-initiated unidirectional stream with a
+higher QUIC send priority and queues `Cursor` and `AudioOut` frames there,
+after the same per-viewer policy checks, in a lane that shares the 16 MiB byte
+budget of `0030` and fails closed on overflow like the main lane. If the stream
+cannot be opened within a second, those frames stay on the main stream. The
+viewer adds the parameter whenever its transport runtime has a receiver for
+such streams, reads each with the same frame parser and routes the frames as
+before. Each stream keeps its own order; a cursor or audio frame is no longer
+ordered against tiles, video or control frames. The pinned viewer routes both
+channels by themselves and resets cursor state only at teardown; a consumer
+whose viewer ties them to other frames must check that before enabling the
+setting. One visible case is known: a pointer shape replayed to a joining
+viewer on the main stream can arrive after a newer one sent on the urgent
+stream, and then shows until the shape next changes. An old viewer never asks; an old
+gateway ignores the unknown parameter. It depends on `0045` for the setting and
+on `0030`/`0037` for the lanes. Backport the cases in `egress_lanes_tests.rs`,
+`tests/request.rs`, `app/tests.rs`, `session-transport-runtime.test.ts`,
+`session-runtime-factory.test.ts` and `session.test.ts` with it.
+
+Patch `0045-gateway-quic-link-settings-and-benchmark.patch` is gateway-only
+and changes no wire format or listener. The gateway built its WebTransport
+server with the transport library's defaults plus a 3 s keep-alive. It now
+builds the same configuration through `transport/link.rs`, which adds two
+settings: `--quic-congestion` (`BPANE_GATEWAY_QUIC_CONGESTION`: `cubic`, the
+library default; `bbr`; `new-reno`) and `--quic-initial-window`
+(`BPANE_GATEWAY_QUIC_INITIAL_WINDOW`, 2400 to 4194304 bytes, unset keeps the
+controller's). Unset, the configuration is the previous one; a unit test
+compares the two field by field. It enables wtransport's `quinn` feature, which
+only exposes the QUIC library the crate already uses: `Cargo.lock` does not
+change. The patch also adds `transport/link_bench.rs`, an ignored benchmark
+that drives the real gateway path between a synthetic host socket and a
+scripted viewer (`scripts/link-bench.sh` in this repository); it is test code
+only. A newer wtransport must still accept a custom `TransportConfig` and
+expose quinn's congestion controller factories, or the settings go with the
+dependency bump.
+
+Patch `0048-opt-in-compressed-tile-groups.patch` adds one tile command, a
+compressed group (tag `0x0F`), to the protocol crate, the host, the gateway
+and the viewer, behind the host setting `BPANE_TILE_GROUP=zstd` (off by
+default). Without the setting the host sends the same frames as before. With
+it a run of draw commands (Fill, CacheHit, QOI, Zstd) of one batch becomes a
+zstd frame of the commands; nothing that changes how later commands apply is
+ever inside a group. The viewer offers groups with `tile_group=zstd` on its
+connect URL (it sends no protocol-v1 hello, so this is not a negotiated
+capability); the gateway passes groups only to a viewer that offered them on
+a legacy connection and expands them, then checks each command as before,
+for every other viewer. The gateway gains a `zstd` dependency (already in the
+lock file for the host). The three must travel together: a gateway without
+the patch rejects the tag and closes the viewer, and a viewer without it would
+not draw what a group holds. The GPU worker in `native/vulkan-lease` is
+unchanged; the host groups its packets after it. The offline study behind the
+setting is in [TILE_ENCODING.md](TILE_ENCODING.md).
+
+`0048` is made on top of `0046` and `0043`. With `0046` it shares the connect
+URL, the request validation and the egress dispatch: the viewer writes
+`&urgent_stream=1` (with a stream receiver) and then `&tile_group=zstd`
+(always) before its nonce, the gateway reads each parameter on its own, and a
+group that a viewer did not offer is expanded before the per-frame checks and
+the choice between the urgent and the main lane, so its commands, all tile
+commands, take the main lane like any other tile. The link benchmark's
+scripted viewer is not offered groups. With `0043` the viewer expands a group
+when it arrives and hands each command to the compositor as if it had arrived
+alone, so the QOI and Zstd tiles of a group are queued for decoding ahead like
+any other; the expansion itself (fzstd) runs then, not in the decode-ahead
+tasks. `0044` draws the same commands and needs nothing.
+
+Patch `0049-tile-groups-leave-dense-tiles-out.patch` is made on top of `0048`
+and changes only the host. `BPANE_TILE_GROUP` becomes a three-way setting
+(`off`, `zstd`, `zstd-all`; anything else stays off with a warning). With
+`zstd` the GPU tail sends a QOI tile whose image takes 1.5 bytes a pixel or
+more as it is, and forwards each run of draw commands as soon as a command
+that is not part of it arrives instead of holding the whole packet to its
+batch end; `zstd-all` keeps the grouping of `0048`. The CPU host groups every
+run with either value. The protocol, the gateway and the viewer are those of
+`0048`, which already accept groups between plain commands; the patch adds a
+gateway test and a viewer pixel test for that layout. A tree with `0048` but
+not `0049` reads `zstd-all` as an invalid value and sends no groups. The
+threshold and its measurements are in [TILE_ENCODING.md](TILE_ENCODING.md).
+
+Patch `0041-selectable-dummy-display-number.patch` changes only
+`deploy/start-host.sh`: the display number, fixed at 99, is taken from
+`BPANE_X11_DISPLAY` (0 to 999, default 99, anything else exits with status 64),
+and the `dummy` backend removes the lock and socket of that number and starts
+its Xorg on it. Without the variable nothing changes. The bundle sets it to 98
+in one case only: a container of the GPU layer that starts the CPU pipeline
+because the GPU device stalled (`runtime/gpu-stall-gate.sh`). That container
+shares the display service's X11 socket volume, and a second server on 99 would
+remove or replace the display's socket there. The patch adds no listener beyond
+the dummy server's existing Unix socket, and no host, gateway, viewer or wire
+change. It can be dropped by a consumer that never runs two X servers on one
+socket directory.
+
+Patch `0040-gateway-queue-two-gpu-tile-batches.patch` is gateway-only and
+changes no wire format, listener or setting. `0030` bounded a viewer's reliable
+queue to 512 messages and upstream's hub fans frames out through a broadcast
+channel of 1024; a viewer that exceeds either is closed for a snapshot
+reconnect. One GPU tile batch is up to 515 messages (510 tiles at 1920×1080
+and its framing), so the capture worker's opt-in acknowledgement window of two
+(`BPANE_GPU_ACK_WINDOW=2`, in `native/vulkan-lease`, not in this series) could
+only open where two batches stayed under 512, which excluded 1920×1080. Both
+bounds are now 2048 messages, with a compile-time check that three of the
+largest batches fit the queue. The byte budget of `0030`, 16 MiB plus one
+frame header for queued and in-flight bytes together, is unchanged and stays
+the memory bound of a slow viewer. The hub keeps its most recent 2048 frames
+alive instead of 1024, whatever viewers do. It depends on `0030` and `0037`.
+The worker's `MESSAGE_BUDGET` in `src/live/flight.rs` must not exceed the
+queue bound; deploy the two together, and backport the test in
+`egress_lanes_tests.rs` with it.
+
+Patch `0039-viewer-gpu-ack-per-batch.patch` is frontend-only and changes no
+wire format. `0027`'s viewer remembered one GPU batch awaiting acknowledgement
+and every batch begin replaced it, which is exact while the capture worker
+sends one batch per acknowledgement. The worker's opt-in acknowledgement window
+of two (`BPANE_GPU_ACK_WINDOW=2`, in `native/vulkan-lease`, not in this series)
+can have a second difference arrive before the first is drawn; the first would
+then never be acknowledged or rejected. The viewer now keeps the batches in
+flight in order (at most four, one stream epoch, ascending sequence),
+acknowledges or rejects each when it has been drawn, forgets those a later
+completion passed, and retires everything before a snapshot when its grid
+configuration arrives. It depends on `0027` and on the batch sequencer applying
+batches in arrival order. Without it a window of two is still safe but useless:
+the worker sees the out-of-order acknowledgement, refreshes and returns to one.
+Host and gateway relay batches and acknowledgements unchanged. Backport the
+cases in `gpu-frame-ack.test.ts` and `tile-compositor.test.ts` with it,
+including the retained one that a batch cancelled by a snapshot is not
+acknowledged. The worker's window now goes up to four, which is exactly the
+four batches this patch remembers (`MAX_PENDING`); a viewer that remembered
+fewer would drop the oldest and the worker would see a gap and return to a
+window of one. A test in `test/gpu-runtime.test.ts` holds the two numbers and
+`0040`'s queue bounds together.
+
 Patch `0038-gateway-concurrent-connection-admission.patch` is gateway-only and
 changes no wire format, listener or setting. The accept loop awaited each
 incoming connection's QUIC and HTTP/3 handshake, and each refusal, in turn; one
@@ -155,7 +474,12 @@ the pinned Playwright dependency, separately from these rendering patches.
 Backport its installer, four-file hash checks, server coverage/ref contract and
 real-browser tests together. Do not copy edited `node_modules` or assume a new
 Playwright version has equivalent private internals. It does not modify CDP,
-Chromium, the X11/GPU capture stack or the viewer protocol.
+Chromium, the X11/GPU capture stack or the viewer protocol. The same installer
+also bounds `connectOverCDP`'s wait for open pages (`scripts/playwright-patch/attach.ts`,
+two more files); backport it with the engine's bounded attempts in
+`server/compact/attach.ts` and both tests (`test/playwright-attach.test.ts`,
+`test/compact-attach.test.ts`), and recheck `CRBrowser.connect` in a new
+Playwright before carrying it over.
 
 Paths below are relative to upstream `code/`. Host means
 `apps/bpane-host/src`, gateway means `apps/bpane-gateway/src`, and client means
@@ -191,6 +515,21 @@ Paths below are relative to upstream `code/`. Host means
 | 0036 host recovery bounds | Host `session.rs`, `tiles/emitter.rs`, `tile_loop/{run,emit,scroll_send}.rs`, `capture/ffmpeg.rs`, `cdp_video.rs`, `config/` | Idle damage tracker, snapshot and telemetry rate limits, decodable backpressure |
 | 0037 gateway shared frames | Gateway `transport/{egress,egress_lanes,bootstrap,negotiation,session,ingress}.rs`; protocol `frame/envelope.rs` | Per-viewer copy/decode removal, egress lifetime, held-input release |
 | 0038 gateway connection admission | Gateway `transport.rs`, `transport/admission.rs` | Concurrent, deadline-bounded handshakes; one stalled peer no longer blocks later viewers |
+| 0040 gateway queue for two GPU tile batches | Gateway `session_hub.rs`, `transport/egress_lanes.rs` | A viewer's reliable queue and the hub's fan-out hold 2048 messages instead of 512 and 1024; the byte budget is unchanged |
+| 0039 viewer GPU acknowledgement per batch | Client `render/gpu-frame-ack.ts`, `tile-compositor.ts` | Each GPU batch in flight is acknowledged by its own completion; a snapshot retires older ones |
+| 0041 selectable dummy display number | `deploy/start-host.sh` | `BPANE_X11_DISPLAY` names the display the start script uses and, for the `dummy` backend, owns; 99 without it |
+| 0042 viewer QOI word decoder | Client `qoi.ts` | Same pixels and accepted inputs, a 32-bit word per pixel and one index write per run |
+| 0043 viewer decodes tiles ahead | Client `tile-compositor.ts`, `render/tile-predecoder.ts`, QOI/Zstd tile renderers, `render/tile-draw-runtime.ts` | Payloads decode in bounded tasks while their batch arrives; cache, misses and draws stay in order at apply; a batch is acknowledged before later batches decode |
+| 0044 viewer WebGL tile atlas | Client `webgl-compositor.ts`, `render/webgl-tile-atlas*.ts`, `render/webgl-tile-program.ts` | Tiles up to 64×64 upload into one atlas and draw instanced; every other renderer operation flushes first; slots in use are reused only after a flush |
+| 0045 gateway QUIC link settings and benchmark | Gateway `Cargo.toml`, `app.rs`, `config/gateway.rs`, `transport.rs`, `transport/{link,link_bench}.rs` | Opt-in congestion controller and initial window for the viewer link; ignored loopback benchmark |
+| 0046 urgent stream for cursor and audio | Gateway `config/gateway.rs`, `transport.rs`, `transport/{egress,egress_lanes,request,session_task,link,link_bench}.rs`; client `session-transport-runtime.ts`, `session-stream-reader-runtime.ts`, `session-runtime-factory.ts` | Opt-in prioritised stream so pointer and sound frames do not wait behind tile bytes or tile losses |
+| 0048 opt-in compressed tile groups | Protocol `types.rs`, `frame/{tile,tile_group}.rs`, `frame/tile/decode.rs`; host `tiles/group.rs`, `tile_loop/{mod,emit}.rs`, `gpu_tail.rs`, `config/`; gateway `transport/{tile_group,egress,negotiation,request,session_task,link_bench}.rs`; client `render/tile-group.ts`, `session-frame-router-runtime.ts`, `session-transport-runtime.ts` | `BPANE_TILE_GROUP=zstd` groups each batch's draw commands into zstd frames; viewers offer them, the gateway expands them for any viewer that did not |
+| 0049 tile groups leave dense tiles out | Host `tiles/group.rs`, `gpu_tail.rs`, `config/`, `tile_loop/mod.rs`; tests in gateway `transport/tile_group_tests.rs` and client `tile-group.test.ts` | In GPU mode `zstd` sends QOI tiles of 1.5 bytes a pixel or more as they are and forwards each run as soon as a command ends it; `zstd-all` groups every tile as `0048` did |
+| 0052 urgent stream falls back to the main stream | Gateway `transport/{egress,egress_lanes}.rs`; client `session-stream-reader-runtime.ts`, `session-runtime-factory.ts`, `session/bpane-session.ts` | A failed, stopped, unread or unopenable urgent stream logs one warning and its frames take the main stream; the viewer cancels streams it stops reading and reconnects when its main stream fails |
+| 0053 viewer visibility pauses the picture | Protocol `types.rs`, `frame/control.rs`; gateway `session_hub{,/presence,/membership,/types}.rs`, `session_registry.rs`, `api{,/presence,/router}.rs`, `config/gateway.rs`, `app/builders/runtime.rs`, `transport/{ingress,egress,negotiation,request,session,session_task}.rs`; client `protocol.ts`, `bpane-types.ts`, `session-transport-runtime.ts`, `session/bpane-session.ts` | The viewer says when its page is hidden or shown; opt-in, the gateway then sends a hidden viewer no picture, exempts it from the heartbeat and pauses the host while nobody can see; a loopback endpoint counts connected and present viewers |
+| 0054 host pauses capture while no viewer sees | Host `message_dispatch/mod.rs`, `session.rs`, `tile_loop/{mod,pause,run,h264_region}.rs`, `gpu_tail.rs` | CPU tile capture stops while the gateway reports no viewer that can see; in GPU mode the message becomes the worker's picture command |
+| 0057 video hint follows the active tab and the worker frame size | Host `cdp_video.rs`, `cdp_video/{probe_stats,target_selection_tests,hint_retry_tests}.rs`, `gpu_video.rs`, `gpu_video_tests.rs`, `gpu_output.rs`, `gpu_tail.rs` | The probe follows the visible active tab with or without focus and stops scanning at it; GPU hints name the worker's frame size; opt-in `BPANE_VIDEO_STATS` lines and `BPANE_CDP_HINT_HOLD_MS` |
+| 0058 viewer counts why video was dropped | Client `nal.ts`, `session-video-decoder-runtime.ts`, `session/bpane-session.ts` and their tests | `getVideoDropStats()`: NAL reassembly counts and dropped frames by reason |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback

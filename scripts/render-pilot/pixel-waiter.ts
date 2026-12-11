@@ -15,9 +15,10 @@ declare const window: Window & { browserpaneSession?: ViewerSession; __renderPix
 
 export class PixelWaiter {
   static arm = ({ token, key, points, width, height, timeoutMs = 3000 }: PixelRequest): { armed: boolean } => {
-    if (!/^[a-f0-9-]{36}$/.test(token) || !['a','s','d','u'].includes(key)
+    // `o` is the page-load key of the heavy run: its marker may need seconds, so only that key may wait longer.
+    if (!/^[a-f0-9-]{36}$/.test(token) || !['a','s','d','u','o'].includes(key)
       || !Array.isArray(points) || points.length < 1 || points.length > 8
-      || !Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 5000) throw new Error('Invalid pixel observation');
+      || !Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > (key === 'o' ? 20000 : 5000)) throw new Error('Invalid pixel observation');
     if (window.__renderPixelWaiter?.active) throw new Error('Pixel observation already active');
     for (const p of points) {
       if (![p.x,p.y,...p.rgb].every(Number.isInteger) || p.x < 0 || p.y < 0 || p.x >= width || p.y >= height

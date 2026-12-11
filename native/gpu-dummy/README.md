@@ -30,6 +30,9 @@ repeat the [hardware qualification](#isolated-raspberry-pi-qualification) first.
   frame periods derived from an epoch rather than accumulated rounding. At most
   256 queued events, duplicate rejection, cancellation and no idle frame timer.
   It is a virtual clock, not physical scanout timing or a throughput guarantee.
+- `src/pacing.rs`: the opt-in present pacing as pure logic over the clock:
+  settings, the hold, park and pull-in rules and their counters. Every wait
+  has a deadline.
 - `src/lease.rs`, `src/lease_wire.rs`, `src/policy.rs`: three-slot lease pool and
   per-slot damage, the `BPANE-GPU-LEASE` request/reply layout (16 and 128 bytes,
   with compile-time size/offset assertions and exact byte fixtures), and the
@@ -65,8 +68,28 @@ repeat the [hardware qualification](#isolated-raspberry-pi-qualification) first.
   multihead. Revalidation uses Xorg's full root-clip lifecycle, including existing
   GCs and child windows. Arbitrary accepted mode names do not change the 60 Hz
   clock; only 59–61 Hz progressive modelines are accepted in this experiment.
+  With the opt-in `BPANE_GPU_REFRESH_HZ` (a whole rate from 10 to 59; unset or
+  `60` changes nothing, any other value fails `PreInit` with
+  `BPANE_GPU_REFRESH_INVALID`) the default mode advertises that rate, and each
+  accepted mode is reported as a driver-owned copy named `WIDTHxHEIGHT@RATE`
+  with the same timings and a dot clock for exactly that rate. With `auto` that
+  rate is 60 Hz for modes up to 1280×720 pixels and 30 Hz for larger ones, and
+  every accepted mode is reported as such a copy, also at 60 Hz, so that the
+  output's mode list changes on each switch. Clients still request 59–61 Hz
+  modes; the Present clock stays at 60 Hz. See
+  [frame production](../../docs/GPU_LIVE_TEST.md#frame-production-and-the-advertised-refresh).
 - `driver/src/present.rs`: real copy-present via Xorg, bounded timer delivery and
   GPU submission. No fictitious pageflip, scanout-completion or explicit-fence claim.
+  With the opt-in `BPANE_GPU_PRESENT_PACING=1` the timer asks `src/pacing.rs`
+  which queued event may go: one waits until the lease consumer acquired the
+  frame on the root or that frame's hold time (`BPANE_GPU_PRESENT_HOLD_MS`, 20
+  to 500, default 100) has passed; a consumer that let four frames in a row be
+  replaced, never attached or disconnected holds nothing. The pacer observes
+  acquisitions and root damage only and never touches slots or tokens. It also
+  starts the next tick early when a full period has passed since the last
+  delivery, so MSC can be one ahead of time. Unset or `0` is the unpaced clock;
+  other values fail `PreInit` with `BPANE_PRESENT_PACING_INVALID`. See
+  [present pacing](../../docs/GPU_LIVE_TEST.md#present-pacing-by-the-capture-worker).
 - `driver/src/dri3.rs`: fresh render-node file context per client, with device
   identity checked against the server FD. Standard glamor import/export/format/
   modifier APIs handle buffers; there is no custom CPU-shadow copy implementation.
@@ -116,6 +139,18 @@ These probes replaced C programs with the same names, flags and output. Only
 probes need a V3D render node, and **their Rust builds have not been run on
 hardware**. Pi results recorded in this repository were produced by the C
 predecessors and must be repeated before relying on the ported probes.
+
+`bpane-gpu-stall-check` is not a probe of the display: it reads the V3D
+driver's `gpu_stats` counters from sysfs without opening the device and reports
+a job queue that stopped completing work (`clients/src/gpu_stats.rs`, with the
+verdict as a pure function over parsed readings). The live display's start
+script uses it to stay parked on such a device; see
+[stalled device](../../docs/GPU_LIVE_TEST.md#stalled-gpu-device).
+`Dockerfile.gpu` compiles the same three source files with plain `rustc`, runs
+their unit tests and installs the binary in the GPU browser image, which uses it
+to start in software rendering on such a device. The check and `gpu_stats.rs`
+therefore use the standard library only; keep it that way, or that build needs
+Cargo and this crate's X11 dependencies.
 
 From the repository root:
 

@@ -4,7 +4,7 @@
 layout(local_size_x=16,local_size_y=16) in;
 shared uint changed,nonuniform,hx,hy,different;
 shared uvec2 fingerprint;
-shared uint candidate;
+shared uint candidate,tried;
 void main() {
     uint lane=gl_LocalInvocationIndex,tile=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
     uvec2 start=origin(tile),size=extent(tile);
@@ -14,7 +14,7 @@ void main() {
     bool covered=p.video.z>0u && all(greaterThanEqual(start,p.video.xy)) &&
         all(lessThanEqual(start+size,p.video.xy+p.video.zw));
     if (covered && stableVideo) {
-        if (lane==0u) { metadata[p.writeBank*512u+tile]=uvec4(0); work[tile]=uvec4(0); }
+        if (lane==0u) { metadata[p.writeBank*512u+tile]=uvec4(0); work[tile]=uvec4(LEAVES,0,0,0); }
         return; // Entirely video-owned: no QOI, fingerprint or raw readback.
     }
     bool repair=!stableVideo && p.previousVideo.z>0u && all(lessThan(start,p.previousVideo.xy+p.previousVideo.zw)) &&
@@ -40,13 +40,17 @@ void main() {
     uint target=p.writeBank*512u+tile;
     if (lane==0u) {
         metadata[target]=uvec4(0);
-        work[tile]=uvec4(3u,tile+1u,p.serial,0);
+        // An unchanged tile keeps the acknowledged tile's token only where
+        // it inherits the metadata; nothing else here does.
+        bool inherits=changed==0u && dy==0 && !intersects;
+        uint leaves=inherits?0u:LEAVES;
+        work[tile]=uvec4(3u|leaves,tile+1u,p.serial,0);
         if (changed==0u) {
-            work[tile]=uvec4(0);
+            work[tile]=uvec4(leaves,0,0,0);
             // The ACK snapshot advances but suppressed video pixels do not.
             // Such a tile is no longer an exact cache source for later refs.
-            if (dy==0 && !intersects) metadata[target]=metadata[p.readBank*512u+tile];
-        } else if (nonuniform==0u) work[tile]=uvec4(1u,first,0,0);
+            if (inherits) metadata[target]=metadata[p.readBank*512u+tile];
+        } else if (nonuniform==0u) work[tile]=uvec4(1u|leaves,first,0,0);
     }
     barrier();
     if (changed==0u || nonuniform==0u) return;
@@ -62,33 +66,39 @@ void main() {
     atomicXor(hx,xh); atomicAdd(hy,yh); barrier();
     if (lane==0u) {
         fingerprint=uvec2(hx,hy)^uvec2(mix32(size.x),mix32(size.y));
-        metadata[target].xy=fingerprint;
+        metadata[target].xy=fingerprint; tried=0u;
     }
     barrier();
-    if (acknowledged()) for (uint way=0u;way<4u;way++) {
+    if (acknowledged()) for (uint way=0u;way<probes();way++) {
         if (lane==0u) {
-            uint bucket=((p.flags&4u)!=0u?0u:fingerprint.x&255u)*4u;
-            candidate=lookup[bucket+way]; different=0u;
-            if (candidate!=0xffffffffu) {
-                uvec4 m=metadata[p.readBank*512u+candidate];
-                if (any(notEqual(extent(candidate),size)) ||
-                    ((p.flags&4u)==0u && any(notEqual(m.xy,fingerprint)))) candidate=0xffffffffu;
+            candidate=probe(fingerprint.x,way); different=0u;
+            if (candidate!=EMPTY) {
+                uvec4 m=entry(candidate);
+                if (any(notEqual(entry_extent(candidate,m),size)) ||
+                    ((p.flags&4u)==0u && any(notEqual(m.xy,fingerprint)))) candidate=EMPTY;
+                // The first four with this size and fingerprint.
+                else if (tried==4u) candidate=EMPTY;
+                else tried++;
             }
         }
         barrier();
-        if (candidate==0xffffffffu) continue;
-        uvec2 oldStart=origin(candidate);
+        if (candidate==EMPTY) continue;
+        uvec2 oldStart=origin(candidate&511u);
         uint mismatch=0u;
         for (uint y=0u;y<64u;y+=16u) for (uint x=0u;x<64u;x+=16u) {
             uvec2 offset=gl_LocalInvocationID.xy+uvec2(x,y);
-            if (offset.x<size.x && offset.y<size.y) mismatch|=uint(any(notEqual(
+            if (offset.x>=size.x || offset.y>=size.y) continue;
+            // A retired tile: the same exact comparison, against the bytes
+            // the atlas kept of it.
+            if (candidate>=512u) mismatch|=pixel(imageLoad(newFrame,ivec2(start+offset)))^atlas[cell(candidate-512u,ivec2(offset))];
+            else mismatch|=uint(any(notEqual(
                 imageLoad(newFrame,ivec2(start+offset)).rgb,imageLoad(oldFrame,ivec2(oldStart+offset)).rgb)));
         }
         atomicOr(different,mismatch); barrier();
         if (different==0u) {
             if (lane==0u) {
-                uvec2 token=metadata[p.readBank*512u+candidate].zw;
-                metadata[target].zw=token; work[tile]=uvec4(2u,token,0);
+                uvec2 token=entry(candidate).zw;
+                metadata[target].zw=token; work[tile]=uvec4(2u|LEAVES,token,0);
             }
             return;
         }

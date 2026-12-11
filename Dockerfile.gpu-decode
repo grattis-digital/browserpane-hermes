@@ -42,21 +42,26 @@ RUN curl --fail --location --retry 2 --connect-timeout 15 --max-time 120 \
 FROM ${BPANE_GPU_DECODE_BASE}
 USER root
 COPY --from=decoder-packages /tmp/bpane-decoder-packages/*.deb /tmp/bpane-decoder-packages/
-RUN apt-get update \
+# The pinned build must be the base image's Chromium release, rebuilt by Raspberry Pi: a profile
+# that one image opened must open in the other, and an older Chromium refuses a newer profile.
+RUN base=$(dpkg-query -W -f='${Version}' chromium) \
+    && apt-get update \
     && apt-get install -y --no-install-recommends /tmp/bpane-decoder-packages/*.deb \
-    && test "$(dpkg-query -W -f='${Version}' chromium)" = '1:152.0.7977.82-1~deb12u1+rpt1' \
+    && pinned=$(dpkg-query -W -f='${Version}' chromium) \
+    && test "$pinned" = '1:156.0.8078.129-1~deb12u1+rpt1' \
+    && pinned=${pinned#*:} && test "${pinned%+rpt*}" = "${base#*:}" \
     && rm -rf /tmp/bpane-decoder-packages /var/lib/apt/lists/*
 COPY --from=decoder-packages /tmp/bpane-decoder-packages/h264ify /opt/browserpane/h264ify
 COPY runtime/chromium-wrapper.sh /usr/local/bin/chromium
 # Every module check-gpu.js imports, so the overlay never depends on the base image's copy.
 COPY --from=decoder-server /app/build/server/gpu-status.js /app/build/server/gpu-status-error.js \
      /app/build/server/gpu-video-status.js /app/build/server/gpu-capture-health.js \
-     /app/build/server/check-gpu.js /app/server/
+     /app/build/server/gpu-fallback.js /app/build/server/check-gpu.js /app/server/
 COPY docs/GPU_VIDEO_DECODE.md /app/GPU_VIDEO_DECODE.md
 COPY runtime/gpu-decode-packages.sha256 /app/gpu-decode-packages.sha256
 COPY --from=decoder-source /source/source.tar.gz /app/source.tar.gz
 RUN chmod 755 /usr/local/bin/chromium
 USER 10000:10000
 LABEL io.browserpane.experimental="pi4-v4l2-decode-candidate" \
-      io.browserpane.chromium.packaging="4d53fbc65790635e85719396282493ba55c5c511" \
+      io.browserpane.chromium.packaging="492bdfd086b09665d0e5d35dc094daf352543b56" \
       io.browserpane.h264ify.revision="f894cef9d704dfb5fcf3aecddc25d734c3934af2"

@@ -110,4 +110,10 @@ window.addEventListener('pagehide', () => {
 window.addEventListener('pageshow', (event) => { if (event.persisted) location.reload(); });
 // Connectivity returned: retry now instead of waiting out the current backoff step.
 window.addEventListener('online', () => { if (desired && !session) { pacing.reset(); void attach(); } });
+// Shown again without a connection (Chrome froze the hidden page, which ends
+// its WebTransport session): reconnect now, not when a timer that Chrome
+// throttled while the page was hidden finally fires.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && desired && !session) { pacing.reset(); void attach(); }
+});
 void attach();

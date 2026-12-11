@@ -10,7 +10,7 @@ void append(uint base,uint byte,uint value) { atomicOr(encoded[base+byte/4u],(va
 uvec3 rgb(uint v) { return uvec3(v&255u,(v>>8)&255u,(v>>16)&255u); }
 void main() {
     uint tile=gl_WorkGroupID.x,lane=gl_LocalInvocationIndex;
-    if (work[tile].x!=3u) return;
+    if ((work[tile].x&255u)!=3u) return;
     uvec2 size=extent(tile),start=origin(tile); uint n=size.x*size.y;
     uint begin=lane*16u,end=min(begin+16u,n),run=0u; count=0u;
     for (uint i=0u;i<16u;i++) bytes[i]=0u;

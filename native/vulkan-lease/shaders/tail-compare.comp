@@ -1,0 +1,31 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tail-common.glsl"
+layout(local_size_x=16,local_size_y=16) in;
+// The lean first pass of an acknowledged frame: does any pixel of this tile
+// differ from the acknowledged image at the selected scroll offset? Nothing
+// else. No shared memory, barrier, colour packing, video or fingerprint work;
+// tail-classify owns those and returns at once for a tile not marked here.
+uint differs(ivec2 q,int source) {
+    // The same texel always loads as the same float, so comparing the bits is
+    // the exact comparison of the stored bytes.
+    uvec3 d=floatBitsToUint(imageLoad(newFrame,q).rgb)^floatBitsToUint(imageLoad(oldFrame,ivec2(q.x,source)).rgb);
+    return d.x|d.y|d.z;
+}
+void main() {
+    uint lane=gl_LocalInvocationIndex,tile=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    ivec2 limit=ivec2(p.width,p.height)-1,q=ivec2(gl_WorkGroupID.xy)*64+ivec2(lane&15u,lane>>4);
+    int dy=int(control.x),top=int(gl_WorkGroupID.y)*64;
+    // A scroll source row outside the frame makes the whole tile changed.
+    uint different=uint(top+dy<0 || min(top+63,limit.y)+dy>limit.y);
+    // A lane past the edge of a partial tile repeats the tile's edge pixel,
+    // which cannot change an OR over the tile.
+    ivec4 xs=min(ivec4(q.x)+ivec4(0,16,32,48),ivec4(limit.x));
+    for (int y=0;y<64;y+=16) {
+        int row=min(q.y+y,limit.y),source=clamp(row+dy,0,limit.y);
+        different|=differs(ivec2(xs.x,row),source); different|=differs(ivec2(xs.y,row),source);
+        different|=differs(ivec2(xs.z,row),source); different|=differs(ivec2(xs.w,row),source);
+    }
+    // Every writer stores the same serial; an older or zero value means "equal".
+    if (different!=0u) atomicExchange(verdict[tile],p.serial);
+}
