@@ -58,9 +58,15 @@ test('start script: the controller starts last and only when the setting is abov
     const log = box.read('node.log').split('\n').filter(Boolean);
     assert.equal(log[0], 'check-settings.js', String(setting));
     assert.equal(log.includes('idle-suspend/entry.js'), started, String(setting));
-    if (started) assert.equal(log.indexOf('idle-suspend/entry.js'), 4, 'After the gateway, MCP and viewer servers');
+    for (const server of ['gateway-process.js', 'mcp-process.js', 'main.js']) assert(log.includes(server), `${String(setting)}: ${server}`);
     assert.equal(log.at(-1), 'close-browser.js');
   }
+  // The servers and the controller are started in the background one after another, so the order in which they
+  // first run is the scheduler's; the order in which the script starts them is the script's.
+  const source = readFileSync('runtime/start.sh', 'utf8');
+  const launch = (name: string) => source.indexOf(`node /app/server/${name} &`);
+  const servers = ['gateway-process.js', 'mcp-process.js', 'main.js'].map(launch);
+  assert(servers.every(at => at > 0) && launch('idle-suspend/entry.js') > Math.max(...servers), 'After the gateway, MCP and viewer servers');
 });
 
 test('start script: a stop continues the processes a rest left frozen before it closes the browser', t => {
