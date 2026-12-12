@@ -38,6 +38,10 @@ The gateway's existing loopback admin listener also answers
 `/viewer-presence` with two counts, without a token, and refuses peers that are
 not loopback; the opt-in hidden-viewer pause adds no listener or credential.
 See [hidden viewers and presence](docs/SECURITY.md#hidden-viewers-and-presence).
+A connected viewer also sends the gateway its own video counters. The gateway
+keeps them to itself and, only with `BPANE_VIDEO_STATS=1`, writes them to its
+log as numbers; no listener, credential or command is added. See
+[viewer video reports](docs/SECURITY.md#viewer-video-reports).
 Opt-in compressed tile groups (`BPANE_TILE_GROUP=zstd`) are decompressed by the
 gateway and viewer within fixed bounds and add no listener or credential; see
 [compressed tile groups](docs/SECURITY.md#compressed-tile-groups).

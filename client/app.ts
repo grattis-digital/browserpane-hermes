@@ -2,6 +2,7 @@ import { BpaneSession } from '../upstream/code/web/bpane-client/js/bpane.js';
 import { DisplayController } from './display-controller.js';
 import { EnhancementController } from './enhancement/enhancement-controller.js';
 import { ReconnectPolicy } from './reconnect-policy.js';
+import { STATUS_PING_MS, TAKEN_RETRY_MS, ViewerStatus } from './viewer-status.js';
 
 const screen = document.querySelector<HTMLElement>('#screen')!;
 const status = document.querySelector<HTMLElement>('#status')!;
@@ -17,12 +18,27 @@ let session: BpaneSession | null = null;
 let desired = true;
 let generation = 0;
 let retry: ReturnType<typeof setTimeout> | undefined;
+// While a session is connected the status line follows it: no picture yet, or a picture that is behind.
+let live: { readonly session: BpaneSession; readonly wokeMs: number } | null = null;
+function showStatus(): void {
+  if (!live || live.session !== session) return;
+  const link = live.session.getLinkStats();
+  const { text, busy } = ViewerStatus.of({ batches: live.session.getTileCacheStats().batchesQueued,
+    overdueMs: link.overdueMs, wokeMs: live.wokeMs });
+  if (status.textContent !== text) status.textContent = text;
+  status.classList.toggle('busy', busy);
+  status.title = link.roundTripMs === null ? '' : `Last answer from the browser took ${Math.round(link.roundTripMs)} ms`;
+}
+function idleStatus(text: string): void {
+  live = null; status.textContent = text; status.classList.remove('busy'); status.title = '';
+}
+setInterval(showStatus, 250);
 const pacing = new ReconnectPolicy();
 
-function reconnect(current: number): void {
+function reconnect(current: number, delayMs?: number): void {
   if (!desired || current !== generation) return;
   clearTimeout(retry);
-  retry = setTimeout(() => { void attach(); }, pacing.nextDelay(performance.now()));
+  retry = setTimeout(() => { void attach(); }, delayMs ?? pacing.nextDelay(performance.now()));
 }
 
 async function attach(): Promise<void> {
@@ -34,9 +50,9 @@ async function attach(): Promise<void> {
   enhancement.attach(null);
   connect.disabled = true;
   disconnect.disabled = false;
-  status.textContent = 'Connecting…';
+  idleStatus('Connecting…');
   if (!display.hasDrawableSpace()) {
-    status.textContent = 'Waiting for display space…';
+    idleStatus('Waiting for display space…');
     reconnect(current);
     return;
   }
@@ -45,10 +61,23 @@ async function attach(): Promise<void> {
       method: 'POST', signal: AbortSignal.timeout(20000),
     });
     if (!response.ok) throw new Error('Browser gateway is starting');
-    const access = await response.json();
+    // `wokeMs`: how long the resting browser took to wake for this viewer; absent or 0 when it was awake.
+    // `otherViewers`: the browser is shown to one viewer at a time and another is connected; no ticket came with it.
+    const { wokeMs, otherViewers, ...access } = await response.json();
     if (current !== generation || !desired) return;
+    if (ViewerStatus.taken(otherViewers)) {
+      idleStatus(ViewerStatus.TAKEN); status.classList.add('busy'); status.title = ViewerStatus.TAKEN_HINT;
+      connect.disabled = false;
+      reconnect(current, TAKEN_RETRY_MS);
+      return;
+    }
+    let connected = false, own: BpaneSession | null = null;
+    const follow = (): void => {
+      if (!own || !connected || current !== generation || session !== own) return;
+      live = { session: own, wokeMs: typeof wokeMs === 'number' ? wokeMs : 0 }; showStatus();
+    };
     const attached = await BpaneSession.connect({
-      ...access, container: screen,
+      ...access, container: screen, pingIntervalMs: STATUS_PING_MS,
       // Chrome stays at DPR 1. The viewer explicitly owns physical capture
       // size and fits it locally; HiDPI never changes shared Chrome settings.
       hiDpi: false, resizeSource: 'container', resizeAlignment: { width: 8, height: 2 },
@@ -58,25 +87,29 @@ async function attach(): Promise<void> {
       onDisplayStateChange: (state) => { if (current === generation) display.onDisplayStateChange(state); },
       onConnect: () => {
         if (current !== generation) return;
-        pacing.connected(performance.now()); status.textContent = 'Connected · shared with Hermes';
+        pacing.connected(performance.now()); connected = true;
+        // The session object exists once connect() returns; until then say only that the link is up.
+        if (!live) status.textContent = 'Connected · receiving the picture…';
+        follow();
       },
       onDisconnect: () => {
         if (current === generation) {
           session = null; display.attach(null);
           enhancement.attach(null);
-          status.textContent = 'Reconnecting…'; reconnect(current);
+          idleStatus('Reconnecting…'); reconnect(current);
         }
       },
-      onError: () => { if (current === generation) status.textContent = 'Connection interrupted'; },
+      onError: () => { if (current === generation) idleStatus('Connection interrupted'); },
     });
     if (current !== generation || !desired) { attached.disconnect(); return; }
     session = attached;
+    own = attached; follow();
     display.attach(attached);
     enhancement.attach(screen.querySelector('canvas'));
     Object.defineProperty(window, 'browserpaneSession', { value: session, configurable: true });
   } catch (error) {
     if (current !== generation) return;
-    status.textContent = `${error instanceof Error ? error.message : String(error)} · retrying…`;
+    idleStatus(`${error instanceof Error ? error.message : String(error)} · retrying…`);
     connect.disabled = false;
     reconnect(current);
   }
@@ -88,7 +121,7 @@ disconnect.addEventListener('click', () => {
   session?.disconnect(); session = null;
   display.attach(null);
   enhancement.attach(null);
-  status.textContent = 'Disconnected'; connect.disabled = false; disconnect.disabled = true;
+  idleStatus('Disconnected'); connect.disabled = false; disconnect.disabled = true;
 });
 fullscreen.disabled = !document.fullscreenEnabled;
 fullscreen.addEventListener('click', () => {

@@ -69,6 +69,17 @@ installs the pinned packages and fails unless the two differ only by Raspberry
 Pi's `+rptN` suffix (and epoch). A base image built after a Debian security update
 stops the decode build until the pins follow; never bypass that check.
 
+Between Debian's update and Raspberry Pi's rebuild of it there is nothing to pin.
+`node scripts/check-gpu-decode-pin.ts <base image>` tells the two cases apart: it
+reads the base image's Chromium version and, only when it is ahead of the pin,
+Raspberry Pi's package index for this Debian release. It prints `waiting` while
+that index has no rebuild of the base image's release, fails once it has one and
+the pins were not updated, and prints `check` in every other case, where the
+build's own comparison decides. Hosted CI runs it before the decode build: during
+a wait the arm64 job shows a warning, builds no decode image and goes on with
+its other steps. The index is read over HTTPS without checking its signature;
+it decides only whether CI waits, and nothing from it is installed.
+
 Why not the Debian package that is already in the image? Debian's arm64 build
 does compile Chromium's V4L2 decoder (`use_v4l2_codec=true` in its build rules),
 but it lacks Raspberry Pi's packaging patches: the GPU sandbox does not admit

@@ -72,6 +72,19 @@ export class RawChrome {
     }
   }
 
+  /**
+   * launch(), tried again when the browser does not come up: one started right after another instance of the same
+   * binary ended can die at once on some machines, for some seconds.
+   */
+  static async launchPatiently(executable: string, args: readonly string[], attempts = 4): Promise<RawChrome> {
+    for (let attempt = 1; ; attempt++) {
+      try { return await RawChrome.launch(executable, args); } catch (error) {
+        if (attempt >= attempts) throw error;
+        await new Promise(resolve => setTimeout(resolve, 3000));
+      }
+    }
+  }
+
   call(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<unknown> {
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {

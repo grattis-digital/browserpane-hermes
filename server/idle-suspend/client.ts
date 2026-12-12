@@ -37,8 +37,11 @@ export class IdleSuspendClient {
   }
 
   /** Wakes the browser and restarts its idle time. */
-  async wake(reason: WakeReason): Promise<void> {
-    (await this.#exchange({ kind: 'wake', reason })).socket.destroy();
+  /** Wakes a resting browser; resolves with the milliseconds the resume took, 0 when it was awake or nothing answered. */
+  async wake(reason: WakeReason): Promise<number> {
+    const { reply, socket } = await this.#exchange({ kind: 'wake', reason });
+    socket.destroy();
+    return reply?.kind === 'awake' ? reply.resumedMs : 0;
   }
 
   /** `resting` or `awake`, or undefined when the controller does not answer within `timeoutMs` (a health check's budget). */

@@ -275,7 +275,10 @@ saturate a Pi; begin at 1280×720 and keep agent work on the shared default tab.
 
 This is an opt-in coupled stack, not a production-support or universal-FPS
 guarantee. It supports **one interactive viewer**, with capture up to
-**1920×1080**. Hermes is not another viewer. Start at 1280×720; test resize,
+**1920×1080**. Hermes is not another viewer. A second viewer, also a tab left
+open in the background of another browser, is not admitted: its status line
+reads "In use by another viewer · waiting…" and it connects by itself once the
+first one closes. Start at 1280×720; test resize,
 scroll, reconnect and video with synthetic content before trusting a real task.
 The CPU capture thread is not started when this pipeline is enabled.
 
@@ -358,7 +361,8 @@ encoder; surrounding UI stays lossless. Video has an independent bounded
 cadence capped at 30 fps, not a guaranteed delivered frame rate. Hardware
 encoder failure restores lossless tiles, not a hidden CPU video encoder.
 The region is looked for in the tab that is visible in the window.
-`BPANE_VIDEO_STATS=1` logs what each stage did when a video does not engage it.
+`BPANE_VIDEO_STATS=1` logs what each stage did when a video does not engage it,
+and what the page, the gateway and each viewer counted when frames go missing.
 See [video setup, device identity and acceptance checks](docs/GPU_LIVE_TEST.md#optional-pi-4-hardware-video-regions).
 
 **Source playback decoding is separate.** GPU compositing does not mean that
@@ -429,7 +433,8 @@ backup when reverting; browser profile downgrades are not guaranteed safe.
 ## Tuning for remote viewers and an idle Pi
 
 Everything in this section is optional. Unset, the bundle behaves as before,
-with one exception: background tabs are throttled by default. The settings were
+with two exceptions: background tabs are throttled by default, and in CPU mode
+a video region is encoded 30 times a second instead of 60. The settings were
 developed against one Raspberry Pi 4. The linked documents give the figures and
 say for each whether it comes from a local synthetic run, from single runs on
 that device, or from one person's remote session; none of them is a general
@@ -443,10 +448,12 @@ performance claim.
 | `BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS=1` | off | A viewer whose tab is hidden keeps its sound and input but gets no picture, and nothing is captured while no viewer can see. Showing the tab brings a full fresh picture. | Laptop runs; on the Pi 4 only the case of no viewer at all. [Hidden viewers](docs/CONFIGURATION.md#hidden-viewers) |
 | `BPANE_BACKGROUND_TABS` | `throttle` | While the compact MCP engine is attached, tabs it is not working in are hidden and throttled like background tabs of any browser. `run` restores the earlier behaviour, in which every tab kept running. | Local runs; on the Pi 4 no change in viewer input times or update rates. [Background tabs](docs/BROWSER_TUNING.md#background-tabs) |
 | `BPANE_IDLE_SUSPEND_AFTER_S` | `0` (off) | After that many seconds with no viewer watching or listening and no MCP tool call, Chromium is frozen and uses no CPU. A viewer or a tool call wakes it. | Local runs; one run each in CPU and GPU mode on the Pi 4. [Idle suspend](docs/IDLE_SUSPEND.md) |
-| `BPANE_VIDEO_STATS=1` | off | Logs one line a minute of what each stage of the video-region path did, to see where a video stops short of the encoder. Counts only. | Diagnostic. [Where video frames are lost](docs/GPU_LIVE_TEST.md#where-video-frames-are-lost) |
+| `BPANE_FPS` | `30` | In CPU mode, how often the software encoder grabs and encodes a video region. At the earlier `60` every picture of an ordinary video was encoded, sent and decoded at least twice; at `30` a video of 50 or 60 frames a second is shown at 30. GPU mode does not use it. | Local runs only. [Video mode](docs/CONFIGURATION.md#video-mode) |
+| `BPANE_VIDEO_STATS=1` | off | Logs one line a minute of what each stage of the video-region path did and what the page's video element counted, and every ten seconds of video what each viewer says it received, decoded and drew beside what the gateway sent it. Counts and milliseconds only. | Diagnostic. [Where video frames are lost](docs/GPU_LIVE_TEST.md#where-video-frames-are-lost) |
 
 `BPANE_BACKGROUND_TABS`, `BPANE_IDLE_SUSPEND_AFTER_S` and `BPANE_VIDEO_STATS`
-are read from `.env`. The other four are read from the browser container's
+are read from `.env`, and `BPANE_FPS` is a line of `runtime/host-runtime.env`.
+The other four are read from the browser container's
 environment, so they go into a Compose override that you pass together with
 the other files:
 
@@ -462,15 +469,26 @@ services:
 Things to know before switching them on:
 
 - **Use images from one checkout.** The viewer, gateway, host and, in GPU mode,
-  the display container exchange new messages for tile groups and for the
-  hidden-viewer pause. Rebuild and recreate them together, then reload the
-  viewer page.
+  the display container exchange new messages for tile groups, for the
+  hidden-viewer pause and for the viewer's video report. Rebuild and recreate
+  them together, then reload the viewer page.
 - **A resting browser does not run its pages.** Timers stop, a site may end a
   login session on its side, and an upload with nobody watching waits for the
   next wake. Memory is not freed. Scheduled agent jobs wake the browser with
   their first tool call.
 - **Returning to a hidden viewer tab** shows the last picture until the fresh
   one arrives; if the browser was resting, that can take about two seconds.
+- **The status line says what the viewer is waiting for.** After "Connecting…"
+  it reads "Connected · receiving the picture…" until the first picture is
+  there ("waking the browser…" when the browser was resting), then
+  "Connected · shared with Hermes". While the browser's answers to the
+  viewer's once-a-second pings are overdue it turns amber and reads
+  "Connected · picture N s behind…": your input still arrives, but what you
+  see is that old. The answers travel behind the picture on the same stream,
+  so this shows a backed-up link as well as a busy or resting Pi. Hover over
+  the line for the last round trip. In GPU mode a viewer that finds another
+  one connected reads "In use by another viewer · waiting…" and asks again
+  every five seconds; the other viewer can be a hidden tab.
 - **The GPU mode has more lab settings** for refresh rate, present pacing, the
   acknowledgement window and the tile history; see [GPU mode](docs/GPU.md) and
   the [live-test guide](docs/GPU_LIVE_TEST.md).

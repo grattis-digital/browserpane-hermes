@@ -107,7 +107,7 @@ class OwnedPilot:
             # A qualification fails on a stalled GPU device; check-gpu.js would reject the software fallback anyway.
             "-e", "BPANE_GPU_STALL_FALLBACK=0",
             "-e", "BPANE_URL=http://127.0.0.1:9130/" + self.token + "/report", "-e", "BPANE_CHROMIUM_SANDBOX_MODE=strict",
-            "-e", "BPANE_CHROMIUM_EXTRA_FLAGS=--disable-setuid-sandbox", "-e", "BPANE_MCP_MODE=compact",
+            "-e", "BPANE_MCP_MODE=compact",
             "-e", "BPANE_MCP_TIMINGS=1", "-e", "RUST_LOG=warn",
             *(["-e", "DEBUG=pw:protocol", "-e", "DEBUG_COLORS=0"] if self.protocol_trace else [])])
         self.healthy("browser")

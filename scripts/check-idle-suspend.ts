@@ -172,7 +172,7 @@ try {
     '--env-file', `${root}runtime/host-runtime.env`,
     '-e', `VIEWER_ORIGIN=${origin}`, '-e', `GATEWAY_URL=https://localhost:${gatewayPort}`,
     '-e', 'BPANE_URL=about:blank', '-e', 'BPANE_DEVICE_SCALE=1', '-e', 'BPANE_PIPELINE_TEST=1',
-    '-e', 'BPANE_CHROMIUM_SANDBOX_MODE=strict', '-e', 'BPANE_CHROMIUM_EXTRA_FLAGS=--disable-setuid-sandbox',
+    '-e', 'BPANE_CHROMIUM_SANDBOX_MODE=strict',
     '-e', 'BPANE_CHROMIUM_DEBUG_ADDRESS=127.0.0.1', '-e', 'RUST_LOG=warn',
     '-e', `BPANE_IDLE_SUSPEND_AFTER_S=${idleSeconds}`, image]);
   report.container = { name, id: owned().Id, image: owned().Image };

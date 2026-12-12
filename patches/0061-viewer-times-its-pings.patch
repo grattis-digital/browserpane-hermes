@@ -1,0 +1,418 @@
+diff --git a/code/web/bpane-client/js/__tests__/link-round-trip.test.ts b/code/web/bpane-client/js/__tests__/link-round-trip.test.ts
+new file mode 100644
+index 0000000..bed079f
+--- /dev/null
++++ b/code/web/bpane-client/js/__tests__/link-round-trip.test.ts
+@@ -0,0 +1,70 @@
++import { describe, expect, it } from 'vitest';
++
++import { LinkRoundTrip } from '../link-round-trip.js';
++
++/** A ping's control payload as the session writes it; `tag` 0x05 makes it the host's answer. */
++function payload(seq: number, sentAtMs: number, tag = 0x04): Uint8Array {
++  const bytes = new Uint8Array(13);
++  const view = new DataView(bytes.buffer);
++  bytes[0] = tag;
++  view.setUint32(1, seq, true);
++  view.setUint32(5, sentAtMs >>> 0, true);
++  view.setUint32(9, Math.floor(sentAtMs / 2 ** 32), true);
++  return bytes;
++}
++
++describe('LinkRoundTrip', () => {
++  it('knows nothing before a ping and is not overdue', () => {
++    expect(new LinkRoundTrip().stats(5000)).toEqual({ roundTripMs: null, overdueMs: 0, answered: 0 });
++  });
++
++  it('times an answer against the ping it repeats', () => {
++    const link = new LinkRoundTrip();
++    link.sent(payload(1, 1_700_000_000_000), 100);
++    expect(link.stats(130)).toEqual({ roundTripMs: null, overdueMs: 30, answered: 0 });
++    link.received(payload(1, 1_700_000_000_000, 0x05), 148);
++    expect(link.stats(5000)).toEqual({ roundTripMs: 48, overdueMs: 0, answered: 1 });
++  });
++
++  it('counts the oldest ping without an answer as overdue', () => {
++    const link = new LinkRoundTrip();
++    link.sent(payload(1, 10), 1000);
++    link.sent(payload(2, 20), 2000);
++    link.sent(payload(3, 30), 3000);
++    expect(link.stats(3400).overdueMs).toBe(2400);
++    // The stream is ordered: the answer to the second ping ends the wait for the first.
++    link.received(payload(2, 20, 0x05), 3500);
++    expect(link.stats(3600)).toEqual({ roundTripMs: 1500, overdueMs: 600, answered: 1 });
++    link.received(payload(3, 30, 0x05), 3700);
++    expect(link.stats(9000)).toEqual({ roundTripMs: 700, overdueMs: 0, answered: 2 });
++  });
++
++  it('ignores an answer to a ping it did not send', () => {
++    const link = new LinkRoundTrip();
++    link.sent(payload(7, 1_700_000_000_500), 100);
++    // Another viewer's ping with the same sequence number, a repeated answer, and one from before.
++    link.received(payload(7, 1_700_000_000_499, 0x05), 120);
++    link.received(payload(6, 1_700_000_000_500, 0x05), 130);
++    expect(link.stats(200)).toEqual({ roundTripMs: null, overdueMs: 100, answered: 0 });
++    link.received(payload(7, 1_700_000_000_500, 0x05), 210);
++    link.received(payload(7, 1_700_000_000_500, 0x05), 400);
++    expect(link.stats(500)).toEqual({ roundTripMs: 110, overdueMs: 0, answered: 1 });
++  });
++
++  it('forgets the oldest pings of a host that never answers', () => {
++    const link = new LinkRoundTrip();
++    for (let seq = 1; seq <= 100; seq++) link.sent(payload(seq, seq), seq * 1000);
++    // 64 are kept: the oldest still waiting is ping 37.
++    expect(link.stats(100_000).overdueMs).toBe(63_000);
++    link.received(payload(1, 1, 0x05), 100_000);
++    expect(link.stats(100_000).answered).toBe(0);
++  });
++
++  it('never reports a negative time', () => {
++    const link = new LinkRoundTrip();
++    link.sent(payload(1, 1), 500);
++    expect(link.stats(400).overdueMs).toBe(0);
++    link.received(payload(1, 1, 0x05), 400);
++    expect(link.stats(400).roundTripMs).toBe(0);
++  });
++});
+diff --git a/code/web/bpane-client/js/__tests__/session-control-runtime.test.ts b/code/web/bpane-client/js/__tests__/session-control-runtime.test.ts
+index 9eb315c..cd1b841 100644
+--- a/code/web/bpane-client/js/__tests__/session-control-runtime.test.ts
++++ b/code/web/bpane-client/js/__tests__/session-control-runtime.test.ts
+@@ -13,6 +13,7 @@ function createRuntime() {
+   const updateCapabilities = vi.fn();
+   const applyClientAccessState = vi.fn();
+   const sendControlFrame = vi.fn();
++  const onPong = vi.fn();
+ 
+   const runtime = new SessionControlRuntime({
+     setRemoteSize,
+@@ -25,10 +26,12 @@ function createRuntime() {
+     updateCapabilities,
+     applyClientAccessState,
+     sendControlFrame,
++    onPong,
+   });
+ 
+   return {
+     runtime,
++    onPong,
+     setRemoteSize,
+     onResolutionChange,
+     setSessionFlags,
+@@ -139,4 +142,16 @@ describe('SessionControlRuntime', () => {
+     expect(applyClientAccessState).not.toHaveBeenCalled();
+     expect(sendControlFrame).not.toHaveBeenCalled();
+   });
++
++  it('hands a complete pong to the session and answers nothing', () => {
++    const { runtime, onPong, sendControlFrame } = createRuntime();
++    const pong = new Uint8Array([0x05, 9, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
++
++    runtime.handle(pong);
++    runtime.handle(pong.subarray(0, 12));
++
++    expect(onPong).toHaveBeenCalledTimes(1);
++    expect(onPong).toHaveBeenCalledWith(pong);
++    expect(sendControlFrame).not.toHaveBeenCalled();
++  });
+ });
+diff --git a/code/web/bpane-client/js/__tests__/session.test.ts b/code/web/bpane-client/js/__tests__/session.test.ts
+index f01da06..6320443 100644
+--- a/code/web/bpane-client/js/__tests__/session.test.ts
++++ b/code/web/bpane-client/js/__tests__/session.test.ts
+@@ -1594,6 +1594,68 @@ describe('BpaneSession', () => {
+       });
+     });
+ 
++    describe('link round trip', () => {
++      beforeEach(() => { vi.useFakeTimers(); });
++      afterEach(() => { vi.useRealTimers(); });
++
++      function pings(): Uint8Array[] {
++        return mockTransport._bidiStream.writable.chunks
++          .filter((chunk) => chunk[0] === CH_CONTROL && chunk[5] === 0x04)
++          .map((chunk) => chunk.slice(5));
++      }
++
++      async function connect(options: { pingIntervalMs?: number } = {}) {
++        const { BpaneSession } = await import('../bpane.js');
++        const session = await BpaneSession.connect({
++          container: createContainer(), gatewayUrl: 'https://localhost:4433', token: 'test-token', ...options,
++        });
++        vi.spyOn((session as any).surfaceRuntime, 'isResolutionLocked').mockReturnValue(true);
++        mockTransport._incomingBidi.pushValue(mockTransport._bidiStream);
++        await vi.advanceTimersByTimeAsync(10);
++        return session;
++      }
++
++      it('times the host\'s answers to its pings and says when one is overdue', async () => {
++        const session = await connect({ pingIntervalMs: 1000 });
++        expect(session.getLinkStats()).toEqual({ roundTripMs: null, overdueMs: 0, answered: 0 });
++
++        await vi.advanceTimersByTimeAsync(1000);
++        expect(pings()).toHaveLength(1);
++        await vi.advanceTimersByTimeAsync(40);
++        const pong = pings()[0].slice();
++        pong[0] = 0x05;
++        mockTransport._bidiStream.readable.pushValue(encodeFrame(CH_CONTROL, pong));
++        await vi.advanceTimersByTimeAsync(1);
++        const answered = session.getLinkStats();
++        expect(answered.answered).toBe(1);
++        expect(answered.overdueMs).toBe(0);
++        expect(answered.roundTripMs).toBeGreaterThanOrEqual(40);
++        expect(answered.roundTripMs).toBeLessThan(60);
++
++        // No answer to the next three pings.
++        await vi.advanceTimersByTimeAsync(3500);
++        expect(pings()).toHaveLength(4);
++        const waiting = session.getLinkStats();
++        expect(waiting.answered).toBe(1);
++        expect(waiting.overdueMs).toBeGreaterThanOrEqual(2500);
++        expect(waiting.overdueMs).toBeLessThan(2600);
++      });
++
++      it('pings every five seconds unless asked otherwise, and never more than once a second', async () => {
++        await connect();
++        await vi.advanceTimersByTimeAsync(4900);
++        expect(pings()).toHaveLength(0);
++        await vi.advanceTimersByTimeAsync(200);
++        expect(pings()).toHaveLength(1);
++      });
++
++      it('keeps one second between pings for a shorter request', async () => {
++        await connect({ pingIntervalMs: 50 });
++        await vi.advanceTimersByTimeAsync(3050);
++        expect(pings()).toHaveLength(3);
++      });
++    });
++
+     it('filters SEI NALs (type 6)', async () => {
+       await createSession();
+ 
+diff --git a/code/web/bpane-client/js/bpane-types.ts b/code/web/bpane-client/js/bpane-types.ts
+index 3682853..154b3f6 100644
+--- a/code/web/bpane-client/js/bpane-types.ts
++++ b/code/web/bpane-client/js/bpane-types.ts
+@@ -58,6 +58,10 @@ export interface BpaneOptions {
+    * milliseconds only; a gateway logs them with BPANE_VIDEO_STATS=1 and
+    * drops them otherwise. */
+   reportVideoStats?: boolean;
++  /** Milliseconds between the session's pings to the host; 5000 by default,
++   * never below 1000. `getLinkStats()` times their answers, so a page that
++   * shows how far behind the picture is asks for a shorter interval. */
++  pingIntervalMs?: number;
+   onConnect?: () => void;
+   onDisconnect?: (reason: string) => void;
+   onError?: (error: Error) => void;
+diff --git a/code/web/bpane-client/js/bpane.ts b/code/web/bpane-client/js/bpane.ts
+index 071d2fa..ac8f15b 100644
+--- a/code/web/bpane-client/js/bpane.ts
++++ b/code/web/bpane-client/js/bpane.ts
+@@ -19,6 +19,7 @@ export { BpaneSession } from './session/bpane-session.js';
+ // Re-export stats types for backward compatibility
+ export type { ChannelTransferStats, TileCommandStats } from './session-stats.js';
+ export type { SessionStatsSnapshot as SessionStats } from './session-stats.js';
++export type { LinkStats } from './link-round-trip.js';
+ export type { WebGLRendererDiagnostics as RenderDiagnostics } from './webgl-compositor.js';
+ 
+ // Re-export layout helpers from input-controller.
+diff --git a/code/web/bpane-client/js/link-round-trip.ts b/code/web/bpane-client/js/link-round-trip.ts
+new file mode 100644
+index 0000000..b85facc
+--- /dev/null
++++ b/code/web/bpane-client/js/link-round-trip.ts
+@@ -0,0 +1,58 @@
++/** What a session knows about the round trip of its pings. */
++export interface LinkStats {
++  /** Round trip of the last answered ping in milliseconds; null before the first answer. */
++  roundTripMs: number | null;
++  /** How long the oldest ping without an answer has waited; 0 when every ping was answered. */
++  overdueMs: number;
++  /** Pings answered since the connection began. */
++  answered: number;
++}
++
++const MAX_WAITING = 64;
++
++/**
++ * Times the session's pings against the host's answers. An answer comes back
++ * on the ordered stream that also carries the picture, so a late one says how
++ * far behind that stream is, or that the host is not answering.
++ *
++ * A ping is known by its whole payload (sequence number and send time): the
++ * host's answer repeats it, and another viewer's answers cannot match.
++ */
++export class LinkRoundTrip {
++  private readonly waiting = new Map<string, number>();
++  private roundTripMs: number | null = null;
++  private answered = 0;
++
++  /** `ping` is the control payload of a ping that was written. */
++  sent(ping: Uint8Array, nowMs: number): void {
++    this.waiting.set(LinkRoundTrip.key(ping), nowMs);
++    if (this.waiting.size > MAX_WAITING) {
++      // Insertion order: the first key is the oldest.
++      for (const oldest of this.waiting.keys()) { this.waiting.delete(oldest); break; }
++    }
++  }
++
++  /** `pong` is a pong's control payload. One that answers no waiting ping changes nothing. */
++  received(pong: Uint8Array, nowMs: number): void {
++    const key = LinkRoundTrip.key(pong);
++    const sentAt = this.waiting.get(key);
++    if (sentAt === undefined) return;
++    this.roundTripMs = Math.max(0, nowMs - sentAt);
++    this.answered++;
++    // Answers arrive in order: a ping older than an answered one has lost its answer.
++    for (const older of this.waiting.keys()) {
++      this.waiting.delete(older);
++      if (older === key) break;
++    }
++  }
++
++  stats(nowMs: number): LinkStats {
++    let overdueMs = 0;
++    for (const sentAt of this.waiting.values()) { overdueMs = Math.max(0, nowMs - sentAt); break; }
++    return { roundTripMs: this.roundTripMs, overdueMs, answered: this.answered };
++  }
++
++  private static key(payload: Uint8Array): string {
++    return Array.from(payload.subarray(1, 13)).join(',');
++  }
++}
+diff --git a/code/web/bpane-client/js/session-control-runtime.ts b/code/web/bpane-client/js/session-control-runtime.ts
+index ccb38ed..ed5643b 100644
+--- a/code/web/bpane-client/js/session-control-runtime.ts
++++ b/code/web/bpane-client/js/session-control-runtime.ts
+@@ -9,6 +9,8 @@ export interface SessionControlRuntimeInput {
+   updateCapabilities: () => void;
+   applyClientAccessState: (flags: number, width: number, height: number) => void;
+   sendControlFrame: (payload: Uint8Array) => void;
++  /** A pong's control payload: the host's answer to one of this session's pings. */
++  onPong?: (payload: Uint8Array) => void;
+ }
+ 
+ export class SessionControlRuntime {
+@@ -22,6 +24,7 @@ export class SessionControlRuntime {
+   private readonly updateCapabilities: () => void;
+   private readonly applyClientAccessState: (flags: number, width: number, height: number) => void;
+   private readonly sendControlFrame: (payload: Uint8Array) => void;
++  private readonly onPong: ((payload: Uint8Array) => void) | undefined;
+ 
+   constructor(input: SessionControlRuntimeInput) {
+     this.setRemoteSize = input.setRemoteSize;
+@@ -34,6 +37,7 @@ export class SessionControlRuntime {
+     this.updateCapabilities = input.updateCapabilities;
+     this.applyClientAccessState = input.applyClientAccessState;
+     this.sendControlFrame = input.sendControlFrame;
++    this.onPong = input.onPong;
+   }
+ 
+   handle(payload: Uint8Array): void {
+@@ -51,6 +55,11 @@ export class SessionControlRuntime {
+       case 0x04:
+         this.handlePing(payload);
+         break;
++      case 0x05:
++        if (payload.length >= 13) {
++          this.onPong?.(payload);
++        }
++        break;
+       case 0x08:
+         this.handleLegacyResolutionLock(payload);
+         break;
+diff --git a/code/web/bpane-client/js/session-runtime-factory.ts b/code/web/bpane-client/js/session-runtime-factory.ts
+index f8a5859..5ee58da 100644
+--- a/code/web/bpane-client/js/session-runtime-factory.ts
++++ b/code/web/bpane-client/js/session-runtime-factory.ts
+@@ -49,6 +49,7 @@ export interface SessionRuntimeFactoryContext {
+   setCameraSupported(supported: boolean): void;
+   updateCapabilities(): void;
+   applyClientAccessState(flags: number, width: number, height: number): void;
++  onPong?(payload: Uint8Array): void;
+   handleVideoFrame(payload: Uint8Array): void;
+   handleCursorUpdate(payload: Uint8Array): void;
+   handleClipboardUpdate(payload: Uint8Array): void;
+@@ -196,6 +197,9 @@ export class SessionRuntimeFactory {
+       sendControlFrame: (payload) => {
+         params.context.sendFrame(CH_CONTROL, payload);
+       },
++      onPong: (payload) => {
++        params.context.onPong?.(payload);
++      },
+     });
+     const sendRuntime = this.deps.createSessionSendRuntime({
+       isViewerRestricted: params.context.isViewerRestricted,
+diff --git a/code/web/bpane-client/js/session/bpane-session.ts b/code/web/bpane-client/js/session/bpane-session.ts
+index 7aff0e4..3b57ce0 100644
+--- a/code/web/bpane-client/js/session/bpane-session.ts
++++ b/code/web/bpane-client/js/session/bpane-session.ts
+@@ -21,12 +21,14 @@ import { SessionStreamReaderRuntime } from '../session-stream-reader-runtime.js'
+ import { SessionSurfaceRuntime } from '../session-surface-runtime.js';
+ import { SessionTransportRuntime } from '../session-transport-runtime.js';
+ import { SessionVideoDecoderRuntime } from '../session-video-decoder-runtime.js';
++import { LinkRoundTrip, type LinkStats } from '../link-round-trip.js';
+ import { GapMeter, VideoReportRuntime, type VideoReportMaxima, type VideoReportTotals } from '../video-report.js';
+ import { SessionConnectOptionsValidator } from '../shared/connect-options-validator.js';
+ import { TileCompositor, CH_TILES } from '../tile-compositor.js';
+ import type { WebGLRendererDiagnostics } from '../webgl-compositor.js';
+ 
+ const PING_INTERVAL_MS = 5000;
++const MIN_PING_INTERVAL_MS = 1000;
+ const INITIAL_RESIZE_RETRY_DELAYS_MS = [300, 900, 1800] as const;
+ const TILE_CACHE_MISS = 0x09;
+ 
+@@ -74,6 +76,7 @@ export class BpaneSession {
+   private announcedHidden = false;
+   /** Times between two video NAL units as they arrive. */
+   private readonly videoArrival = new GapMeter();
++  private readonly linkRoundTrip = new LinkRoundTrip();
+   /** `reportVideoStats`: this viewer's video counters for the gateway's log. */
+   private readonly videoReport: VideoReportRuntime | null;
+   private readonly onVisibilityChange = (): void => {
+@@ -103,7 +106,7 @@ export class BpaneSession {
+         hiDpi: options.hiDpi ?? false,
+         captureScale: options.captureScale,
+         captureSize: options.captureSize,
+-        pingIntervalMs: PING_INTERVAL_MS,
++        pingIntervalMs: Math.max(MIN_PING_INTERVAL_MS, options.pingIntervalMs ?? PING_INTERVAL_MS),
+         renderBackend: options.renderBackend,
+         resizeSource: options.resizeSource,
+         resizeAlignment: options.resizeAlignment,
+@@ -136,6 +139,9 @@ export class BpaneSession {
+         updateCapabilities: () => {
+           this.updateCapabilities();
+         },
++        onPong: (payload) => {
++          this.linkRoundTrip.received(payload, performance.now());
++        },
+         applyClientAccessState: (flags, width, height) => {
+           this.applyClientAccessState(flags, width, height);
+         },
+@@ -307,6 +313,15 @@ export class BpaneSession {
+     return this.surfaceRuntime.getVideoPresentationStats();
+   }
+ 
++  /**
++   * The round trip of this session's pings. The host's answer comes back on
++   * the ordered stream that carries the picture: `overdueMs` grows while that
++   * stream is behind or the host does not answer.
++   */
++  getLinkStats(): LinkStats {
++    return this.linkRoundTrip.stats(performance.now());
++  }
++
+   /** Video NAL units reassembled or abandoned, and why encoded video was dropped. */
+   getVideoDropStats(): {
+     reassembly: import('../nal.js').NalReassemblyStats;
+@@ -600,6 +615,10 @@ export class BpaneSession {
+     view.setUint32(1, this.pingSeq, true);
+     view.setUint32(5, Number(now & 0xFFFFFFFFn), true);
+     view.setUint32(9, Number((now >> 32n) & 0xFFFFFFFFn), true);
++    // A ping that is not written gets no answer and must not count as overdue.
++    if (!this.destroyed && this.sendRuntime.hasWriter()) {
++      this.linkRoundTrip.sent(payload, performance.now());
++    }
+     this.sendFrame(CH_CONTROL, payload);
+   }
+ 

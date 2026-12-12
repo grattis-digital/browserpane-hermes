@@ -1,0 +1,1806 @@
+diff --git a/code/apps/bpane-gateway/src/transport.rs b/code/apps/bpane-gateway/src/transport.rs
+index d920935..0867d2a 100644
+--- a/code/apps/bpane-gateway/src/transport.rs
++++ b/code/apps/bpane-gateway/src/transport.rs
+@@ -23,6 +23,7 @@ mod session;
+ mod session_task;
+ mod tasks;
+ mod tile_group;
++mod video_report;
+ 
+ /// Maximum number of concurrent WebTransport sessions.
+ const MAX_CONCURRENT_SESSIONS: u64 = 100;
+diff --git a/code/apps/bpane-gateway/src/transport/bitrate.rs b/code/apps/bpane-gateway/src/transport/bitrate.rs
+index 547831b..39afcfd 100644
+--- a/code/apps/bpane-gateway/src/transport/bitrate.rs
++++ b/code/apps/bpane-gateway/src/transport/bitrate.rs
+@@ -1,7 +1,20 @@
+-/// Tracks datagram send success/failure counts for bitrate adaptation.
++/// Tracks datagram send success/failure counts for bitrate adaptation, and
++/// the same counts since the viewer connected for its video report.
+ pub(super) struct DatagramStats {
+     successes: std::sync::atomic::AtomicU64,
+     failures: std::sync::atomic::AtomicU64,
++    queued_total: std::sync::atomic::AtomicU64,
++    refused_total: std::sync::atomic::AtomicU64,
++    reliable_total: std::sync::atomic::AtomicU64,
++}
++
++/// Video frames one viewer was sent since it connected: datagrams QUIC
++/// accepted (`queued`) or refused, and keyframe frames queued on the stream.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub(super) struct VideoSendTotals {
++    pub queued: u64,
++    pub refused: u64,
++    pub reliable: u64,
+ }
+ 
+ impl DatagramStats {
+@@ -9,17 +22,30 @@ impl DatagramStats {
+         Self {
+             successes: std::sync::atomic::AtomicU64::new(0),
+             failures: std::sync::atomic::AtomicU64::new(0),
++            queued_total: std::sync::atomic::AtomicU64::new(0),
++            refused_total: std::sync::atomic::AtomicU64::new(0),
++            reliable_total: std::sync::atomic::AtomicU64::new(0),
+         }
+     }
+ 
+     pub(super) fn record_success(&self) {
+         self.successes
+             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        self.queued_total
++            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     }
+ 
+     pub(super) fn record_failure(&self) {
+         self.failures
+             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        self.refused_total
++            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    }
++
++    /// A video frame that went to the reliable stream instead: a keyframe.
++    pub(super) fn record_reliable_video(&self) {
++        self.reliable_total
++            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     }
+ 
+     /// Take and reset the counters. Returns `(successes, failures)`.
+@@ -28,6 +54,19 @@ impl DatagramStats {
+         let failures = self.failures.swap(0, std::sync::atomic::Ordering::Relaxed);
+         (successes, failures)
+     }
++
++    /// The counts since the viewer connected; `take_counts` leaves them.
++    pub(super) fn video_totals(&self) -> VideoSendTotals {
++        VideoSendTotals {
++            queued: self.queued_total.load(std::sync::atomic::Ordering::Relaxed),
++            refused: self
++                .refused_total
++                .load(std::sync::atomic::Ordering::Relaxed),
++            reliable: self
++                .reliable_total
++                .load(std::sync::atomic::Ordering::Relaxed),
++        }
++    }
+ }
+ 
+ /// Compute an adapted bitrate given the current bitrate and datagram
+diff --git a/code/apps/bpane-gateway/src/transport/egress.rs b/code/apps/bpane-gateway/src/transport/egress.rs
+index d08342f..44fa85d 100644
+--- a/code/apps/bpane-gateway/src/transport/egress.rs
++++ b/code/apps/bpane-gateway/src/transport/egress.rs
+@@ -248,7 +248,11 @@ fn deliver(
+ 
+     let queued = if frame.channel == ChannelId::Video {
+         if is_video_keyframe_payload(&frame.payload) {
+-            lanes.reliable(WireFrame::new(frame), true)
++            let queued = lanes.reliable(WireFrame::new(frame), true);
++            if queued.is_ok() {
++                ctx.dgram_stats.record_reliable_video();
++            }
++            queued
+         } else {
+             lanes.datagram(frame.payload.clone())
+         }
+diff --git a/code/apps/bpane-gateway/src/transport/ingress.rs b/code/apps/bpane-gateway/src/transport/ingress.rs
+index df27940..123ce89 100644
+--- a/code/apps/bpane-gateway/src/transport/ingress.rs
++++ b/code/apps/bpane-gateway/src/transport/ingress.rs
+@@ -11,6 +11,7 @@ use wtransport::RecvStream;
+ 
+ use super::negotiation::{map_decoder_error, ConnectionProtocol};
+ use super::policy::{client_can_forward_frame, SessionTransportPolicy};
++use super::video_report::{viewer_video_report, VideoReportSink};
+ use crate::session_files::{new_active_transfer_map, SessionFileRecorder};
+ use crate::session_hub::{ResizeResult, SessionHub};
+ 
+@@ -27,6 +28,8 @@ pub(super) struct IngressTaskContext {
+     pub file_recorder: SessionFileRecorder,
+     pub transport_policy: SessionTransportPolicy,
+     pub protocol: ConnectionProtocol,
++    /// Takes the viewer's video reports (video_report.rs).
++    pub video_report: VideoReportSink,
+ }
+ 
+ pub(super) fn spawn_browser_to_agent_task(
+@@ -44,6 +47,7 @@ pub(super) fn spawn_browser_to_agent_task(
+             file_recorder,
+             transport_policy,
+             protocol,
++            mut video_report,
+         } = context;
+         let mut buf = vec![0u8; 64 * 1024];
+         let (mut decoder, mut ready_frames) =
+@@ -105,6 +109,13 @@ pub(super) fn spawn_browser_to_agent_task(
+                 }
+                 continue;
+             }
++            // Also the gateway's own: a diagnostic, logged or dropped here.
++            if let Some(report) = viewer_video_report(&frame) {
++                if let Some(report) = report {
++                    video_report.take(client_id, &report);
++                }
++                continue;
++            }
+             let is_owner = hub.is_browser_owner(client_id);
+ 
+             if let Some((req_w, req_h)) = resolution_request(&frame) {
+diff --git a/code/apps/bpane-gateway/src/transport/link_bench.rs b/code/apps/bpane-gateway/src/transport/link_bench.rs
+index d56088e..d39abfd 100644
+--- a/code/apps/bpane-gateway/src/transport/link_bench.rs
++++ b/code/apps/bpane-gateway/src/transport/link_bench.rs
+@@ -36,6 +36,7 @@ use super::link::{CongestionController, QuicLinkSettings};
+ use super::negotiation::{negotiate_connection, ProtocolNegotiationConfig};
+ use super::policy::SessionTransportPolicy;
+ use super::session::Session;
++use super::video_report::VideoReportSink;
+ use crate::metrics::GatewayMetrics;
+ use crate::session_control::SessionStore;
+ use crate::session_files::{SessionFileRecorder, SessionFileSource};
+@@ -552,6 +553,11 @@ fn viewer_link_page_show_and_probe_latency() {
+             ),
+             transport_policy: policy,
+             protocol: negotiated.protocol,
++            video_report: VideoReportSink::new(
++                false,
++                Arc::new(DatagramStats::new()),
++                connection.clone(),
++            ),
+         });
+         let _ = tokio::join!(egress, ingress);
+         anyhow::Ok(())
+diff --git a/code/apps/bpane-gateway/src/transport/negotiation.rs b/code/apps/bpane-gateway/src/transport/negotiation.rs
+index 3064ee6..13a583c 100644
+--- a/code/apps/bpane-gateway/src/transport/negotiation.rs
++++ b/code/apps/bpane-gateway/src/transport/negotiation.rs
+@@ -61,6 +61,7 @@ impl ConnectionProtocol {
+             | Message::Control(ControlMessage::Ping { .. })
+             | Message::Control(ControlMessage::Pong { .. })
+             | Message::Control(ControlMessage::ViewerVisibility { .. })
++            | Message::Control(ControlMessage::ViewerVideoReport(_))
+             | Message::Input(InputMessage::MouseMove { .. })
+             | Message::Input(InputMessage::MouseButton { .. })
+             | Message::Input(InputMessage::MouseScroll { .. })
+@@ -208,6 +209,7 @@ impl ConnectionProtocol {
+             Message::Control(ControlMessage::ResolutionRequest { .. })
+             | Message::Control(ControlMessage::KeyboardLayoutInfo { .. })
+             | Message::Control(ControlMessage::ViewerVisibility { .. })
++            | Message::Control(ControlMessage::ViewerVideoReport(_))
+             | Message::Input(_)
+             | Message::AudioIn(_)
+             | Message::VideoIn(_)
+@@ -504,6 +506,7 @@ fn is_checked_legacy_client_frame(frame: &Frame) -> bool {
+             | Ok(Message::Control(ControlMessage::Ping { .. }))
+             | Ok(Message::Control(ControlMessage::Pong { .. }))
+             | Ok(Message::Control(ControlMessage::ViewerVisibility { .. }))
++            | Ok(Message::Control(ControlMessage::ViewerVideoReport(_)))
+             | Ok(Message::Control(ControlMessage::KeyboardLayoutInfo { .. }))
+             | Ok(Message::Input(_))
+             | Ok(Message::AudioIn(_))
+diff --git a/code/apps/bpane-gateway/src/transport/session_task.rs b/code/apps/bpane-gateway/src/transport/session_task.rs
+index 8891921..11cbaa3 100644
+--- a/code/apps/bpane-gateway/src/transport/session_task.rs
++++ b/code/apps/bpane-gateway/src/transport/session_task.rs
+@@ -18,6 +18,7 @@ use super::tasks::{
+     recorder_role_suppresses_bitrate_feedback, spawn_bitrate_hint_task, spawn_direct_control_task,
+     spawn_gateway_pinger,
+ };
++use super::video_report::VideoReportSink;
+ use crate::idle_stop::schedule_idle_session_stop;
+ use crate::metrics::GatewayMetrics;
+ use crate::recording_lifecycle::RecordingLifecycleManager;
+@@ -198,6 +199,7 @@ pub(super) async fn handle_session(context: SessionTaskContext) -> anyhow::Resul
+         ),
+         transport_policy: transport_policy.clone(),
+         protocol: protocol.clone(),
++        video_report: VideoReportSink::from_env(dgram_stats.clone(), connection.clone()),
+     });
+ 
+     let direct_control_task = spawn_direct_control_task(
+diff --git a/code/apps/bpane-gateway/src/transport/video_report.rs b/code/apps/bpane-gateway/src/transport/video_report.rs
+new file mode 100644
+index 0000000..80814bb
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/transport/video_report.rs
+@@ -0,0 +1,219 @@
++//! A viewer's own account of the video it received, logged beside what this
++//! gateway sent it (`BPANE_VIDEO_STATS=1`).
++//!
++//! The viewer sends [`ViewerVideoReport`] on its control channel while video
++//! arrives. The gateway keeps it to itself: the host never sees it. With the
++//! setting off the report is read and dropped. With it on, each report
++//! becomes one `viewer video:` line that puts three counts next to each
++//! other for the time since the viewer's previous report: what the egress
++//! task handed to QUIC (`queued`, `refused`), what QUIC put on the wire
++//! (`wire`: `send_datagram` may discard older datagrams still waiting when
++//! the congestion window is full), and what the viewer says arrived
++//! (`datagrams`). Everything after `cwnd` is the viewer's word and only as
++//! good as the viewer; the line holds numbers alone.
++
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use bpane_protocol::channel::ChannelId;
++use bpane_protocol::frame::{Frame, Message};
++use bpane_protocol::{ControlMessage, ViewerVideoReport};
++use wtransport::Connection;
++
++use super::bitrate::{DatagramStats, VideoSendTotals};
++
++/// A viewer reports every ten seconds and once more when its page is hidden.
++/// More lines than this in a minute are a broken or hostile viewer and are
++/// not logged.
++const MAX_LINES_PER_MINUTE: u32 = 12;
++const LINE_WINDOW: Duration = Duration::from_secs(60);
++
++/// `Some` for a viewer video report: `Some(Some(report))` when it is
++/// well-formed, `Some(None)` when not. Either way it is not forwarded.
++pub(super) fn viewer_video_report(frame: &Frame) -> Option<Option<ViewerVideoReport>> {
++    if frame.channel != ChannelId::Control || frame.payload.first() != Some(&0x0E) {
++        return None;
++    }
++    match Message::from_frame(frame) {
++        Ok(Message::Control(ControlMessage::ViewerVideoReport(report))) => Some(Some(report)),
++        _ => Some(None),
++    }
++}
++
++/// What QUIC says about one viewer's connection: datagram frames written to
++/// packets, lost packets and congestion events since it connected, and the
++/// current round-trip estimate and congestion window.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub(super) struct LinkTotals {
++    pub wire: u64,
++    pub lost_packets: u64,
++    pub congestion_events: u64,
++    pub rtt_ms: u64,
++    pub cwnd: u64,
++}
++
++impl LinkTotals {
++    fn of(connection: &Connection) -> Self {
++        let stats = connection.quic_connection().stats();
++        Self {
++            wire: stats.frame_tx.datagram,
++            lost_packets: stats.path.lost_packets,
++            congestion_events: stats.path.congestion_events,
++            rtt_ms: u64::try_from(stats.path.rtt.as_millis()).unwrap_or(u64::MAX),
++            cwnd: stats.path.cwnd,
++        }
++    }
++}
++
++/// Turns one viewer's reports into log lines; remembers the gateway's own
++/// counts at the previous report.
++#[derive(Debug)]
++pub(super) struct VideoReportLog {
++    enabled: bool,
++    sent: VideoSendTotals,
++    link: LinkTotals,
++    /// When the counts above were read: the previous line, or the start.
++    since: Instant,
++    window: Option<Instant>,
++    lines: u32,
++}
++
++impl VideoReportLog {
++    pub(super) fn new(enabled: bool, now: Instant) -> Self {
++        Self {
++            enabled,
++            sent: VideoSendTotals::default(),
++            link: LinkTotals::default(),
++            since: now,
++            window: None,
++            lines: 0,
++        }
++    }
++
++    /// The line for `report`, given the gateway's totals now; `None` while
++    /// disabled and for reports beyond the rate limit.
++    pub(super) fn line(
++        &mut self,
++        client_id: u64,
++        report: &ViewerVideoReport,
++        sent: VideoSendTotals,
++        link: LinkTotals,
++        now: Instant,
++    ) -> Option<String> {
++        if !self.enabled {
++            return None;
++        }
++        match self.window {
++            Some(start) if now.saturating_duration_since(start) < LINE_WINDOW => {}
++            _ => {
++                self.window = Some(now);
++                self.lines = 0;
++            }
++        }
++        if self.lines >= MAX_LINES_PER_MINUTE {
++            return None;
++        }
++        self.lines += 1;
++        let previous_sent = std::mem::replace(&mut self.sent, sent);
++        let previous_link = std::mem::replace(&mut self.link, link);
++        // The viewer's time and the gateway's differ after an interval the
++        // viewer did not report and after a report that was not logged.
++        let gateway_ms = now
++            .saturating_duration_since(std::mem::replace(&mut self.since, now))
++            .as_millis();
++        Some(format!(
++            "viewer video: client={client_id} reason={} ms={} gatewayMs={gateway_ms} \
++             queued={} refused={} reliable={} wire={} lostPackets={} congestionEvents={} rttMs={} cwnd={} \
++             datagrams={} datagramBytes={} units={} incomplete={} duplicates={} \
++             beforeKeyframe={} late={} lost={} backlog={} decodeErrors={} \
++             submitted={} decoded={} committed={} superseded={} rejected={} overlayClears={} \
++             maxCommitGapMs={} commitGaps55={} commitGaps105={} \
++             maxArrivalGapMs={} arrivalGaps55={} arrivalGaps105={} maxDecodeMs={}",
++            if report.hidden { "hidden" } else { "interval" },
++            report.interval_ms,
++            sent.queued.saturating_sub(previous_sent.queued),
++            sent.refused.saturating_sub(previous_sent.refused),
++            sent.reliable.saturating_sub(previous_sent.reliable),
++            link.wire.saturating_sub(previous_link.wire),
++            link.lost_packets.saturating_sub(previous_link.lost_packets),
++            link.congestion_events
++                .saturating_sub(previous_link.congestion_events),
++            link.rtt_ms,
++            link.cwnd,
++            report.datagrams,
++            report.datagram_bytes,
++            report.units,
++            report.incomplete,
++            report.duplicates,
++            report.before_keyframe,
++            report.late,
++            report.lost,
++            report.backlog,
++            report.decode_errors,
++            report.submitted,
++            report.decoded,
++            report.committed,
++            report.superseded,
++            report.rejected,
++            report.overlay_clears,
++            report.max_commit_gap_ms,
++            report.commit_gaps_55,
++            report.commit_gaps_105,
++            report.max_arrival_gap_ms,
++            report.arrival_gaps_55,
++            report.arrival_gaps_105,
++            report.max_decode_ms,
++        ))
++    }
++}
++
++/// Where the ingress task takes a viewer's reports: the log and the two
++/// sources of the gateway's own counts for that viewer.
++pub(super) struct VideoReportSink {
++    log: VideoReportLog,
++    dgram_stats: Arc<DatagramStats>,
++    connection: Connection,
++}
++
++impl VideoReportSink {
++    pub(super) fn new(
++        enabled: bool,
++        dgram_stats: Arc<DatagramStats>,
++        connection: Connection,
++    ) -> Self {
++        Self {
++            log: VideoReportLog::new(enabled, Instant::now()),
++            dgram_stats,
++            connection,
++        }
++    }
++
++    /// `BPANE_VIDEO_STATS=1` enables the log, as it does for the host's
++    /// lines; any other value leaves it off.
++    pub(super) fn from_env(dgram_stats: Arc<DatagramStats>, connection: Connection) -> Self {
++        let enabled = std::env::var("BPANE_VIDEO_STATS").as_deref() == Ok("1");
++        Self::new(enabled, dgram_stats, connection)
++    }
++
++    pub(super) fn take(&mut self, client_id: u64, report: &ViewerVideoReport) {
++        if !self.log.enabled {
++            return;
++        }
++        let line = self.log.line(
++            client_id,
++            report,
++            self.dgram_stats.video_totals(),
++            LinkTotals::of(&self.connection),
++            Instant::now(),
++        );
++        if let Some(line) = line {
++            // Warning level so that the gateway's RUST_LOG=warn shows it; it
++            // is printed only when the operator asked for it.
++            tracing::warn!(target: "bpane_video_stats", "{line}");
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "video_report_tests.rs"]
++mod tests;
+diff --git a/code/apps/bpane-gateway/src/transport/video_report_tests.rs b/code/apps/bpane-gateway/src/transport/video_report_tests.rs
+new file mode 100644
+index 0000000..195fe38
+--- /dev/null
++++ b/code/apps/bpane-gateway/src/transport/video_report_tests.rs
+@@ -0,0 +1,196 @@
++use std::time::{Duration, Instant};
++
++use bpane_protocol::channel::ChannelId;
++use bpane_protocol::frame::Frame;
++use bpane_protocol::{ControlMessage, ViewerVideoReport};
++
++use super::super::bitrate::{DatagramStats, VideoSendTotals};
++use super::{viewer_video_report, LinkTotals, VideoReportLog, MAX_LINES_PER_MINUTE};
++
++fn report() -> ViewerVideoReport {
++    let mut counters = [0u32; ViewerVideoReport::COUNTERS];
++    for (index, counter) in counters.iter_mut().enumerate() {
++        *counter = 100 + index as u32;
++    }
++    ViewerVideoReport::from_counters(false, counters)
++}
++
++fn sent(queued: u64, refused: u64, reliable: u64) -> VideoSendTotals {
++    VideoSendTotals {
++        queued,
++        refused,
++        reliable,
++    }
++}
++
++fn link(wire: u64, lost_packets: u64, congestion_events: u64) -> LinkTotals {
++    LinkTotals {
++        wire,
++        lost_packets,
++        congestion_events,
++        rtt_ms: 40,
++        cwnd: 12_000,
++    }
++}
++
++#[test]
++fn a_report_is_read_only_from_its_control_message() {
++    let frame = ControlMessage::ViewerVideoReport(report()).to_frame();
++    assert_eq!(viewer_video_report(&frame), Some(Some(report())));
++    // Malformed: recognised, so that it is dropped, not forwarded.
++    for payload in [vec![0x0E], vec![0x0E, 2], frame.payload[..20].to_vec()] {
++        assert_eq!(
++            viewer_video_report(&Frame::new(ChannelId::Control, payload)),
++            Some(None)
++        );
++    }
++    let mut longer = frame.payload.to_vec();
++    longer.push(0);
++    assert_eq!(
++        viewer_video_report(&Frame::new(ChannelId::Control, longer)),
++        Some(None)
++    );
++    // The same bytes on another channel, and other control messages, are not reports.
++    assert_eq!(
++        viewer_video_report(&Frame::new(ChannelId::Input, frame.payload.to_vec())),
++        None
++    );
++    let ping = ControlMessage::Ping {
++        seq: 1,
++        timestamp_ms: 2,
++    };
++    assert_eq!(viewer_video_report(&ping.to_frame()), None);
++    assert_eq!(
++        viewer_video_report(&ControlMessage::ViewerVisibility { hidden: true }.to_frame()),
++        None
++    );
++}
++
++#[test]
++fn a_disabled_log_writes_nothing() {
++    let mut log = VideoReportLog::new(false, Instant::now());
++    assert_eq!(
++        log.line(1, &report(), sent(5, 0, 1), link(5, 0, 0), Instant::now()),
++        None
++    );
++}
++
++#[test]
++fn a_line_holds_the_gateway_counts_since_the_previous_report_and_the_viewer_counts() {
++    let start = Instant::now();
++    let mut log = VideoReportLog::new(true, start);
++    let first = log
++        .line(
++            7,
++            &report(),
++            sent(300, 2, 4),
++            link(290, 6, 1),
++            start + Duration::from_millis(10_250),
++        )
++        .expect("first line");
++    assert_eq!(
++        first,
++        "viewer video: client=7 reason=interval ms=100 gatewayMs=10250 \
++         queued=300 refused=2 reliable=4 wire=290 lostPackets=6 congestionEvents=1 rttMs=40 cwnd=12000 \
++         datagrams=101 datagramBytes=102 units=103 incomplete=104 duplicates=105 \
++         beforeKeyframe=106 late=107 lost=108 backlog=109 decodeErrors=110 \
++         submitted=111 decoded=112 committed=113 superseded=114 rejected=115 overlayClears=116 \
++         maxCommitGapMs=117 commitGaps55=118 commitGaps105=119 \
++         maxArrivalGapMs=120 arrivalGaps55=121 arrivalGaps105=122 maxDecodeMs=123"
++    );
++
++    let hidden = ViewerVideoReport {
++        hidden: true,
++        ..report()
++    };
++    let second = log
++        .line(
++            7,
++            &hidden,
++            sent(450, 2, 5),
++            link(440, 9, 1),
++            start + Duration::from_millis(10_550),
++        )
++        .expect("second line");
++    assert!(second.starts_with(
++        "viewer video: client=7 reason=hidden ms=100 gatewayMs=300 \
++         queued=150 refused=0 reliable=1 wire=150 lostPackets=3 congestionEvents=0 rttMs=40 cwnd=12000 datagrams=101 "
++    ));
++}
++
++#[test]
++fn a_line_holds_numbers_only_whatever_the_viewer_sent() {
++    let mut log = VideoReportLog::new(true, Instant::now());
++    let extreme = ViewerVideoReport::from_counters(true, [u32::MAX; ViewerVideoReport::COUNTERS]);
++    let line = log
++        .line(
++            u64::MAX,
++            &extreme,
++            sent(u64::MAX, u64::MAX, u64::MAX),
++            link(u64::MAX, u64::MAX, u64::MAX),
++            Instant::now(),
++        )
++        .expect("line");
++    let fields = line.strip_prefix("viewer video: ").expect("prefix");
++    for field in fields.split(' ') {
++        let (key, value) = field.split_once('=').expect("key=value");
++        assert!(key.chars().all(|c| c.is_ascii_alphanumeric()), "{key}");
++        if key == "reason" {
++            assert_eq!(value, "hidden");
++        } else {
++            assert!(value.chars().all(|c| c.is_ascii_digit()), "{field}");
++        }
++    }
++    assert!(line.len() < 1200);
++}
++
++#[test]
++fn counts_that_went_backwards_read_as_zero() {
++    let now = Instant::now();
++    let mut log = VideoReportLog::new(true, now);
++    log.line(1, &report(), sent(10, 1, 1), link(10, 1, 1), now);
++    let line = log
++        .line(1, &report(), sent(4, 0, 0), link(3, 0, 0), now)
++        .expect("line");
++    assert!(
++        line.contains(" queued=0 refused=0 reliable=0 wire=0 lostPackets=0 congestionEvents=0 ")
++    );
++}
++
++#[test]
++fn more_reports_than_a_viewer_sends_are_not_logged() {
++    let start = Instant::now();
++    let mut log = VideoReportLog::new(true, start);
++    for n in 0..MAX_LINES_PER_MINUTE {
++        let at = start + Duration::from_secs(u64::from(n));
++        assert!(log
++            .line(1, &report(), sent(0, 0, 0), link(0, 0, 0), at)
++            .is_some());
++    }
++    for seconds in [12, 30, 59] {
++        let at = start + Duration::from_secs(seconds);
++        assert!(log
++            .line(1, &report(), sent(0, 0, 0), link(0, 0, 0), at)
++            .is_none());
++    }
++    // The next minute starts a new allowance; what was refused is not owed.
++    let later = start + Duration::from_secs(60);
++    let line = log
++        .line(1, &report(), sent(500, 0, 0), link(500, 0, 0), later)
++        .expect("line after the window");
++    // Its gateway counts run from the last line that was written.
++    assert!(line.contains(" gatewayMs=49000 queued=500 "), "{line}");
++}
++
++#[test]
++fn the_send_totals_survive_the_bitrate_window() {
++    let stats = DatagramStats::new();
++    stats.record_success();
++    stats.record_success();
++    stats.record_failure();
++    stats.record_reliable_video();
++    assert_eq!(stats.take_counts(), (2, 1));
++    stats.record_success();
++    assert_eq!(stats.take_counts(), (1, 0));
++    assert_eq!(stats.video_totals(), sent(3, 1, 1));
++}
+diff --git a/code/shared/bpane-protocol/src/frame/control.rs b/code/shared/bpane-protocol/src/frame/control.rs
+index 0619cbe..400c7e6 100644
+--- a/code/shared/bpane-protocol/src/frame/control.rs
++++ b/code/shared/bpane-protocol/src/frame/control.rs
+@@ -2,7 +2,7 @@ use alloc::vec::Vec;
+ 
+ use crate::{
+     channel::ChannelId,
+-    types::{ClientAccessFlags, ControlMessage, SessionFlags},
++    types::{ClientAccessFlags, ControlMessage, SessionFlags, ViewerVideoReport},
+ };
+ 
+ use super::{
+@@ -21,6 +21,7 @@ const BITRATE_HINT: u8 = 0x07;
+ const RESOLUTION_LOCKED: u8 = 0x08;
+ const CLIENT_ACCESS_STATE: u8 = 0x09;
+ const VIEWER_VISIBILITY: u8 = 0x0D;
++const VIEWER_VIDEO_REPORT: u8 = 0x0E;
+ 
+ impl ControlMessage {
+     /// Encode a control message payload.
+@@ -78,6 +79,13 @@ impl ControlMessage {
+                 w.write_u8(VIEWER_VISIBILITY);
+                 w.write_u8(u8::from(*hidden));
+             }
++            Self::ViewerVideoReport(report) => {
++                w.write_u8(VIEWER_VIDEO_REPORT);
++                w.write_u8(u8::from(report.hidden));
++                for counter in report.counters() {
++                    w.write_u32(counter);
++                }
++            }
+         }
+         w.finish()
+     }
+@@ -133,6 +141,25 @@ impl ControlMessage {
+                     value: u64::from(value),
+                 }),
+             },
++            VIEWER_VIDEO_REPORT => {
++                let hidden = match r.read_u8()? {
++                    0 => false,
++                    1 => true,
++                    value => {
++                        return Err(FrameError::InvalidFieldValue {
++                            field: "viewer video report reason",
++                            value: u64::from(value),
++                        })
++                    }
++                };
++                let mut counters = [0u32; ViewerVideoReport::COUNTERS];
++                for counter in &mut counters {
++                    *counter = r.read_u32()?;
++                }
++                Ok(Self::ViewerVideoReport(ViewerVideoReport::from_counters(
++                    hidden, counters,
++                )))
++            }
+             _ => Err(FrameError::UnknownMessageType {
+                 channel: ChannelId::Control.as_u8(),
+                 tag,
+diff --git a/code/shared/bpane-protocol/src/frame/tests/control.rs b/code/shared/bpane-protocol/src/frame/tests/control.rs
+index bef38a4..e774aaf 100644
+--- a/code/shared/bpane-protocol/src/frame/tests/control.rs
++++ b/code/shared/bpane-protocol/src/frame/tests/control.rs
+@@ -1,4 +1,4 @@
+-use crate::{ChannelId, ControlMessage, SessionFlags};
++use crate::{ChannelId, ControlMessage, SessionFlags, ViewerVideoReport};
+ 
+ use super::super::{FrameError, Message};
+ 
+@@ -161,3 +161,70 @@ fn viewer_visibility_rejects_other_values_and_lengths() {
+         Err(FrameError::TrailingData(1))
+     ));
+ }
++
++fn sample_video_report() -> ViewerVideoReport {
++    let mut counters = [0u32; ViewerVideoReport::COUNTERS];
++    for (index, counter) in counters.iter_mut().enumerate() {
++        *counter = 1000 + index as u32;
++    }
++    ViewerVideoReport::from_counters(true, counters)
++}
++
++#[test]
++fn viewer_video_report_round_trip() {
++    for report in [ViewerVideoReport::default(), sample_video_report()] {
++        let msg = ControlMessage::ViewerVideoReport(report);
++        let encoded = msg.encode();
++        assert_eq!(encoded.len(), 2 + 4 * ViewerVideoReport::COUNTERS);
++        assert_eq!(encoded[..2], [0x0E, u8::from(report.hidden)]);
++        assert_eq!(msg, ControlMessage::decode(&encoded).unwrap());
++        assert_eq!(
++            Message::from_frame(&msg.to_frame()).unwrap(),
++            Message::Control(msg)
++        );
++    }
++}
++
++#[test]
++fn viewer_video_report_keeps_field_order_and_saturated_counts() {
++    let report = sample_video_report();
++    assert_eq!(report.interval_ms, 1000);
++    assert_eq!(report.datagrams, 1001);
++    assert_eq!(report.lost, 1008);
++    assert_eq!(report.committed, 1013);
++    assert_eq!(report.max_decode_ms, 1023);
++    assert_eq!(report.counters()[23], 1023);
++
++    let mut encoded = ControlMessage::ViewerVideoReport(report).encode();
++    encoded[2..6].copy_from_slice(&u32::MAX.to_le_bytes());
++    let ControlMessage::ViewerVideoReport(decoded) = ControlMessage::decode(&encoded).unwrap()
++    else {
++        panic!("not a video report");
++    };
++    assert_eq!(decoded.interval_ms, u32::MAX);
++}
++
++#[test]
++fn viewer_video_report_rejects_other_reasons_and_lengths() {
++    let encoded = ControlMessage::ViewerVideoReport(sample_video_report()).encode();
++    let mut other_reason = encoded.clone();
++    other_reason[1] = 2;
++    assert!(matches!(
++        ControlMessage::decode(&other_reason),
++        Err(FrameError::InvalidFieldValue { .. })
++    ));
++    assert!(matches!(
++        ControlMessage::decode(&encoded[..encoded.len() - 1]),
++        Err(FrameError::BufferTooShort { .. })
++    ));
++    assert!(matches!(
++        ControlMessage::decode(&[0x0E]),
++        Err(FrameError::BufferTooShort { .. })
++    ));
++    let mut longer = encoded;
++    longer.push(0);
++    assert!(matches!(
++        ControlMessage::decode(&longer),
++        Err(FrameError::TrailingData(1))
++    ));
++}
+diff --git a/code/shared/bpane-protocol/src/types.rs b/code/shared/bpane-protocol/src/types.rs
+index 0a72a5c..060919f 100644
+--- a/code/shared/bpane-protocol/src/types.rs
++++ b/code/shared/bpane-protocol/src/types.rs
+@@ -357,6 +357,126 @@ pub enum ControlMessage {
+     /// A hidden page draws nothing, so its picture can pause; its sound and
+     /// input stay. Tag 0x0D: 0x0A to 0x0C belong to protocol negotiation.
+     ViewerVisibility { hidden: bool },
++    /// C->S: what the viewer did with encoded video since its last report.
++    /// Counts and milliseconds only, for the gateway's diagnostic log; the
++    /// gateway never forwards it. Tag 0x0E.
++    ViewerVideoReport(ViewerVideoReport),
++}
++
++/// A viewer's video counters over one reporting interval (tag 0x0E). On the
++/// wire: `hidden` as one byte (0 or 1), then every other field in declaration
++/// order as a little-endian `u32`; a count that does not fit is sent as
++/// `u32::MAX`. The viewer measures all of it; nothing here is trusted.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct ViewerVideoReport {
++    /// Sent because the page was hidden, not because the interval ended.
++    pub hidden: bool,
++    /// Length of the interval the counts cover.
++    pub interval_ms: u32,
++    /// Video datagrams received, and their bytes.
++    pub datagrams: u32,
++    pub datagram_bytes: u32,
++    /// NAL units delivered whole (by datagram or on the stream), abandoned
++    /// with fragments missing, and received a second time.
++    pub units: u32,
++    pub incomplete: u32,
++    pub duplicates: u32,
++    /// Pictures dropped before decoding: with no keyframe to continue, older
++    /// than what was decoded, behind one that never arrived, or with a
++    /// decoder retired for its backlog. Then decoder errors.
++    pub before_keyframe: u32,
++    pub late: u32,
++    pub lost: u32,
++    pub backlog: u32,
++    pub decode_errors: u32,
++    /// Pictures given to the decoder, and pictures it returned.
++    pub submitted: u32,
++    pub decoded: u32,
++    /// Decoded pictures drawn, replaced by a newer one before a display
++    /// refresh, and discarded because their region was gone.
++    pub committed: u32,
++    pub superseded: u32,
++    pub rejected: u32,
++    /// Times the video overlay was withdrawn.
++    pub overlay_clears: u32,
++    /// Longest time between two drawn pictures, and how many such times were
++    /// over 55 and over 105 ms (the second are among the first). A time over
++    /// one second is a pause and neither counted nor a maximum.
++    pub max_commit_gap_ms: u32,
++    pub commit_gaps_55: u32,
++    pub commit_gaps_105: u32,
++    /// The same for the arrival of two NAL units.
++    pub max_arrival_gap_ms: u32,
++    pub arrival_gaps_55: u32,
++    pub arrival_gaps_105: u32,
++    /// Longest time the decoder took to return a picture.
++    pub max_decode_ms: u32,
++}
++
++impl ViewerVideoReport {
++    /// Number of `u32` fields after the `hidden` byte.
++    pub const COUNTERS: usize = 24;
++
++    /// The `u32` fields in wire order.
++    pub fn counters(&self) -> [u32; Self::COUNTERS] {
++        [
++            self.interval_ms,
++            self.datagrams,
++            self.datagram_bytes,
++            self.units,
++            self.incomplete,
++            self.duplicates,
++            self.before_keyframe,
++            self.late,
++            self.lost,
++            self.backlog,
++            self.decode_errors,
++            self.submitted,
++            self.decoded,
++            self.committed,
++            self.superseded,
++            self.rejected,
++            self.overlay_clears,
++            self.max_commit_gap_ms,
++            self.commit_gaps_55,
++            self.commit_gaps_105,
++            self.max_arrival_gap_ms,
++            self.arrival_gaps_55,
++            self.arrival_gaps_105,
++            self.max_decode_ms,
++        ]
++    }
++
++    /// A report from `hidden` and the `u32` fields in wire order.
++    pub fn from_counters(hidden: bool, c: [u32; Self::COUNTERS]) -> Self {
++        Self {
++            hidden,
++            interval_ms: c[0],
++            datagrams: c[1],
++            datagram_bytes: c[2],
++            units: c[3],
++            incomplete: c[4],
++            duplicates: c[5],
++            before_keyframe: c[6],
++            late: c[7],
++            lost: c[8],
++            backlog: c[9],
++            decode_errors: c[10],
++            submitted: c[11],
++            decoded: c[12],
++            committed: c[13],
++            superseded: c[14],
++            rejected: c[15],
++            overlay_clears: c[16],
++            max_commit_gap_ms: c[17],
++            commit_gaps_55: c[18],
++            commit_gaps_105: c[19],
++            max_arrival_gap_ms: c[20],
++            arrival_gaps_55: c[21],
++            arrival_gaps_105: c[22],
++            max_decode_ms: c[23],
++        }
++    }
+ }
+ 
+ // ── Input Channel Messages ──────────────────────────────────────────
+diff --git a/code/web/bpane-client/js/__tests__/session-video-decoder-runtime.test.ts b/code/web/bpane-client/js/__tests__/session-video-decoder-runtime.test.ts
+index 7eb611a..e716d2e 100644
+--- a/code/web/bpane-client/js/__tests__/session-video-decoder-runtime.test.ts
++++ b/code/web/bpane-client/js/__tests__/session-video-decoder-runtime.test.ts
+@@ -135,6 +135,50 @@ describe('SessionVideoDecoderRuntime', () => {
+     ]));
+   });
+ 
++  it('measures the time from a chunk to its picture and hands out the longest once', () => {
++    // A decoder that returns its pictures when told to, not inside decode().
++    class DeferredDecoder extends MockVideoDecoder {
++      decode(chunk: EncodedVideoChunk): void {
++        this.decodedChunks.push(chunk as unknown as MockEncodedVideoChunk);
++      }
++      output(timestamp: number): void {
++        this.outputCallback({ close: vi.fn(), timestamp } as unknown as VideoFrame);
++      }
++    }
++    let nowMs = 100;
++    const onDecodedFrame = vi.fn();
++    const runtime = new SessionVideoDecoderRuntime({
++      onDecodedFrame,
++      incrementFrameCount: vi.fn(),
++      incrementDroppedFrame: vi.fn(),
++      onDecoderError: vi.fn(),
++      videoDecoderCtor: DeferredDecoder as unknown as typeof VideoDecoder,
++      encodedVideoChunkCtor: MockEncodedVideoChunk as unknown as typeof EncodedVideoChunk,
++      now: () => nowMs,
++    });
++    const idr = new Uint8Array([0x00, 0x00, 0x01, 0x65, 0x88]);
++    const delta = new Uint8Array([0x00, 0x00, 0x01, 0x41, 0x9a]);
++    runtime.decodeNal(idr, null);
++    nowMs = 110;
++    runtime.decodeNal(delta, null);
++    const decoder = MockVideoDecoder.instances[0] as DeferredDecoder;
++    nowMs = 118;
++    decoder.output(1); // 18 ms after its chunk.
++    nowMs = 135;
++    decoder.output(2); // 25 ms after its chunk.
++    expect(onDecodedFrame).toHaveBeenCalledTimes(2);
++    expect(runtime.takeMaxDecodeMs()).toBe(25);
++    expect(runtime.takeMaxDecodeMs()).toBe(0);
++
++    // A picture of a retired decoder is not measured against a later chunk.
++    runtime.decodeNal(delta, null);
++    runtime.destroy();
++    nowMs = 900;
++    decoder.output(3);
++    expect(onDecodedFrame).toHaveBeenCalledTimes(2);
++    expect(runtime.takeMaxDecodeMs()).toBe(0);
++  });
++
+   it('ignores non-VCL NALs and does not create a decoder for SEI alone', () => {
+     const runtime = new SessionVideoDecoderRuntime({
+       onDecodedFrame: vi.fn(),
+diff --git a/code/web/bpane-client/js/__tests__/session-video-display-runtime.test.ts b/code/web/bpane-client/js/__tests__/session-video-display-runtime.test.ts
+index f58de65..8f3a65c 100644
+--- a/code/web/bpane-client/js/__tests__/session-video-display-runtime.test.ts
++++ b/code/web/bpane-client/js/__tests__/session-video-display-runtime.test.ts
+@@ -82,6 +82,33 @@ describe('SessionVideoDisplayRuntime', () => {
+       expect(test.runtime.getPresentationStats().textureCommits).toBe(2);
+     });
+ 
++    it('counts the long times between two commits and hands out the longest once', () => {
++      let nowMs = 1000;
++      let callback: FrameRequestCallback | null = null;
++      const runtime = new SessionVideoDisplayRuntime({
++        canvas: { width: 320, height: 180 } as HTMLCanvasElement,
++        ctx: backend === 'canvas2d' ? { drawImage: vi.fn() } as unknown as CanvasRenderingContext2D : null,
++        glRenderer: backend === 'webgl2' ? { uploadVideoFrame: vi.fn(), drawCachedVideo: vi.fn(), drawCachedVideoCropped: vi.fn() } : null,
++        getGridConfig: () => ({ tileSize: 64, cols: 5, rows: 3, screenW: 320, screenH: 180 }),
++        getVideoRegion: () => ({ x: 10, y: 20, w: 30, h: 40 }),
++        createCanvas: () => ({ width: 0, height: 0, getContext: () => ({ drawImage: vi.fn() }) }) as unknown as HTMLCanvasElement,
++        requestAnimationFrameFn: (next) => { callback = next; return 1; },
++        now: () => nowMs,
++      });
++      runtime.start();
++      // Commits 33, 67, 117 and 2000 ms apart; the last is a pause.
++      for (const at of [1000, 1033, 1100, 1217, 3217]) {
++        nowMs = at;
++        runtime.handleDecodedFrame({ close: vi.fn(), displayWidth: 30, displayHeight: 40 } as unknown as VideoFrame, createTileInfo());
++        flushAnimationFrame(callback);
++      }
++      expect(runtime.getPresentationStats()).toMatchObject({
++        textureCommits: 5, commitGaps55: 2, commitGaps105: 1, maxCommitGapMs: 2000,
++      });
++      expect(runtime.takeMaxCommitGapMs()).toBe(117);
++      expect(runtime.takeMaxCommitGapMs()).toBe(0);
++    });
++
+     it('rejects a pre-resize frame even when its crop rectangle is unchanged', () => {
+       const test = setup();
+       const frame = test.frame();
+diff --git a/code/web/bpane-client/js/__tests__/session.test.ts b/code/web/bpane-client/js/__tests__/session.test.ts
+index 99ed400..f01da06 100644
+--- a/code/web/bpane-client/js/__tests__/session.test.ts
++++ b/code/web/bpane-client/js/__tests__/session.test.ts
+@@ -18,7 +18,9 @@ import {
+   INPUT_MOUSE_MOVE,
+   INPUT_KEY_EVENT_EX,
+   CTRL_VIEWER_VISIBILITY,
++  CTRL_VIEWER_VIDEO_REPORT,
+ } from '../protocol.js';
++import { VIDEO_REPORT_FIELDS, VIDEO_REPORT_INTERVAL_MS } from '../video-report.js';
+ import { AudioController } from '../audio-controller.js';
+ import { CameraController } from '../camera-controller.js';
+ import { installCanvasGetContextMock } from './canvas-test-helpers.js';
+@@ -1459,6 +1461,139 @@ describe('BpaneSession', () => {
+       expect(MockVideoDecoder.instances.length).toBeGreaterThan(0);
+     });
+ 
++    describe('video report', () => {
++      let visibility: DocumentVisibilityState = 'visible';
++
++      beforeEach(() => {
++        visibility = 'visible';
++        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
++        vi.useFakeTimers();
++      });
++
++      afterEach(() => {
++        vi.useRealTimers();
++        delete (document as { visibilityState?: unknown }).visibilityState;
++      });
++
++      /** Tags of the control frames written so far, without pings and resize requests. */
++      function controlTags(): number[] {
++        return mockTransport._bidiStream.writable.chunks
++          .filter((chunk) => chunk[0] === CH_CONTROL && chunk[5] !== 0x04 && chunk[5] !== CTRL_RESOLUTION_REQUEST)
++          .map((chunk) => chunk[5]);
++      }
++
++      function reports(): { hidden: boolean; fields: Record<string, number> }[] {
++        return mockTransport._bidiStream.writable.chunks
++          .filter((chunk) => chunk[0] === CH_CONTROL && chunk[5] === CTRL_VIEWER_VIDEO_REPORT)
++          .map((chunk) => {
++            const payload = chunk.subarray(5);
++            expect(payload).toHaveLength(2 + 4 * VIDEO_REPORT_FIELDS.length);
++            const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
++            const fields: Record<string, number> = {};
++            VIDEO_REPORT_FIELDS.forEach((key, index) => { fields[key] = view.getUint32(2 + 4 * index, true); });
++            return { hidden: payload[1] === 1, fields };
++          });
++      }
++
++      async function sendKeyframe(firstNalId: number): Promise<void> {
++        const nals = [[0x67, 0x42, 0x00, 0x1f], [0x68, 0xce, 0x38, 0x80], [0x65, 0x88, 0x84]];
++        nals.forEach((body, index) => {
++          mockTransport._datagramReadable.pushValue(buildDatagram({
++            nalId: firstNalId + index, fragSeq: 0, fragTotal: 1, isKeyframe: true,
++            data: new Uint8Array([0x00, 0x00, 0x01, ...body]),
++          }));
++        });
++        await vi.advanceTimersByTimeAsync(20);
++      }
++
++      async function connect(overrides: Record<string, any> = {}): Promise<void> {
++        await createSession(overrides);
++        mockTransport._incomingBidi.pushValue(mockTransport._bidiStream);
++        await vi.advanceTimersByTimeAsync(10);
++      }
++
++      it('reports the video of an interval on the control channel, and nothing without video', async () => {
++        await connect();
++        await vi.advanceTimersByTimeAsync(VIDEO_REPORT_INTERVAL_MS);
++        expect(reports()).toEqual([]);
++
++        await sendKeyframe(1);
++        await vi.advanceTimersByTimeAsync(VIDEO_REPORT_INTERVAL_MS);
++        expect(reports()).toHaveLength(1);
++        const [{ hidden, fields }] = reports();
++        expect(hidden).toBe(false);
++        expect(fields).toMatchObject({ datagrams: 3, units: 3, submitted: 1, decoded: 1, lost: 0, incomplete: 0 });
++        expect(fields.datagramBytes).toBeGreaterThan(3 * 21);
++        expect(fields.intervalMs).toBeGreaterThan(VIDEO_REPORT_INTERVAL_MS - 100);
++        expect(fields.intervalMs).toBeLessThan(VIDEO_REPORT_INTERVAL_MS + 100);
++
++        await vi.advanceTimersByTimeAsync(VIDEO_REPORT_INTERVAL_MS);
++        expect(reports()).toHaveLength(1);
++      });
++
++      it('reports once more when the page is hidden, before it says so', async () => {
++        await connect();
++        await sendKeyframe(1);
++        visibility = 'hidden';
++        document.dispatchEvent(new Event('visibilitychange'));
++        await vi.advanceTimersByTimeAsync(1);
++        expect(controlTags()).toEqual([CTRL_VIEWER_VIDEO_REPORT, CTRL_VIEWER_VISIBILITY]);
++        expect(reports()[0]).toMatchObject({ hidden: true, fields: { datagrams: 3 } });
++      });
++
++      it('still reports with announceVisibility off, and stops when the session ends', async () => {
++        const { BpaneSession } = await import('../bpane.js');
++        const session = await BpaneSession.connect({
++          container: createContainer(), gatewayUrl: 'https://localhost:4433', token: 'test-token',
++          hiDpi: false, announceVisibility: false,
++        });
++        mockTransport._incomingBidi.pushValue(mockTransport._bidiStream);
++        await vi.advanceTimersByTimeAsync(10);
++        await sendKeyframe(1);
++        visibility = 'hidden';
++        document.dispatchEvent(new Event('visibilitychange'));
++        await vi.advanceTimersByTimeAsync(1);
++        expect(controlTags()).toEqual([CTRL_VIEWER_VIDEO_REPORT]);
++
++        visibility = 'visible';
++        await sendKeyframe(10);
++        session.disconnect();
++        const written = mockTransport._bidiStream.writable.chunks.length;
++        visibility = 'hidden';
++        document.dispatchEvent(new Event('visibilitychange'));
++        await vi.advanceTimersByTimeAsync(3 * VIDEO_REPORT_INTERVAL_MS);
++        expect(mockTransport._bidiStream.writable.chunks).toHaveLength(written);
++      });
++
++      it('sends nothing with reportVideoStats off', async () => {
++        await connect({ reportVideoStats: false });
++        await sendKeyframe(1);
++        await vi.advanceTimersByTimeAsync(VIDEO_REPORT_INTERVAL_MS);
++        visibility = 'hidden';
++        document.dispatchEvent(new Event('visibilitychange'));
++        await vi.advanceTimersByTimeAsync(1);
++        expect(controlTags()).toEqual([CTRL_VIEWER_VISIBILITY]);
++      });
++
++      it('never makes the report its first frame', async () => {
++        const { BpaneSession } = await import('../bpane.js');
++        const session = await BpaneSession.connect({
++          container: createContainer(), gatewayUrl: 'https://localhost:4433', token: 'test-token',
++        });
++        // A locked resolution sends no resize request, and the first ping is seconds away.
++        vi.spyOn((session as any).surfaceRuntime, 'isResolutionLocked').mockReturnValue(true);
++        mockTransport._incomingBidi.pushValue(mockTransport._bidiStream);
++        await vi.advanceTimersByTimeAsync(10);
++        await sendKeyframe(1);
++        expect(mockTransport._bidiStream.writable.chunks).toEqual([]);
++        visibility = 'hidden';
++        document.dispatchEvent(new Event('visibilitychange'));
++        await vi.advanceTimersByTimeAsync(1);
++        expect(mockTransport._bidiStream.writable.chunks.map((chunk) => chunk[5]))
++          .toEqual([0x04, CTRL_VIEWER_VIDEO_REPORT, CTRL_VIEWER_VISIBILITY]);
++      });
++    });
++
+     it('filters SEI NALs (type 6)', async () => {
+       await createSession();
+ 
+diff --git a/code/web/bpane-client/js/__tests__/video-report.test.ts b/code/web/bpane-client/js/__tests__/video-report.test.ts
+new file mode 100644
+index 0000000..c03d9ee
+--- /dev/null
++++ b/code/web/bpane-client/js/__tests__/video-report.test.ts
+@@ -0,0 +1,172 @@
++import { describe, expect, it, vi } from 'vitest';
++import { CTRL_VIEWER_VIDEO_REPORT } from '../protocol.js';
++import {
++  GapMeter, VIDEO_REPORT_FIELDS, VIDEO_REPORT_INTERVAL_MS, VideoReportRuntime, encodeVideoReport,
++  type VideoReportFields, type VideoReportMaxima, type VideoReportTotals,
++} from '../video-report.js';
++
++function zeroTotals(): VideoReportTotals {
++  return {
++    datagrams: 0, datagramBytes: 0, units: 0, incomplete: 0, duplicates: 0,
++    beforeKeyframe: 0, late: 0, lost: 0, backlog: 0, decodeErrors: 0,
++    submitted: 0, decoded: 0, committed: 0, superseded: 0, rejected: 0, overlayClears: 0,
++    commitGaps55: 0, commitGaps105: 0, arrivalGaps55: 0, arrivalGaps105: 0,
++  };
++}
++
++/** The fields of an encoded report, by name. */
++function decode(payload: Uint8Array): { hidden: boolean } & Record<string, number> {
++  expect(payload[0]).toBe(CTRL_VIEWER_VIDEO_REPORT);
++  expect(payload).toHaveLength(2 + 4 * VIDEO_REPORT_FIELDS.length);
++  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
++  const fields: Record<string, number> = {};
++  VIDEO_REPORT_FIELDS.forEach((key, index) => { fields[key] = view.getUint32(2 + 4 * index, true); });
++  return { hidden: payload[1] === 1, ...fields } as { hidden: boolean } & Record<string, number>;
++}
++
++describe('GapMeter', () => {
++  it('counts gaps over 55 and over 105 ms and keeps the longest until taken', () => {
++    const meter = new GapMeter();
++    for (const at of [1000, 1033, 1088, 1144, 1250, 1283]) meter.note(at);
++    // Gaps: 33, 55, 56, 106, 33.
++    expect([meter.over55, meter.over105]).toEqual([2, 1]);
++    expect(meter.takeMaxMs()).toBe(106);
++    expect(meter.takeMaxMs()).toBe(0);
++    meter.note(1343);
++    expect([meter.over55, meter.over105]).toEqual([3, 1]);
++    expect(meter.takeMaxMs()).toBe(60);
++  });
++
++  it('takes more than a second as a pause, and the first event as no gap', () => {
++    const meter = new GapMeter();
++    meter.note(5000);
++    meter.note(6001);
++    meter.note(7001);
++    expect([meter.over55, meter.over105, meter.takeMaxMs()]).toEqual([1, 1, 1000]);
++  });
++});
++
++describe('encodeVideoReport', () => {
++  it('writes the fields in the order the gateway reads them', () => {
++    // The order of ViewerVideoReport::counters in bpane-protocol; its tests
++    // use the same numbering (1000 + index) for interval_ms, datagrams, lost,
++    // committed and max_decode_ms.
++    expect(VIDEO_REPORT_FIELDS).toEqual([
++      'intervalMs', 'datagrams', 'datagramBytes', 'units', 'incomplete', 'duplicates',
++      'beforeKeyframe', 'late', 'lost', 'backlog', 'decodeErrors',
++      'submitted', 'decoded', 'committed', 'superseded', 'rejected', 'overlayClears',
++      'maxCommitGapMs', 'commitGaps55', 'commitGaps105',
++      'maxArrivalGapMs', 'arrivalGaps55', 'arrivalGaps105', 'maxDecodeMs',
++    ]);
++    const fields = {} as Record<string, number>;
++    VIDEO_REPORT_FIELDS.forEach((key, index) => { fields[key] = 1000 + index; });
++    const payload = encodeVideoReport(true, fields as VideoReportFields);
++    expect(Array.from(payload.subarray(0, 10))).toEqual([0x0E, 1, 0xE8, 0x03, 0, 0, 0xE9, 0x03, 0, 0]);
++    expect(decode(payload)).toMatchObject({ hidden: true, intervalMs: 1000, lost: 1008, committed: 1013, maxDecodeMs: 1023 });
++    expect(encodeVideoReport(false, fields as VideoReportFields)[1]).toBe(0);
++  });
++
++  it('rounds, and saturates what a u32 cannot hold', () => {
++    const fields = { ...zeroTotals(), intervalMs: 10_000.6, maxCommitGapMs: 66.4, maxArrivalGapMs: -3,
++      maxDecodeMs: Number.NaN, datagramBytes: 2 ** 40, datagrams: Number.POSITIVE_INFINITY };
++    expect(decode(encodeVideoReport(false, fields))).toMatchObject({
++      intervalMs: 10_001, maxCommitGapMs: 66, maxArrivalGapMs: 0, maxDecodeMs: 0,
++      datagramBytes: 0xFFFF_FFFF, datagrams: 0xFFFF_FFFF,
++    });
++  });
++});
++
++describe('VideoReportRuntime', () => {
++  function setup() {
++    const totals = zeroTotals();
++    let maxima: VideoReportMaxima = { maxCommitGapMs: 0, maxArrivalGapMs: 0, maxDecodeMs: 0 };
++    let nowMs = 1000;
++    let tick: (() => void) | null = null;
++    const sent: Uint8Array[] = [];
++    const clearIntervalFn = vi.fn();
++    const takeMaxima = vi.fn(() => { const taken = maxima; maxima = { maxCommitGapMs: 0, maxArrivalGapMs: 0, maxDecodeMs: 0 }; return taken; });
++    const runtime = new VideoReportRuntime({
++      readTotals: () => ({ ...totals }),
++      takeMaxima,
++      send: (payload) => { sent.push(payload); },
++      now: () => nowMs,
++      setIntervalFn: (handler, ms) => { expect(ms).toBe(VIDEO_REPORT_INTERVAL_MS); tick = handler; return 7; },
++      clearIntervalFn,
++    });
++    return {
++      runtime, totals, sent, clearIntervalFn, takeMaxima,
++      setMaxima: (next: VideoReportMaxima) => { maxima = next; },
++      advance: (ms: number) => { nowMs += ms; },
++      tick: () => { if (!tick) throw new Error('no interval'); tick(); },
++    };
++  }
++
++  it('sends nothing for an interval in which no counter moved', () => {
++    const test = setup();
++    test.runtime.start();
++    test.advance(10_000);
++    test.tick();
++    test.runtime.report(true);
++    expect(test.sent).toEqual([]);
++  });
++
++  it('reports the increase of every counter and the longest times of the interval', () => {
++    const test = setup();
++    test.totals.datagrams = 40; // Before the start: not this runtime's to report.
++    test.runtime.start();
++    Object.assign(test.totals, { datagrams: 340, datagramBytes: 900_000, units: 301, submitted: 299, decoded: 299,
++      committed: 297, superseded: 2, commitGaps55: 3, arrivalGaps55: 1 });
++    test.setMaxima({ maxCommitGapMs: 66.7, maxArrivalGapMs: 58.2, maxDecodeMs: 12 });
++    test.advance(10_004);
++    test.tick();
++    expect(test.sent).toHaveLength(1);
++    expect(decode(test.sent[0])).toEqual({
++      hidden: false, intervalMs: 10_004, datagrams: 300, datagramBytes: 900_000, units: 301, incomplete: 0,
++      duplicates: 0, beforeKeyframe: 0, late: 0, lost: 0, backlog: 0, decodeErrors: 0, submitted: 299,
++      decoded: 299, committed: 297, superseded: 2, rejected: 0, overlayClears: 0, maxCommitGapMs: 67,
++      commitGaps55: 3, commitGaps105: 0, maxArrivalGapMs: 58, arrivalGaps55: 1, arrivalGaps105: 0, maxDecodeMs: 12,
++    });
++
++    // The next report starts where this one ended.
++    test.totals.lost = 4;
++    test.advance(2500);
++    test.runtime.report(true);
++    expect(decode(test.sent[1])).toMatchObject({ hidden: true, intervalMs: 2500, datagrams: 0, lost: 4, maxCommitGapMs: 0 });
++  });
++
++  it('does not let idle time before a video into its first report', () => {
++    const test = setup();
++    test.runtime.start();
++    test.setMaxima({ maxCommitGapMs: 900, maxArrivalGapMs: 900, maxDecodeMs: 0 });
++    for (let n = 0; n < 6; n++) { test.advance(10_000); test.tick(); }
++    test.totals.datagrams = 5;
++    test.advance(10_000);
++    test.tick();
++    expect(decode(test.sent[0])).toMatchObject({ intervalMs: 10_000, datagrams: 5, maxCommitGapMs: 0, maxArrivalGapMs: 0 });
++    expect(test.sent).toHaveLength(1);
++  });
++
++  it('reads a counter that restarted as zero', () => {
++    const test = setup();
++    test.totals.units = 50;
++    test.runtime.start();
++    test.totals.units = 3;
++    test.totals.datagrams = 1;
++    test.advance(10_000);
++    test.tick();
++    expect(decode(test.sent[0])).toMatchObject({ units: 0, datagrams: 1 });
++  });
++
++  it('stops its timer and reports nothing afterwards', () => {
++    const test = setup();
++    test.runtime.report(false); // Not started.
++    test.runtime.start();
++    test.runtime.start();
++    test.runtime.stop();
++    test.runtime.stop();
++    expect(test.clearIntervalFn).toHaveBeenCalledExactlyOnceWith(7);
++    test.totals.datagrams = 9;
++    test.runtime.report(true);
++    expect(test.sent).toEqual([]);
++  });
++});
+diff --git a/code/web/bpane-client/js/bpane-types.ts b/code/web/bpane-client/js/bpane-types.ts
+index 34d8283..3682853 100644
+--- a/code/web/bpane-client/js/bpane-types.ts
++++ b/code/web/bpane-client/js/bpane-types.ts
+@@ -53,6 +53,11 @@ export interface BpaneOptions {
+    * page is hidden and a full refresh when it is shown; sound and input stay.
+    * Any other gateway only counts the viewer as not present. */
+   announceVisibility?: boolean;
++  /** Send the gateway this viewer's video counters every ten seconds while
++   * video arrives, and when the page is hidden. Defaults to true. Counts and
++   * milliseconds only; a gateway logs them with BPANE_VIDEO_STATS=1 and
++   * drops them otherwise. */
++  reportVideoStats?: boolean;
+   onConnect?: () => void;
+   onDisconnect?: (reason: string) => void;
+   onError?: (error: Error) => void;
+diff --git a/code/web/bpane-client/js/protocol.ts b/code/web/bpane-client/js/protocol.ts
+index 9b5bcc7..374dac7 100644
+--- a/code/web/bpane-client/js/protocol.ts
++++ b/code/web/bpane-client/js/protocol.ts
+@@ -27,6 +27,7 @@ export const CTRL_KEYBOARD_LAYOUT    = 0x06;
+ export const CTRL_BITRATE_HINT       = 0x07;
+ // 0x0A to 0x0C are protocol negotiation (protocol-negotiation-codec.ts).
+ export const CTRL_VIEWER_VISIBILITY  = 0x0D;
++export const CTRL_VIEWER_VIDEO_REPORT = 0x0E;
+ 
+ // Input message tags
+ export const INPUT_MOUSE_MOVE   = 0x01;
+diff --git a/code/web/bpane-client/js/render/video-presentation-stats.ts b/code/web/bpane-client/js/render/video-presentation-stats.ts
+index 4af6c31..131c6b5 100644
+--- a/code/web/bpane-client/js/render/video-presentation-stats.ts
++++ b/code/web/bpane-client/js/render/video-presentation-stats.ts
+@@ -7,4 +7,7 @@ export type VideoPresentationStats = {
+   overlayClears: number;
+   lastCommitAtMs: number;
+   maxCommitGapMs: number;
++  /** Times between two commits over 55 ms, and those of them over 105 ms; none over a second. */
++  commitGaps55: number;
++  commitGaps105: number;
+ };
+diff --git a/code/web/bpane-client/js/session-surface-runtime.ts b/code/web/bpane-client/js/session-surface-runtime.ts
+index a44c00e..8be710f 100644
+--- a/code/web/bpane-client/js/session-surface-runtime.ts
++++ b/code/web/bpane-client/js/session-surface-runtime.ts
+@@ -199,6 +199,10 @@ export class SessionSurfaceRuntime {
+     return this.videoDisplayRuntime.getPresentationStats();
+   }
+ 
++  takeMaxVideoCommitGapMs(): number {
++    return this.videoDisplayRuntime.takeMaxCommitGapMs();
++  }
++
+   getRenderDiagnostics(): WebGLRendererDiagnostics {
+     return { ...this.renderDiagnostics };
+   }
+diff --git a/code/web/bpane-client/js/session-video-decoder-runtime.ts b/code/web/bpane-client/js/session-video-decoder-runtime.ts
+index 33ea512..44fdaa4 100644
+--- a/code/web/bpane-client/js/session-video-decoder-runtime.ts
++++ b/code/web/bpane-client/js/session-video-decoder-runtime.ts
+@@ -64,6 +64,9 @@ export class SessionVideoDecoderRuntime {
+   private ppsNal: Uint8Array | null = null;
+   private seiNals: Uint8Array[] = [];
+   private readonly tileInfoByTimestamp = new Map<number, TileInfo | null>();
++  // When each chunk of the current decoder was submitted, for the time it took.
++  private readonly submittedAtByTimestamp = new Map<number, number>();
++  private maxDecodeMs = 0;
+   private readonly drops: VideoDropReasons = { beforeKeyframe: 0, late: 0, lost: 0, backlog: 0, decodeErrors: 0 };
+ 
+   constructor(input: SessionVideoDecoderRuntimeInput) {
+@@ -94,6 +97,13 @@ export class SessionVideoDecoderRuntime {
+     return { ...this.drops };
+   }
+ 
++  /** The longest time from a chunk's submission to its picture since the last call. */
++  takeMaxDecodeMs(): number {
++    const max = this.maxDecodeMs;
++    this.maxDecodeMs = 0;
++    return max;
++  }
++
+   private dropped(reason: Exclude<keyof VideoDropReasons, 'decodeErrors'>): void {
+     this.drops[reason] += 1;
+     this.incrementDroppedFrame();
+@@ -233,6 +243,7 @@ export class SessionVideoDecoderRuntime {
+     const timestamp = this.decoderTimestamp + 1;
+     this.incrementFrameCount();
+     this.tileInfoByTimestamp.set(timestamp, tileInfo);
++    this.submittedAtByTimestamp.set(timestamp, this.now());
+ 
+     try {
+       decoder.decode(new this.encodedVideoChunkCtor({
+@@ -271,6 +282,11 @@ export class SessionVideoDecoderRuntime {
+           : null;
+         if (timestamp !== null) {
+           this.tileInfoByTimestamp.delete(timestamp);
++          const submittedAt = this.submittedAtByTimestamp.get(timestamp);
++          if (submittedAt !== undefined) {
++            this.submittedAtByTimestamp.delete(timestamp);
++            this.maxDecodeMs = Math.max(this.maxDecodeMs, this.now() - submittedAt);
++          }
+         }
+         this.onDecodedFrame(frame, tileInfo);
+       },
+@@ -294,6 +310,7 @@ export class SessionVideoDecoderRuntime {
+ 
+   private closeDecoder(): void {
+     this.decoderGeneration++;
++    this.submittedAtByTimestamp.clear();
+     if (!this.videoDecoder) {
+       return;
+     }
+diff --git a/code/web/bpane-client/js/session-video-display-runtime.ts b/code/web/bpane-client/js/session-video-display-runtime.ts
+index 056f041..56e40e1 100644
+--- a/code/web/bpane-client/js/session-video-display-runtime.ts
++++ b/code/web/bpane-client/js/session-video-display-runtime.ts
+@@ -3,6 +3,7 @@ import type { TileGridConfig } from './tile-cache.js';
+ import type { WebGLTileRenderer } from './webgl-compositor.js';
+ import type { VideoPresentationStats } from './render/video-presentation-stats.js';
+ import { VideoFrameQueue } from './render/video-frame-queue.js';
++import { GapMeter } from './video-report.js';
+ 
+ interface VideoRegion {
+   x: number;
+@@ -46,10 +47,15 @@ export class SessionVideoDisplayRuntime {
+   private readonly presentation: VideoPresentationStats = {
+     decodedOutputs: 0, supersededFrames: 0, rejectedFrames: 0,
+     textureCommits: 0, overlayClears: 0, lastCommitAtMs: 0, maxCommitGapMs: 0,
++    commitGaps55: 0, commitGaps105: 0,
+   };
++  private readonly commitGaps = new GapMeter();
+ 
+   getPresentationStats(): VideoPresentationStats { return { ...this.presentation }; }
+ 
++  /** The longest time between two commits since the last call; a pause is none. */
++  takeMaxCommitGapMs(): number { return this.commitGaps.takeMaxMs(); }
++
+   constructor(input: SessionVideoDisplayRuntimeInput) {
+     this.canvas = input.canvas;
+     this.ctx = input.ctx;
+@@ -151,6 +157,9 @@ export class SessionVideoDisplayRuntime {
+       this.presentation.maxCommitGapMs = Math.max(this.presentation.maxCommitGapMs,
+         this.lastVideoFrameAtMs - this.presentation.lastCommitAtMs);
+     }
++    this.commitGaps.note(this.lastVideoFrameAtMs);
++    this.presentation.commitGaps55 = this.commitGaps.over55;
++    this.presentation.commitGaps105 = this.commitGaps.over105;
+     this.presentation.textureCommits++;
+     this.presentation.lastCommitAtMs = this.lastVideoFrameAtMs;
+   }
+diff --git a/code/web/bpane-client/js/session/bpane-session.ts b/code/web/bpane-client/js/session/bpane-session.ts
+index 838716f..7aff0e4 100644
+--- a/code/web/bpane-client/js/session/bpane-session.ts
++++ b/code/web/bpane-client/js/session/bpane-session.ts
+@@ -21,6 +21,7 @@ import { SessionStreamReaderRuntime } from '../session-stream-reader-runtime.js'
+ import { SessionSurfaceRuntime } from '../session-surface-runtime.js';
+ import { SessionTransportRuntime } from '../session-transport-runtime.js';
+ import { SessionVideoDecoderRuntime } from '../session-video-decoder-runtime.js';
++import { GapMeter, VideoReportRuntime, type VideoReportMaxima, type VideoReportTotals } from '../video-report.js';
+ import { SessionConnectOptionsValidator } from '../shared/connect-options-validator.js';
+ import { TileCompositor, CH_TILES } from '../tile-compositor.js';
+ import type { WebGLRendererDiagnostics } from '../webgl-compositor.js';
+@@ -71,7 +72,13 @@ export class BpaneSession {
+   private readonly announceVisibility: boolean;
+   /** What the gateway was last told: in the connect URL, then by message. */
+   private announcedHidden = false;
++  /** Times between two video NAL units as they arrive. */
++  private readonly videoArrival = new GapMeter();
++  /** `reportVideoStats`: this viewer's video counters for the gateway's log. */
++  private readonly videoReport: VideoReportRuntime | null;
+   private readonly onVisibilityChange = (): void => {
++    // Before the visibility message, which may end the video for this viewer.
++    if (document.visibilityState === 'hidden') this.videoReport?.report(true);
+     this.syncVisibility();
+   };
+ 
+@@ -80,6 +87,11 @@ export class BpaneSession {
+     this.container = options.container;
+     this.announceVisibility = options.announceVisibility !== false
+       && typeof document !== 'undefined';
++    this.videoReport = options.reportVideoStats === false ? null : new VideoReportRuntime({
++      readTotals: () => this.readVideoReportTotals(),
++      takeMaxima: () => this.takeVideoReportMaxima(),
++      send: (payload) => this.sendVideoReport(payload),
++    });
+     this.tileCompositor.setScrollCopyEnabled(options.scrollCopy !== false);
+     const runtimes = new SessionRuntimeFactory().create({
+       container: this.container,
+@@ -198,9 +210,10 @@ export class BpaneSession {
+       session.cameraEncoderSupported = await CameraController.isSupported();
+       session.announcedHidden = session.isPageHidden();
+       await session.setupTransport();
+-      if (session.announceVisibility) {
++      if (session.watchesVisibility()) {
+         document.addEventListener('visibilitychange', session.onVisibilityChange);
+       }
++      session.videoReport?.start();
+       session.input = new InputController({
+         canvas: session.surfaceRuntime.getCanvas(),
+         sendFrame: (channelId, payload) => session.sendFrame(channelId, payload),
+@@ -343,9 +356,10 @@ export class BpaneSession {
+     }
+     this.destroyed = true;
+     this.connected = false;
+-    if (this.announceVisibility) {
++    if (this.watchesVisibility()) {
+       document.removeEventListener('visibilitychange', this.onVisibilityChange);
+     }
++    this.videoReport?.stop();
+     this.clearInitialResizeRetries();
+     this.recordingRuntime.destroy();
+     if (this.input) {
+@@ -401,6 +415,58 @@ export class BpaneSession {
+     });
+   }
+ 
++  private watchesVisibility(): boolean {
++    return typeof document !== 'undefined' && (this.announceVisibility || this.videoReport !== null);
++  }
++
++  private readVideoReportTotals(): VideoReportTotals {
++    const reassembly = this.nalReassembler.getStats();
++    const drops = this.videoDecoderRuntime.getDropReasons();
++    const shown = this.surfaceRuntime.getVideoPresentationStats();
++    return {
++      datagrams: this.stats.videoDatagramsRx,
++      datagramBytes: this.stats.videoDatagramBytesRx,
++      units: reassembly.completed,
++      incomplete: reassembly.incomplete,
++      duplicates: reassembly.duplicates,
++      beforeKeyframe: drops.beforeKeyframe,
++      late: drops.late,
++      lost: drops.lost,
++      backlog: drops.backlog,
++      decodeErrors: drops.decodeErrors,
++      submitted: this.stats.frameCount,
++      decoded: shown.decodedOutputs,
++      committed: shown.textureCommits,
++      superseded: shown.supersededFrames,
++      rejected: shown.rejectedFrames,
++      overlayClears: shown.overlayClears,
++      commitGaps55: shown.commitGaps55,
++      commitGaps105: shown.commitGaps105,
++      arrivalGaps55: this.videoArrival.over55,
++      arrivalGaps105: this.videoArrival.over105,
++    };
++  }
++
++  private takeVideoReportMaxima(): VideoReportMaxima {
++    return {
++      maxCommitGapMs: this.surfaceRuntime.takeMaxVideoCommitGapMs(),
++      maxArrivalGapMs: this.videoArrival.takeMaxMs(),
++      maxDecodeMs: this.videoDecoderRuntime.takeMaxDecodeMs(),
++    };
++  }
++
++  private sendVideoReport(payload: Uint8Array): void {
++    if (this.destroyed || !this.sendRuntime.hasWriter()) {
++      return;
++    }
++    // As for the visibility message: a viewer's first frame must be one that
++    // every gateway knows.
++    if (this.stats.txFrames === 0) {
++      this.sendPing();
++    }
++    this.sendFrame(CH_CONTROL, payload);
++  }
++
+   private isPageHidden(): boolean {
+     return this.announceVisibility && document.visibilityState === 'hidden';
+   }
+@@ -476,6 +542,7 @@ export class BpaneSession {
+   private handleVideoFrame(payload: Uint8Array): void {
+     const result = this.nalReassembler.push(payload);
+     if (!result) return;
++    this.videoArrival.note(performance.now());
+     this.videoDecoderRuntime.decodeNal(result.data, result.tileInfo, result.ptsUs, result.nalId);
+   }
+ 
+diff --git a/code/web/bpane-client/js/video-report.ts b/code/web/bpane-client/js/video-report.ts
+new file mode 100644
+index 0000000..a38fd96
+--- /dev/null
++++ b/code/web/bpane-client/js/video-report.ts
+@@ -0,0 +1,176 @@
++/**
++ * The viewer's own account of the encoded video it received, sent to the
++ * gateway for its diagnostic log (control tag 0x0E, `ViewerVideoReport` in
++ * bpane-protocol). Counts and milliseconds only; a gateway that does not log
++ * them drops the message.
++ */
++import { CTRL_VIEWER_VIDEO_REPORT } from './protocol.js';
++
++/** A viewer reports this often while video arrives, and when its page is hidden. */
++export const VIDEO_REPORT_INTERVAL_MS = 10_000;
++
++/**
++ * Longer than this between two events is a pause, not a gap. The two counted
++ * thresholds lie between the refresh multiples of 60, 100 and 120 Hz displays,
++ * so a drawn picture's gap does not flip across them with timer noise.
++ */
++const PAUSE_MS = 1000;
++const GAP_MS = 55;
++const LONG_GAP_MS = 105;
++
++/** Counts the long times between consecutive events of one kind. */
++export class GapMeter {
++  /** Gaps over 55 ms, and those of them over 105 ms, since the start. */
++  over55 = 0;
++  over105 = 0;
++  private lastMs = 0;
++  private maxMs = 0;
++
++  note(nowMs: number): void {
++    const gap = nowMs - this.lastMs;
++    if (this.lastMs > 0 && gap <= PAUSE_MS) {
++      if (gap > GAP_MS) this.over55 += 1;
++      if (gap > LONG_GAP_MS) this.over105 += 1;
++      if (gap > this.maxMs) this.maxMs = gap;
++    }
++    this.lastMs = nowMs;
++  }
++
++  /** The longest gap since the last call. */
++  takeMaxMs(): number {
++    const max = this.maxMs;
++    this.maxMs = 0;
++    return max;
++  }
++}
++
++/** Counters since the session started; the report carries their increase. */
++export type VideoReportTotals = {
++  datagrams: number;
++  datagramBytes: number;
++  units: number;
++  incomplete: number;
++  duplicates: number;
++  beforeKeyframe: number;
++  late: number;
++  lost: number;
++  backlog: number;
++  decodeErrors: number;
++  submitted: number;
++  decoded: number;
++  committed: number;
++  superseded: number;
++  rejected: number;
++  overlayClears: number;
++  commitGaps55: number;
++  commitGaps105: number;
++  arrivalGaps55: number;
++  arrivalGaps105: number;
++};
++
++/** Longest times since they were last taken. */
++export type VideoReportMaxima = {
++  maxCommitGapMs: number;
++  maxArrivalGapMs: number;
++  maxDecodeMs: number;
++};
++
++export type VideoReportFields = VideoReportTotals & VideoReportMaxima & { intervalMs: number };
++
++/** The u32 fields in wire order; `ViewerVideoReport::counters` is the other end. */
++export const VIDEO_REPORT_FIELDS: readonly (keyof VideoReportFields)[] = [
++  'intervalMs', 'datagrams', 'datagramBytes', 'units', 'incomplete', 'duplicates',
++  'beforeKeyframe', 'late', 'lost', 'backlog', 'decodeErrors',
++  'submitted', 'decoded', 'committed', 'superseded', 'rejected', 'overlayClears',
++  'maxCommitGapMs', 'commitGaps55', 'commitGaps105',
++  'maxArrivalGapMs', 'arrivalGaps55', 'arrivalGaps105', 'maxDecodeMs',
++];
++
++const TOTAL_KEYS: readonly (keyof VideoReportTotals)[] = [
++  'datagrams', 'datagramBytes', 'units', 'incomplete', 'duplicates',
++  'beforeKeyframe', 'late', 'lost', 'backlog', 'decodeErrors',
++  'submitted', 'decoded', 'committed', 'superseded', 'rejected', 'overlayClears',
++  'commitGaps55', 'commitGaps105', 'arrivalGaps55', 'arrivalGaps105',
++];
++
++const U32_MAX = 0xFFFF_FFFF;
++
++/** Tag, one byte for `hidden`, then each field as a little-endian u32, saturated. */
++export function encodeVideoReport(hidden: boolean, fields: VideoReportFields): Uint8Array {
++  const payload = new Uint8Array(2 + 4 * VIDEO_REPORT_FIELDS.length);
++  const view = new DataView(payload.buffer);
++  payload[0] = CTRL_VIEWER_VIDEO_REPORT;
++  payload[1] = hidden ? 1 : 0;
++  VIDEO_REPORT_FIELDS.forEach((key, index) => {
++    const value = Math.round(fields[key]);
++    view.setUint32(2 + 4 * index, value > 0 ? Math.min(value, U32_MAX) : 0, true);
++  });
++  return payload;
++}
++
++export interface VideoReportRuntimeInput {
++  readTotals: () => VideoReportTotals;
++  takeMaxima: () => VideoReportMaxima;
++  /** Sends one control payload; the runtime does not care whether it could. */
++  send: (payload: Uint8Array) => void;
++  now?: () => number;
++  intervalMs?: number;
++  setIntervalFn?: (handler: () => void, ms: number) => number;
++  clearIntervalFn?: (id: number) => void;
++}
++
++/**
++ * Sends a report for every interval in which a counter moved. An interval
++ * with no video sends nothing and starts the next one, so a report never
++ * covers the idle time before a video.
++ */
++export class VideoReportRuntime {
++  private readonly input: VideoReportRuntimeInput;
++  private readonly now: () => number;
++  private readonly intervalMs: number;
++  private previous: VideoReportTotals | null = null;
++  private sinceMs = 0;
++  private timer: number | null = null;
++
++  constructor(input: VideoReportRuntimeInput) {
++    this.input = input;
++    this.now = input.now ?? (() => performance.now());
++    this.intervalMs = input.intervalMs ?? VIDEO_REPORT_INTERVAL_MS;
++  }
++
++  start(): void {
++    if (this.timer !== null) return;
++    this.previous = this.input.readTotals();
++    this.input.takeMaxima();
++    this.sinceMs = this.now();
++    const setIntervalFn = this.input.setIntervalFn ?? ((handler, ms) => window.setInterval(handler, ms));
++    this.timer = setIntervalFn(() => this.report(false), this.intervalMs);
++  }
++
++  stop(): void {
++    if (this.timer === null) return;
++    (this.input.clearIntervalFn ?? ((id) => window.clearInterval(id)))(this.timer);
++    this.timer = null;
++    this.previous = null;
++  }
++
++  /** Reports what happened since the last call; `hidden` when the page was just hidden. */
++  report(hidden: boolean): void {
++    const previous = this.previous;
++    if (!previous) return;
++    const totals = this.input.readTotals();
++    const maxima = this.input.takeMaxima();
++    const nowMs = this.now();
++    const intervalMs = nowMs - this.sinceMs;
++    this.previous = totals;
++    this.sinceMs = nowMs;
++    const fields = { intervalMs, ...maxima } as VideoReportFields;
++    let moved = false;
++    for (const key of TOTAL_KEYS) {
++      // A counter that restarted reads as zero, not as a negative increase.
++      fields[key] = Math.max(0, totals[key] - previous[key]);
++      moved ||= fields[key] > 0;
++    }
++    if (moved) this.input.send(encodeVideoReport(hidden, fields));
++  }
++}

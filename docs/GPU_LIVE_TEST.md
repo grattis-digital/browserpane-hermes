@@ -597,6 +597,8 @@ folder mounts. Test on disposable synthetic data before using a real profile.
 
 This experiment currently supports one interactive viewer and capture sizes up
 to 1920×1080. Hermes/CDP uses the same browser and does not consume a viewer slot.
+A second viewer reads "In use by another viewer · waiting…" and is given no
+connect ticket; a hidden tab in another browser holds the slot like a visible one.
 Load the paired, freshly built viewer; older cached JavaScript cannot acknowledge
 GPU leases. Without the optional video layer below, animated content travels as
 lossless tiles. No hidden parallel CPU capture loop is used.
@@ -1169,7 +1171,14 @@ services, default `0`) adds the lines named here; they hold counts and sizes
 only, no URL, title or page content.
 
 1. Page. A playing `<video>` of at least 140×100 CSS pixels in the main
-   document of the tab the window shows.
+   document of the tab the window shows. Line `page video:` once a minute
+   while the probe chose a video (patch 0060): what that element itself
+   counted between two consecutive probe answers. `frames` and `dropped` are
+   the increase of its `totalVideoFrames` and `droppedVideoFrames`,
+   `presented` the frames it handed to the compositor (`na` where the browser
+   does not say), `mediaMs` how far its media time moved and `playMs` the time
+   on the clock, over `samples` answers. An answer without a video, or with
+   another element, starts anew and adds nothing; a seek adds no media time.
 2. Probe (host, `cdp_video.rs`). Every 80 ms it evaluates a small script in the
    followed target. A reply missing its 450 ms deadline is retried once; when the
    retry misses too, the hint is withdrawn and the target reconnected after
@@ -1203,9 +1212,34 @@ only, no URL, title or page content.
    conversion, hardware encode, write. The existing `GPU video independent:`
    line counts frames, discards and the time of each step.
 6. Gateway. Video deltas leave as datagrams on their own lane and keyframes on
-   the reliable stream. A full lane closes the viewer for a reconnect; a
-   datagram the connection does not take is not counted here.
-7. Viewer. `getSessionStats().video`: `datagrams`, `datagramBytes`,
+   the reliable stream. A full lane closes the viewer for a reconnect. The
+   gateway's own counts are the first fields of the `viewer video:` line
+   below: datagrams QUIC accepted (`queued`) or refused, keyframe frames put
+   on the stream (`reliable`), datagram frames QUIC wrote into packets
+   (`wire`), and for the whole connection `lostPackets`, `congestionEvents`,
+   the current `rttMs` and `cwnd`. QUIC may discard a queued datagram that is
+   still waiting when a newer one arrives and the congestion window is full;
+   that shows as `wire` below `queued`.
+7. Viewer. Line `viewer video:` (patch 0059), written by the gateway for each
+   report a viewer sends: every ten seconds while video arrives
+   (`reason=interval`) and once when its page is hidden (`reason=hidden`),
+   for the `ms` since its previous report. `gatewayMs` is the time the
+   gateway's fields cover, since the previous line for that viewer; it is
+   longer than `ms` after an interval without a report and after a report
+   that was not logged. After the gateway's fields come
+   the viewer's own counts for that time, named as in the getters that
+   follow: `datagrams`, `datagramBytes`, `units` (NAL units reassembled),
+   `incomplete`, `duplicates`, the drop reasons, `submitted` (chunks given to
+   the decoder), `decoded` (pictures it returned), `committed` (pictures
+   drawn), `superseded`, `rejected`, `overlayClears`, then
+   `maxCommitGapMs`, `commitGaps55` and `commitGaps105` (the longest time
+   between two drawn pictures and how many were over 55 and over 105 ms),
+   the same three for the arrival of NAL units, and `maxDecodeMs`. A time
+   over one second is taken as a pause and not counted. An interval in which
+   none of the viewer's counters moved sends no report, so a viewer that
+   receives nothing at all writes no line; the next one then shows it, with
+   `gatewayMs` and `queued` covering the silence. In the page itself:
+   `getSessionStats().video`: `datagrams`, `datagramBytes`,
    `decodedFrames` (chunks given to the decoder) and `droppedFrames`.
    `getVideoDropStats()` (patch 0058): NAL units reassembled (`completed`),
    abandoned with fragments missing (`incomplete`) or received twice
@@ -1213,8 +1247,31 @@ only, no URL, title or page content.
    `lost` (behind a missing one), `backlog` (a decoder with a full queue
    retired), and `decodeErrors`. `getVideoPresentationStats()`:
    `decodedOutputs`, `textureCommits`, `supersededFrames`, `rejectedFrames`,
-   `overlayClears`. The render pilot's opt-in `videoWorkload` reports these
-   over a fixed window (see `scripts/render-pilot/README.md`).
+   `overlayClears`, `commitGaps55`, `commitGaps105`. The render pilot's
+   opt-in `videoWorkload` reports these over a fixed window (see
+   `scripts/render-pilot/README.md`).
+
+**Reading the ends together.** The three lines cover different stretches of
+time (a minute on the host, ten seconds at the viewer) and are not aligned, so
+compare rates over several lines, not single lines.
+
+| Question | Read | Points to |
+| --- | --- | --- |
+| What is the video's own frame rate? | `page video:` `frames` per `mediaMs` | A rate above the display's refresh cannot all be shown; `presented` per `playMs` is what was. |
+| Does the browser on the device drop frames? | `page video:` `dropped` | Decoding or compositing on the device, before anything is captured. |
+| Does the gateway lose video before the network? | `viewer video:` `refused`, and `wire` below `queued` | The QUIC send side: a refused datagram, or one discarded while it waited. |
+| Does the network lose it? | `datagrams` below `wire` over several reports; `lost`, `incomplete`, `beforeKeyframe` | Unreliable delivery. A lost delta holds the picture until the next keyframe, so one loss drops several frames. |
+| Does it arrive unevenly? | `arrivalGaps55`, `arrivalGaps105`, `maxArrivalGapMs`; `late` | Jitter on the path or bursts at the sender. |
+| Is the viewer's decoder slow? | `maxDecodeMs`, `backlog`, `decoded` below `submitted` | The viewer's machine. |
+| Are decoded pictures not shown? | `superseded`, `committed` below `decoded`, the commit gaps with even arrival | Two pictures inside one refresh of the viewer's display, or a busy viewer page. |
+
+The gateway reads its own counts when a report arrives, a moment after the
+viewer wrote it, so `queued` and `wire` run a few datagrams ahead of
+`datagrams` in every line; only a difference that keeps growing is a loss.
+Where `gatewayMs` is well above `ms`, compare sums over several lines.
+`lostPackets` counts every packet of the connection, tiles included. The
+viewer's fields are the viewer's word: a modified viewer can send any numbers,
+and they are logged as numbers and nothing else.
 
 **Ways to end with no video frame, most likely first.** Ranked against a
 session that sent tiles, logged no encoder failure and a few
@@ -1284,6 +1341,7 @@ video at 960×540, busy and static tabs, the compact engine attached.
 | Video tab with 1200 ms bursts, one minute | with 0057 | `retries=17 failures=17 rescans=18 staleGaps=17 maxGapMs=2007`; 25 overlay clears, 2143 frames in 66 s |
 | Same, `BPANE_CDP_HINT_HOLD_MS=1500` | with 0057 | `failures=22 held=22 rescans=1 staleGaps=21 maxGapMs=1279`; 3 overlay clears, 3814 frames in 66 s |
 | Canvas-stream video (the pilot's fixture) | with 0057 and 0058 | region found; 687 frames in 14 s; drops `beforeKeyframe=1`, nothing else |
+| Canvas-stream video at 30 frames a second, a real headless viewer (`scripts/check-video-report.ts`), one minute | with 0059 and 0060 | `page video:` 1797 frames in 59.9 s of media time, none dropped, all presented; first `viewer video:` `ms=10002 queued=756 wire=756 datagrams=756 refused=0`, no drop of any reason, `submitted=533 decoded=533 committed=526` in 10 s; without the setting neither line |
 
 **Hardware measurement plan.** On the Pi, with the paired images rebuilt from
 this source:
@@ -1299,11 +1357,13 @@ this source:
    (`sent` against `ticks`, the largest other reason, `sizeFrom=worker` and
    `size`), `GPU video gate:` (`used` and the largest refusal, `authorized`),
    and at the end `GPU video independent:` and `GPU tail stopped:`
-   (`videoFrames`). In the viewer, `getVideoDropStats()` and
-   `getVideoPresentationStats()`, or the pilot's `videoWorkload`.
-4. Where frames are lost is the first stage whose count falls: published video
-   hints, commands sent, captures used, frames encoded, datagrams received,
-   chunks decoded, texture commits.
+   (`videoFrames`). For the page and the viewer, `page video:` and
+   `viewer video:` in the browser service's log; nothing has to be read in the
+   viewer's own browser.
+4. Where frames are lost is the first stage whose count falls: frames the page
+   presented, published video hints, commands sent, captures used, frames
+   encoded, datagrams queued, written and received, chunks decoded, texture
+   commits.
 5. If `failures` and `staleGaps` are frequent, repeat with
    `BPANE_CDP_HINT_HOLD_MS=1500` and compare `held`, `stale` and the encoded
    frames.
@@ -1334,9 +1394,45 @@ dropped nothing (`droppedFrames`, every drop reason and incomplete NAL units
 all 0). The page painted 33.5 frames a second and its video element presented
 24.2, while the viewer was sent and decoded 61.6 frames a second and committed
 56.4: in CPU mode the encoder ran at about twice the rate of the video it
-carried. Matching it to the region's own rate would save encoder time on the
-device; not built. The GPU hint path, the worker's gate line and the hardware
+carried. The GPU hint path, the worker's gate line and the hardware
 encoder were not part of that run.
+
+The cause is the software encoder's clock, not the video. FFmpeg grabs the
+region `BPANE_FPS` times a second and encodes every grab, new picture or not,
+and the bundle's value was upstream's 60. The bundle now sets 30
+([video mode](CONFIGURATION.md#video-mode)). Local synthetic runs only (one
+laptop, arm64 Docker, CPU mode, the canvas-stream video of
+`scripts/check-video-report.ts` at three frame rates in a 1152×402 region, a
+headless viewer, 30 s of `viewer video:` reports each):
+
+| Video | Grabs a second | Decoded by the viewer, a second | Datagrams a second | kbit/s |
+| --- | --- | --- | --- | --- |
+| 24 frames a second | 60 | 60.0 | 79 | 355 |
+| 24 frames a second | 30 | 30.0 | 47 | 320 |
+| 30 frames a second | 60 | 60.0 | 84 | 433–438 |
+| 30 frames a second | 30 | 30.0 | 51–52 | 371–384 |
+| 60 frames a second | 60 | 60.0 | 109 | 795 |
+| 60 frames a second | 30 | 30.0 | 53 | 408–409 |
+
+No run dropped a unit for any reason. FFmpeg's own processor time was 25 to
+53 % of one core at 60 grabs (seven runs, median 41 %) and 20 to 32 % at 30
+(eight runs, median 28 %). Runs of one setting differ by as much as the two
+settings do, so this says which way the cost moves and not by how much;
+nothing here was measured on a Raspberry Pi.
+
+What 30 gives up: a video of 50 or 60 frames a second is shown at 30, and
+the grab does not follow the video's own clock. With grabs that repeat the
+previous one removed before the encoder (FFmpeg's `mpdecimate` with exact
+matching, a lab shim around the image's FFmpeg), 30 grabs of the 30
+frames-a-second video held 29.2 different pictures a second: about one in
+forty was grabbed twice and its neighbour missed.
+
+The same shim at 60 grabs is the nearest thing to an encoder that follows
+the video, and it was no gain: 32.7 pictures a second reached the viewer for
+the 30 frames-a-second video, FFmpeg took 49 % of a core beside 44 % in the
+neighbouring run without it, and the pictures came unevenly (11 gaps over
+55 ms between drawn pictures in 30 s, against none). Encoding a repeated
+grab costs less than detecting it. Not built.
 
 The GPU path was then read from one user's session on that device, in GPU mode
 with the hardware encoder, a 1280×800 frame at 30 Hz and a video in an
@@ -1353,8 +1449,43 @@ four cores were idle and no thread was at a full core. The user still saw a
 few lost frames; with every refresh of the 30 Hz display encoded and nothing
 refused on the device, what is left is the video's own rate against that
 refresh, Chromium's software decoding, and the unreliable delivery to the
-viewer, none of which these lines count. The viewer's `getVideoDropStats()`
-and the page's own dropped-frame count are the next readings.
+viewer, none of which these lines count.
+
+A later session of the same kind on that device (GPU mode, hardware encoder,
+1280×800 at 30 Hz, an 842×508 region, wired network, a viewer 4 to 7 ms
+away) was read with the `page video:` and `viewer video:` lines, so that
+every stage has a count. In its steady stretches:
+
+| Stage | Video of 30 frames a second, 140 s | Video of 25 frames a second, 100 s |
+| --- | --- | --- |
+| Page (`page video:`, per minute) | 1796 to 1802 frames, 56 to 84 dropped (3 to 5 %), media time level with the clock | 1232 to 1504 frames, 14 to 19 dropped (about 1 %), media time level with the clock |
+| Probe and hints | a region in every poll and on every tick, no failure, no stale gap | the same |
+| Worker gate | `cleared=0 stale=0 size=0 bounds=0 failed=0` | the same |
+| Encoder (`accessUnits`) | 29.8 a second, about 2.1 Mbit/s | 29.8 a second, about 2.3 Mbit/s |
+| Gateway | 35001 datagrams queued, 35001 written, none refused | 27604 queued, 27604 written, none refused |
+| Network | none lost, incomplete, late or before a keyframe; no lost packet | the same |
+| Viewer decoder | 4172 submitted, 4172 decoded, slowest 9 ms | 2977 submitted, 2977 decoded, slowest 8 ms |
+| Viewer drawing | 4143 committed (99.3 %), 29 superseded; 56 gaps over 55 ms between commits, none over 105 ms | 2959 committed (99.4 %), 18 superseded; 41 gaps over 55 ms, none over 105 ms |
+
+The frames are lost in the first row: Chromium on the device drops them
+before anything is captured, about one a second for a video at the display's
+own rate and far fewer for a slower one. One 17 s stretch of a video at 50
+frames a second presented 27.8 a second, as a 30 Hz display must. Behind the
+page nothing was lost in these stretches. What the viewer adds is uneven
+timing: about once in two to three seconds a picture arrived a refresh late
+(35 and 24 arrival gaps over 55 ms) and the next one replaced it.
+
+The device's link was not the limit in that session: the media time kept up
+with the clock in every steady minute, which a starved download does not
+allow, the wired interface counted no error, and test downloads from the
+device ran at well over 100 Mbit/s. While the video played, one renderer
+process used about 1.2 cores (Chromium decodes in software in this image),
+its main thread about 80 % of one, with about a third of the four cores
+idle; the display's pacing took and delivered 30 pictures a second. So the open stage is Chromium's own decoding
+and compositing of the video against a 30 Hz display. Not tried on hardware:
+a lower video resolution in the player, which would separate decoding load
+from frame timing, a 60 Hz display for video, and the experimental decoder
+image ([GPU video decode](GPU_VIDEO_DECODE.md)).
 
 ## Security and validation
 

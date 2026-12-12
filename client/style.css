@@ -6,6 +6,7 @@ header strong { white-space: nowrap; font-size: 15px; }
 .connection-controls, .display-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .connection-controls { flex: 1 1 380px; }
 #status { flex: 1; color: #b3c1d4; font-size: 12px; min-width: 120px; max-width: 230px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#status.busy { color: #f0c36a; }
 button, select { font: inherit; background: #283445; border: 1px solid #43546c; color: inherit; padding: 7px 10px; border-radius: 6px; cursor: pointer; min-height: 34px; }
 button:hover:not(:disabled), select:hover:not(:disabled) { border-color: #86b3f5; background: #303f54; }
 button:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid #91bdff; outline-offset: 3px; }

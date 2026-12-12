@@ -16,8 +16,8 @@ test('CPU mode preserves every Chromium flag unchanged', () => {
   assert.deepEqual(args('cpu', 'dummy', flags), flags);
 });
 test('V3D changes only graphics flags and requires the qualified X11 backend', () => {
-  const flags = ['--disable-gpu', '--disable-gpu-compositing', '--use-gl=swiftshader', '--ozone-platform=x11', '--disable-setuid-sandbox', '--restore-last-session'];
-  assert.deepEqual(args('v3d', 'gpu-dummy', flags), ['--ozone-platform=x11', '--disable-setuid-sandbox', '--restore-last-session',
+  const flags = ['--disable-gpu', '--disable-gpu-compositing', '--use-gl=swiftshader', '--ozone-platform=x11', '--num-raster-threads=1', '--restore-last-session'];
+  assert.deepEqual(args('v3d', 'gpu-dummy', flags), ['--ozone-platform=x11', '--num-raster-threads=1', '--restore-last-session',
     '--use-gl=angle', '--use-angle=gles-egl', '--enable-gpu-rasterization', '--disable-gpu-vsync']);
   for (const [mode, backend, options] of [['v3d', 'dummy', []], ['typo', 'gpu-dummy', []],
     ['v3d', 'gpu-dummy', ['--no-sandbox']], ['v3d', 'gpu-dummy', ['--no-sandbox=true']],
@@ -239,6 +239,27 @@ test('display readiness drains large xdpyinfo output under pipefail', () => {
   // Prove the old early-exit pipeline reproduces the same readiness failure.
   assert.throws(() => execFileSync('bash', ['-c', fixture('BPANE-GPU-LEASE').replace('grep BPANE-GPU-LEASE >/dev/null', 'grep -q BPANE-GPU-LEASE')],
     { timeout: 5000 }), error => status(error) !== 0);
+});
+test('the GPU display takes the key numbering the browser side sends before the browser may read it', () => {
+  const start = readFileSync('runtime/gpu-dummy-start.sh', 'utf8');
+  const step = start.indexOf('bash /app/gpu-keymap.sh');
+  assert(step > start.indexOf('GPU lease display did not become ready'), 'The key map needs a ready display');
+  assert(step < start.indexOf('-set _BPANE_X11_INSTANCE'), 'The browser starts once the instance marker is set');
+  assert.match(readFileSync('Dockerfile.gpu-dummy', 'utf8'), /^COPY runtime\/gpu-keymap\.sh \/app\/gpu-keymap\.sh$/m);
+  // The real step against a scripted X server whose key map is `keys`.
+  const run = (keys: readonly string[]) => execFileSync('bash', ['-c',
+    'setxkbmap() { echo "setxkbmap $*"; }; xmodmap() { printf "%s\\n" "$MAP"; }; source runtime/gpu-keymap.sh'],
+  { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, MAP: keys.join('\n') } });
+  const evdev = ['keycode  98 = Katakana NoSymbol Katakana', 'keycode 105 = Control_R NoSymbol Control_R',
+    'keycode 108 = Alt_R Meta_R Alt_R Meta_R', 'keycode 111 = Up NoSymbol Up', 'keycode 119 = Delete NoSymbol Delete',
+    'keycode 133 = Super_L NoSymbol Super_L'];
+  assert.equal(run(evdev), 'setxkbmap -rules evdev -model pc105 -layout us\n');
+  // The numbering a device-less Xorg starts with: the Up arrow on 98, and 111 the Print key.
+  const older = ['keycode  98 = Up NoSymbol Up', 'keycode 105 = Next NoSymbol Next', 'keycode 108 = KP_Enter NoSymbol KP_Enter',
+    'keycode 111 = Print Sys_Req Print Sys_Req', 'keycode 119 =', 'keycode 133 ='];
+  assert.throws(() => run(older), error => status(error) === 1 && String((error as { stderr?: unknown }).stderr).includes('no keycode 111 = Up'));
+  // Every group of keys that differs is looked at, not only the arrows.
+  for (const missing of evdev.slice(1)) assert.throws(() => run(evdev.filter(key => key !== missing)), error => status(error) === 1);
 });
 // Runs fragments of the real start script against a scripted checker: `statuses` are the
 // exit statuses of its successive calls, and every `sleep` is counted instead of waited.

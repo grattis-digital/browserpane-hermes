@@ -441,10 +441,10 @@ disposable Compose override for a separate test project, for example:
 services:
   browserpane:
     environment:
-      BPANE_CHROMIUM_EXTRA_FLAGS: --disable-setuid-sandbox --num-raster-threads=1
+      BPANE_CHROMIUM_EXTRA_FLAGS: --num-raster-threads=1
 ```
 
-Keep `--disable-setuid-sandbox` in that value; it is the product's setting.
+The bundle itself sets no extra flag. Do not add a sandbox flag there.
 
 1. Background tabs: `BPANE_BACKGROUND_TABS=run` against `throttle`, the
    browser container's CPU (`usage_usec` in `/sys/fs/cgroup/cpu.stat`, read

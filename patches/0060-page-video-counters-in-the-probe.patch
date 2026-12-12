@@ -1,0 +1,555 @@
+diff --git a/code/apps/bpane-host/src/cdp_video.rs b/code/apps/bpane-host/src/cdp_video.rs
+index 210bfa8..748acd5 100644
+--- a/code/apps/bpane-host/src/cdp_video.rs
++++ b/code/apps/bpane-host/src/cdp_video.rs
+@@ -31,6 +31,8 @@ mod text_command_tests;
+ #[path = "cdp_video/target_selection_tests.rs"]
+ mod target_selection_tests;
+ 
++#[path = "cdp_video/page_video.rs"]
++mod page_video;
+ #[path = "cdp_video/probe_stats.rs"]
+ mod probe_stats;
+ use probe_stats::{HintHold, ProbeStats};
+@@ -600,6 +602,25 @@ const VIDEO_PROBE_JS_TEMPLATE: &str = r#"(() => {
+       const decodedFrames = Number(videoEl.webkitDecodedFrameCount || 0);
+       return Number.isFinite(decodedFrames) && decodedFrames >= 0 ? decodedFrames : null;
+     };
++    // Counters only, for the host's per-minute `page video:` line.
++    const readPlayback = (videoEl, state) => {
++      const count = (value) => {
++        const n = Number(value);
++        return value !== null && value !== undefined && Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
++      };
++      let quality = null;
++      if (typeof videoEl.getVideoPlaybackQuality === 'function') {
++        try { quality = videoEl.getVideoPlaybackQuality(); } catch (_e) {}
++      }
++      return {
++        id: state.id,
++        doc: count(performance.timeOrigin),
++        total: count(quality && quality.totalVideoFrames),
++        dropped: count(quality && quality.droppedVideoFrames),
++        presented: count(state.presentedFrames),
++        timeMs: count(Number(videoEl.currentTime) * 1000),
++      };
++    };
+     const schedulePresentedFrame = (videoEl, state) => {
+       if (
+         state.rvfcPending
+@@ -617,6 +638,7 @@ const VIDEO_PROBE_JS_TEMPLATE: &str = r#"(() => {
+           const presentedFrames = Number(metadata && metadata.presentedFrames);
+           if (Number.isFinite(presentedFrames) && presentedFrames >= 0) {
+             state.lastFrameCount = presentedFrames;
++            state.presentedFrames = presentedFrames;
+           }
+           const currentTime = Number(videoEl.currentTime || state.lastObservedTime || 0);
+           if (Number.isFinite(currentTime)) {
+@@ -649,6 +671,10 @@ const VIDEO_PROBE_JS_TEMPLATE: &str = r#"(() => {
+         };
+         videoStates.set(videoEl, state);
+       }
++      if (typeof state.id !== 'number') {
++        ctl.videoSeq = (ctl.videoSeq || 0) + 1;
++        state.id = ctl.videoSeq;
++      }
+       if (!state.listenersAttached) {
+         const markPlaying = () => {
+           state.lastPlayingTs = Date.now();
+@@ -757,6 +783,7 @@ const VIDEO_PROBE_JS_TEMPLATE: &str = r#"(() => {
+         best = {
+           ...toScreenRegion(rect),
+           score,
++          playback: readPlayback(v, state),
+         };
+       }
+     }
+@@ -776,6 +803,7 @@ const VIDEO_PROBE_JS_TEMPLATE: &str = r#"(() => {
+       scrollDeltaY,
+       regionKind: best ? 'video' : null,
+       region: best ? { x: best.x, y: best.y, w: best.w, h: best.h } : null,
++      playback: best ? best.playback : null,
+       viewport: { x: vpX, y: vpY, w: vpW, h: vpH },
+       metricsViewport: { x: vpX, y: vpY, w: metricsVpW, h: metricsVpH },
+     };
+@@ -917,6 +945,8 @@ pub fn spawn_video_hint_task(shared: Arc<Mutex<PageHintState>>) -> BrowserCdpHan
+                         warned_no_targets = false;
+                         if ws_url.as_deref() != Some(next_url.as_str()) {
+                             stats.switches += 1;
++                            // Another tab's video is another video.
++                            stats.page_sample(None);
+                         }
+                         ws_url = Some(next_url);
+                         ws_stream = Some(stream);
+@@ -1049,6 +1079,7 @@ pub fn spawn_video_hint_task(shared: Arc<Mutex<PageHintState>>) -> BrowserCdpHan
+                             "cdp switching to newly focused target"
+                         );
+                         stats.switches += 1;
++                        stats.page_sample(None);
+                         set_shared_state(&shared, PageHintState::default());
+                         ws_url = Some(next_url);
+                         ws_stream = Some(next_stream);
+@@ -1410,16 +1441,20 @@ async fn evaluate_page_hint_with_retry(
+     request_id: &mut u64,
+     stats: &mut ProbeStats,
+ ) -> Option<PageHintState> {
+-    if let Some(hint) = evaluate_page_hint(stream, probe, request_id).await {
+-        return Some(hint);
+-    }
+-    stats.retries += 1;
+-    // A busy renderer can miss one deadline while video decode continues.
+-    // Retry once, on the same connection with a fresh request ID. Late replies
+-    // cannot be mistaken for the new observation. Do not manufacture freshness
+-    // or retry an explicit hidden/empty/changed-region observation.
+-    tracing::warn!("video hint probe delayed; trying one bounded refresh");
+-    evaluate_page_hint(stream, probe, request_id).await
++    let raw = match evaluate_page_value(stream, probe, request_id).await {
++        Some(raw) => raw,
++        None => {
++            stats.retries += 1;
++            // A busy renderer can miss one deadline while video decode continues.
++            // Retry once, on the same connection with a fresh request ID. Late replies
++            // cannot be mistaken for the new observation. Do not manufacture freshness
++            // or retry an explicit hidden/empty/changed-region observation.
++            tracing::warn!("video hint probe delayed; trying one bounded refresh");
++            evaluate_page_value(stream, probe, request_id).await?
++        }
++    };
++    stats.page_sample(page_video::PagePlayback::parse(&raw));
++    Some(parse_page_hint(&raw))
+ }
+ 
+ async fn evaluate_page_hint(
+@@ -1427,6 +1462,16 @@ async fn evaluate_page_hint(
+     video_probe_js: &str,
+     request_id: &mut u64,
+ ) -> Option<PageHintState> {
++    let raw = evaluate_page_value(stream, video_probe_js, request_id).await?;
++    Some(parse_page_hint(&raw))
++}
++
++/// The probe script's answer as the page returned it.
++async fn evaluate_page_value(
++    stream: &mut CdpWsStream,
++    video_probe_js: &str,
++    request_id: &mut u64,
++) -> Option<Value> {
+     let result = send_cdp_command(
+         stream,
+         request_id,
+@@ -1438,8 +1483,7 @@ async fn evaluate_page_hint(
+         }),
+     )
+     .await?;
+-    let raw_value = result.pointer("/result/value")?;
+-    Some(parse_page_hint(raw_value))
++    result.pointer("/result/value").cloned()
+ }
+ 
+ fn reject_pending_wheel_commands(wheel_rx: &mut mpsc::Receiver<WheelCommand>) {
+@@ -2728,6 +2772,25 @@ mod tests {
+         assert!(js.contains("recentFrame || recentProgress || recentPlaying || recentSeeked"));
+     }
+ 
++    #[test]
++    fn build_video_probe_js_returns_the_chosen_videos_counters() {
++        let js = build_video_probe_js(false, DEFAULT_SCROLL_PAUSE_WINDOW_MS, 0);
++        assert!(js.contains("playback: readPlayback(v, state),"));
++        assert!(js.contains("playback: best ? best.playback : null,"));
++        assert!(js.contains("quality.droppedVideoFrames"));
++        assert!(js.contains("doc: count(performance.timeOrigin),"));
++        assert!(js.contains("state.presentedFrames = presentedFrames;"));
++        // The counters travel beside the hint and never change what it says.
++        let with = json!({ "visible": true, "regionKind": "video",
++            "region": { "x": 10, "y": 20, "w": 640, "h": 360 },
++            "playback": { "id": 1, "total": 9, "dropped": 0, "presented": 9, "timeMs": 300 } });
++        let mut without = with.clone();
++        without.as_object_mut().unwrap().remove("playback");
++        assert_eq!(parse_page_hint(&with), parse_page_hint(&without));
++        assert!(page_video::PagePlayback::parse(&with).is_some());
++        assert!(page_video::PagePlayback::parse(&without).is_none());
++    }
++
+     #[test]
+     fn build_video_probe_js_uses_full_visible_viewport_width() {
+         let js = build_video_probe_js(false, DEFAULT_SCROLL_PAUSE_WINDOW_MS, 0);
+diff --git a/code/apps/bpane-host/src/cdp_video/page_video.rs b/code/apps/bpane-host/src/cdp_video/page_video.rs
+new file mode 100644
+index 0000000..62e1cbe
+--- /dev/null
++++ b/code/apps/bpane-host/src/cdp_video/page_video.rs
+@@ -0,0 +1,321 @@
++//! What the page's own `<video>` element counted, as one line a minute with
++//! BPANE_VIDEO_STATS=1.
++//!
++//! The probe script already reads the element's playback quality and its
++//! presented-frame callback to tell a playing video from a still one. With
++//! the answer it now returns those counters for the video it chose, and this
++//! adds up their increase between two consecutive answers for the same
++//! element: frames the element counted and the ones it dropped, frames it
++//! handed to the compositor, and how far the media time and the clock moved
++//! meanwhile. Frames per media second is the video's own rate; a growing
++//! `dropped` is Chromium discarding decoded frames, for a decoder that is too
++//! slow or for a display that refreshes less often than the video. Numbers
++//! only: no address, title or content of the page.
++
++use std::time::Instant;
++
++use serde_json::Value;
++
++/// The counters of the video a probe answer chose.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(super) struct PagePlayback {
++    /// Counts the elements the probe script met in this document.
++    id: u64,
++    /// The document's time origin: element numbers restart in each document.
++    doc: Option<u64>,
++    /// `totalVideoFrames` and `droppedVideoFrames` of the element.
++    total: Option<u64>,
++    dropped: Option<u64>,
++    /// `presentedFrames` of its last video frame callback.
++    presented: Option<u64>,
++    /// `currentTime` in milliseconds.
++    time_ms: Option<u64>,
++}
++
++impl PagePlayback {
++    /// The `playback` member of a probe answer; `None` when it chose no video.
++    pub(super) fn parse(raw: &Value) -> Option<Self> {
++        let playback = raw.get("playback")?.as_object()?;
++        let count = |key: &str| playback.get(key).and_then(Value::as_u64);
++        Some(Self {
++            id: count("id")?,
++            doc: count("doc"),
++            total: count("total"),
++            dropped: count("dropped"),
++            presented: count("presented"),
++            time_ms: count("timeMs"),
++        })
++    }
++}
++
++/// Increases since the last line.
++#[derive(Debug, Default)]
++pub(super) struct PageVideoStats {
++    /// Answers that continued the previous one's element.
++    samples: u32,
++    frames: u64,
++    dropped: u64,
++    presented: u64,
++    /// Whether any answer carried the presented-frame count.
++    presented_seen: bool,
++    media_ms: u64,
++    play_ms: u64,
++    last: Option<(Instant, PagePlayback)>,
++}
++
++impl PageVideoStats {
++    /// Records a probe answer. One without a video ends the run: the next
++    /// video answer starts anew and adds nothing.
++    pub(super) fn sample(&mut self, playback: Option<PagePlayback>, now: Instant) {
++        let previous = self.last.take();
++        let Some(playback) = playback else {
++            return;
++        };
++        self.last = Some((now, playback));
++        let Some((then, before)) = previous else {
++            return;
++        };
++        if (before.id, before.doc) != (playback.id, playback.doc) {
++            return;
++        }
++        // A counter that went backwards belongs to a new source in the same
++        // element: nothing to add until the next answer.
++        let increase = |now: Option<u64>, before: Option<u64>| now?.checked_sub(before?);
++        let wall_ms =
++            u64::try_from(now.saturating_duration_since(then).as_millis()).unwrap_or(u64::MAX);
++        self.samples += 1;
++        self.play_ms = self.play_ms.saturating_add(wall_ms);
++        // The page chooses these numbers; a sum of them must not overflow.
++        let add = |sum: &mut u64, more: Option<u64>| *sum = sum.saturating_add(more.unwrap_or(0));
++        add(&mut self.frames, increase(playback.total, before.total));
++        add(
++            &mut self.dropped,
++            increase(playback.dropped, before.dropped),
++        );
++        if let Some(presented) = increase(playback.presented, before.presented) {
++            add(&mut self.presented, Some(presented));
++            self.presented_seen = true;
++        }
++        // Media time that ran away from the clock is a seek, not playback;
++        // sixteen times the clock covers every playback rate a browser allows.
++        if let Some(media_ms) = increase(playback.time_ms, before.time_ms) {
++            if media_ms <= wall_ms.saturating_mul(16).saturating_add(250) {
++                add(&mut self.media_ms, Some(media_ms));
++            }
++        }
++    }
++
++    /// The line for what was added since the last one, and a fresh start
++    /// that still continues the last answer; `None` when nothing was added.
++    pub(super) fn take_line(&mut self) -> Option<String> {
++        let taken = std::mem::replace(
++            self,
++            Self {
++                last: self.last,
++                ..Self::default()
++            },
++        );
++        if taken.samples == 0 {
++            return None;
++        }
++        let presented = if taken.presented_seen {
++            taken.presented.to_string()
++        } else {
++            "na".to_owned()
++        };
++        Some(format!(
++            "page video: samples={} frames={} dropped={} presented={} mediaMs={} playMs={}",
++            taken.samples, taken.frames, taken.dropped, presented, taken.media_ms, taken.play_ms
++        ))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::{Duration, Instant};
++
++    use serde_json::json;
++
++    use super::{PagePlayback, PageVideoStats};
++
++    fn playback(id: u64, total: u64, dropped: u64, presented: u64, time_ms: u64) -> PagePlayback {
++        PagePlayback {
++            id,
++            doc: None,
++            total: Some(total),
++            dropped: Some(dropped),
++            presented: Some(presented),
++            time_ms: Some(time_ms),
++        }
++    }
++
++    #[test]
++    fn parse_reads_the_counters_and_tolerates_missing_ones() {
++        let full = json!({ "visible": true, "playback":
++            { "id": 3, "total": 1200, "dropped": 7, "presented": 1100, "timeMs": 40000 } });
++        assert_eq!(
++            PagePlayback::parse(&full),
++            Some(playback(3, 1200, 7, 1100, 40_000))
++        );
++        let partial = json!({ "playback": { "id": 1, "total": 5, "dropped": null, "presented": null, "timeMs": 2 } });
++        assert_eq!(
++            PagePlayback::parse(&partial),
++            Some(PagePlayback {
++                id: 1,
++                doc: None,
++                total: Some(5),
++                dropped: None,
++                presented: None,
++                time_ms: Some(2),
++            })
++        );
++        for none in [
++            json!({ "visible": true }),
++            json!({ "playback": null }),
++            json!({ "playback": { "total": 5 } }),
++            json!({ "playback": { "id": -1, "total": 5 } }),
++            json!({ "playback": { "id": "1" } }),
++            json!(null),
++        ] {
++            assert_eq!(PagePlayback::parse(&none), None, "{none}");
++        }
++        // A count that is negative, fractional or text is left out, not guessed.
++        let odd = json!({ "playback": { "id": 2, "total": -4, "dropped": 1.5, "presented": "9", "timeMs": 10 } });
++        assert_eq!(
++            PagePlayback::parse(&odd),
++            Some(PagePlayback {
++                id: 2,
++                doc: None,
++                total: None,
++                dropped: None,
++                presented: None,
++                time_ms: Some(10),
++            })
++        );
++    }
++
++    #[test]
++    fn the_same_element_number_in_another_document_is_another_video() {
++        let start = Instant::now();
++        let at = |ms: u64| start + Duration::from_millis(ms);
++        let in_doc = |doc: u64, total: u64| PagePlayback {
++            doc: Some(doc),
++            ..playback(1, total, 0, total, total * 33)
++        };
++        assert_eq!(
++            PagePlayback::parse(
++                &json!({ "playback": { "id": 1, "doc": 1700000000123u64, "total": 5 } })
++            )
++            .and_then(|playback| playback.doc),
++            Some(1_700_000_000_123)
++        );
++        let mut stats = PageVideoStats::default();
++        stats.sample(Some(in_doc(10, 300)), at(0));
++        // Another tab, or the same tab after a navigation: far more frames, same number.
++        stats.sample(Some(in_doc(20, 36_000)), at(80));
++        assert_eq!(stats.take_line(), None);
++        stats.sample(Some(in_doc(20, 36_002)), at(160));
++        assert_eq!(
++            stats.take_line().as_deref(),
++            Some("page video: samples=1 frames=2 dropped=0 presented=2 mediaMs=66 playMs=80")
++        );
++    }
++
++    #[test]
++    fn sums_of_what_the_page_claims_do_not_overflow() {
++        let start = Instant::now();
++        let at = |ms: u64| start + Duration::from_millis(ms);
++        let claim = |total: u64| PagePlayback {
++            time_ms: Some(0),
++            ..playback(1, total, total, total, 0)
++        };
++        let mut stats = PageVideoStats::default();
++        for (n, total) in [0, u64::MAX - 1, 0, u64::MAX - 1].into_iter().enumerate() {
++            stats.sample(Some(claim(total)), at(n as u64 * 80));
++        }
++        let max = u64::MAX;
++        assert_eq!(
++            stats.take_line(),
++            Some(format!(
++                "page video: samples=3 frames={max} dropped={max} presented={max} mediaMs=0 playMs=240"
++            ))
++        );
++    }
++
++    #[test]
++    fn adds_the_increase_between_answers_for_the_same_video() {
++        let start = Instant::now();
++        let at = |ms: u64| start + Duration::from_millis(ms);
++        let mut stats = PageVideoStats::default();
++        assert_eq!(stats.take_line(), None);
++        stats.sample(Some(playback(1, 100, 0, 90, 5000)), at(0));
++        // One answer alone adds nothing: there is no increase yet.
++        assert_eq!(stats.take_line(), None);
++        stats.sample(Some(playback(1, 102, 0, 92, 5080)), at(80));
++        stats.sample(Some(playback(1, 105, 1, 94, 5160)), at(160));
++        assert_eq!(
++            stats.take_line().as_deref(),
++            Some("page video: samples=2 frames=5 dropped=1 presented=4 mediaMs=160 playMs=160")
++        );
++        // The next line continues from the last answer and counts nothing twice.
++        stats.sample(Some(playback(1, 107, 1, 96, 5240)), at(240));
++        assert_eq!(
++            stats.take_line().as_deref(),
++            Some("page video: samples=1 frames=2 dropped=0 presented=2 mediaMs=80 playMs=80")
++        );
++        assert_eq!(stats.take_line(), None);
++    }
++
++    #[test]
++    fn an_answer_without_video_or_another_video_starts_anew() {
++        let start = Instant::now();
++        let at = |ms: u64| start + Duration::from_millis(ms);
++        let mut stats = PageVideoStats::default();
++        stats.sample(Some(playback(1, 100, 0, 100, 1000)), at(0));
++        stats.sample(None, at(80));
++        // Paused for a minute: neither its frames nor its time are counted.
++        stats.sample(Some(playback(1, 400, 9, 400, 9000)), at(60_000));
++        assert_eq!(stats.take_line(), None);
++        stats.sample(Some(playback(2, 3, 0, 3, 100)), at(60_080));
++        assert_eq!(stats.take_line(), None);
++        stats.sample(Some(playback(2, 5, 0, 5, 180)), at(60_160));
++        assert_eq!(
++            stats.take_line().as_deref(),
++            Some("page video: samples=1 frames=2 dropped=0 presented=2 mediaMs=80 playMs=80")
++        );
++    }
++
++    #[test]
++    fn a_new_source_a_seek_and_missing_counters_add_nothing_wrong() {
++        let start = Instant::now();
++        let at = |ms: u64| start + Duration::from_millis(ms);
++        let mut stats = PageVideoStats::default();
++        stats.sample(Some(playback(1, 900, 4, 800, 30_000)), at(0));
++        // The element got a new source: its counters restarted.
++        stats.sample(Some(playback(1, 2, 0, 2, 70)), at(80));
++        // A seek forward by a minute within 80 ms, and one backwards.
++        stats.sample(Some(playback(1, 4, 0, 4, 60_070)), at(160));
++        stats.sample(Some(playback(1, 6, 0, 6, 10_000)), at(240));
++        // Double speed is playback, not a seek.
++        stats.sample(Some(playback(1, 10, 0, 8, 10_160)), at(320));
++        assert_eq!(
++            stats.take_line().as_deref(),
++            Some("page video: samples=4 frames=8 dropped=0 presented=6 mediaMs=160 playMs=320")
++        );
++
++        let bare = |total: u64| PagePlayback {
++            id: 7,
++            doc: None,
++            total: Some(total),
++            dropped: None,
++            presented: None,
++            time_ms: None,
++        };
++        stats.sample(Some(bare(10)), at(400));
++        stats.sample(Some(bare(13)), at(480));
++        assert_eq!(
++            stats.take_line().as_deref(),
++            Some("page video: samples=1 frames=3 dropped=0 presented=na mediaMs=0 playMs=80")
++        );
++    }
++}
+diff --git a/code/apps/bpane-host/src/cdp_video/probe_stats.rs b/code/apps/bpane-host/src/cdp_video/probe_stats.rs
+index 1d28a32..c5fe353 100644
+--- a/code/apps/bpane-host/src/cdp_video/probe_stats.rs
++++ b/code/apps/bpane-host/src/cdp_video/probe_stats.rs
+@@ -7,6 +7,7 @@
+ 
+ use std::time::{Duration, Instant};
+ 
++use super::page_video::{PagePlayback, PageVideoStats};
+ use super::{HintRegionKind, PageHintState};
+ 
+ const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+@@ -41,6 +42,8 @@ pub(super) struct ProbeStats {
+     stale_gaps: u32,
+     max_gap: Duration,
+     last_video: Option<Instant>,
++    /// What the followed page's own video element counted (page_video.rs).
++    page: PageVideoStats,
+ }
+ 
+ impl ProbeStats {
+@@ -81,12 +84,23 @@ impl ProbeStats {
+         }
+     }
+ 
++    /// Records the page's video counters from a probe answer; `None` when
++    /// the answer chose no video.
++    pub(super) fn page_sample(&mut self, playback: Option<PagePlayback>) {
++        if self.enabled {
++            self.page.sample(playback, Instant::now());
++        }
++    }
++
+     /// Logs and restarts the counters once a minute while enabled.
+     pub(super) fn report_if_due(&mut self) {
+         if let Some(line) = self.report_at(Instant::now()) {
+             // Warning level so that a deployment's RUST_LOG=warn shows it; it
+             // is printed only when the operator asked for it.
+             tracing::warn!(target: "bpane_video_stats", "{line}");
++            if let Some(line) = self.page.take_line() {
++                tracing::warn!(target: "bpane_video_stats", "{line}");
++            }
+         }
+     }
+ 
+@@ -116,6 +130,7 @@ impl ProbeStats {
+             enabled: true,
+             since: Some(now),
+             last_video: self.last_video,
++            page: std::mem::take(&mut self.page),
+             ..Self::default()
+         };
+         Some(line)

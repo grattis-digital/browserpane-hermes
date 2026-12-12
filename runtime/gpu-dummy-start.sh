@@ -56,6 +56,8 @@ for attempt in $(seq 1 150); do
   sleep 0.2
 done
 [ "$ready" = 1 ] || { echo 'GPU lease display did not become ready' >&2; exit 1; }
+# Before the instance marker: the browser waits for that marker and reads the key map once.
+bash /app/gpu-keymap.sh
 read -r generation < /proc/sys/kernel/random/uuid
 xprop -root -f _BPANE_X11_INSTANCE 8s -set _BPANE_X11_INSTANCE "$generation"
 bpane-vulkan-probe --listen &

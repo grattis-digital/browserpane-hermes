@@ -94,6 +94,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /tmp/.X11-unix && chown 10000:10000 /tmp/.X11-unix && chmod 1770 /tmp/.X11-unix
 COPY native/gpu-dummy/xorg.conf /etc/X11/bpane.conf
+COPY runtime/gpu-keymap.sh /app/gpu-keymap.sh
 USER 10000:10000
 ENV HOME=/tmp DISPLAY=:99
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/lib/xorg/Xorg", ":99", "-config", "/etc/X11/bpane.conf", "-logfile", "/tmp/Xorg.log", "-nolisten", "tcp", "-noreset", "-nocursor", "-ac"]

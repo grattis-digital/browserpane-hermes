@@ -326,7 +326,10 @@ No service mounts the Docker socket, uses host networking, or receives privilege
 mode. The default has no GPU devices; the separate opt-in is described below.
 Chromium and Hermes run as UID/GID10000. Chromium's strict
 namespace sandbox, explicit seccomp profile, dropped capabilities and
-`no-new-privileges` remain enabled. If sandbox startup fails, diagnose host
+`no-new-privileges` remain enabled. The bundle passes Chromium no sandbox flag:
+with user namespaces available Chromium chooses the namespace sandbox by
+itself, and the setuid helper its package ships cannot gain privileges under
+`no-new-privileges` and is not used. If sandbox startup fails, diagnose host
 support; do not switch to `--no-sandbox`. Caddy uses its image's default user
 with all capabilities dropped except `NET_BIND_SERVICE`, required by that image's
 executable file capability even when listening on port8443, and no-new-privileges.
@@ -562,6 +565,58 @@ it when its browser is gone. A hidden viewer that stays connected keeps its
 input rights, as before. A malformed message is dropped by the gateway and
 never reaches the host or the GPU worker; the host's command to the worker is
 built from a validated message only.
+
+
+## Viewer video reports
+
+A viewer that receives video sends the gateway a fixed-size message with its
+own counts of it (datagrams, decoded and drawn pictures, drops by reason and a
+few longest times), every ten seconds and when its page is hidden. It travels
+on the viewer's existing session; no listener, port, route or
+credential is added, and a viewer that may only watch may send it too.
+
+The message grants and changes nothing. The gateway never forwards it to the
+host, replies to nothing and takes no decision from it: bitrate, pacing and
+what any viewer receives are untouched. Without `BPANE_VIDEO_STATS=1` it is
+decoded and dropped. With the setting each report becomes one log line beside
+the gateway's own counts for that viewer.
+
+What a viewer sends is untrusted. The message has one length and holds one
+flag and 24 unsigned 32-bit numbers; any other length or flag value is
+dropped, and for a viewer on the negotiated protocol ends its connection like
+any malformed frame. The line is built from those numbers and the gateway's
+own, so it has a bounded length and no text of the viewer's. At most twelve
+lines a minute are written per connection, each shorter than 1.2 kB, which
+bounds what one viewer can add to the log; a viewer can still write false
+numbers there, which is why the line is a diagnostic and nothing reads it back. The
+log gains per-viewer timing detail (round-trip estimate, how evenly video
+arrived) under a connection number, not an address or an identity.
+
+The same setting makes the host log what the front tab's video element counted
+(`page video:`): frame counts and playback time only, read by the probe script
+that already runs in that page; no address, title or content. A page can make
+its video element claim any counts; they are added up without overflow and
+written as numbers, and nothing acts on them.
+
+## Viewer status line
+
+The viewer page asks its session for a ping to the display host once a second
+instead of every five, and times the answers to say how far behind its picture
+is. A viewer could always send pings; the host answers each with thirteen
+bytes, and nothing else acts on them. The bootstrap answer gains one number,
+`wokeMs`: how long the resting browser took to wake for this viewer, 0 when it
+was awake or idle suspend is off. Whoever may bootstrap, which is whoever can
+reach the viewer, thereby learns whether the browser was resting; the same
+caller already wakes it by asking.
+
+In GPU mode, which admits one viewer, the viewer server reads the gateway's
+loopback `/viewer-presence` count before it issues a ticket. With a viewer
+connected the answer is `{"otherViewers": n}` and nothing else: no ticket, and
+no wake. The same caller thereby learns that a viewer is connected, and how
+many; before, it learned the same from the gateway refusing its connection.
+This is a courtesy, not admission control: the gateway still enforces the
+limit, and a ticket issued a moment before another viewer connects is refused
+there as before.
 
 ## Persistent data and shared files
 

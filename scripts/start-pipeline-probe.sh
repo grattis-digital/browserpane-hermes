@@ -13,6 +13,7 @@ capture_args=()
 case "${BPANE_EXPERIMENTAL_DAMAGE_READBACK:-0}" in 0|1) ;; *) echo 'Damage readback flag must be 0 or 1' >&2; exit 64 ;; esac
 case "${BPANE_EXPERIMENTAL_DAMAGE_ANALYSIS:-0}" in 0|1) ;; *) echo 'Damage analysis flag must be 0 or 1' >&2; exit 64 ;; esac
 case "${BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS:-0}" in 0|1) ;; *) echo 'Hidden-viewer pause flag must be 0 or 1' >&2; exit 64 ;; esac
+case "${BPANE_VIDEO_STATS:-0}" in 0|1) ;; *) echo 'Video stats flag must be 0 or 1' >&2; exit 64 ;; esac
 if [ -n "${BPANE_SCROLL_COPY_QUANTUM_PX:-}" ]; then
   if ! [[ "$BPANE_SCROLL_COPY_QUANTUM_PX" =~ ^[0-9]+$ ]] || [ "$BPANE_SCROLL_COPY_QUANTUM_PX" -gt 512 ]; then
     echo 'BPANE_SCROLL_COPY_QUANTUM_PX must be an integer from 0 to 512' >&2; exit 64
@@ -52,7 +53,8 @@ fi
   -e BPANE_EXPERIMENTAL_DAMAGE_READBACK="${BPANE_EXPERIMENTAL_DAMAGE_READBACK:-0}" \
   -e BPANE_EXPERIMENTAL_DAMAGE_ANALYSIS="${BPANE_EXPERIMENTAL_DAMAGE_ANALYSIS:-0}" \
   -e BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS="${BPANE_GATEWAY_PAUSE_HIDDEN_VIEWERS:-0}" \
-  -e BPANE_CHROMIUM_SANDBOX_MODE=strict -e BPANE_CHROMIUM_EXTRA_FLAGS=--disable-setuid-sandbox \
+  -e BPANE_VIDEO_STATS="${BPANE_VIDEO_STATS:-0}" \
+  -e BPANE_CHROMIUM_SANDBOX_MODE=strict \
   -e BPANE_CHROMIUM_DEBUG_ADDRESS=127.0.0.1 -e RUST_LOG=warn \
   "$probe_image"
 for attempt in $(seq 1 90); do

@@ -76,12 +76,18 @@ test('rendered default Compose publishes only loopback HTTPS and direct QUIC', {
   assert.equal(environment.BPANE_BACKGROUND_TABS, 'throttle');
 });
 
-test('tracked capture defaults match pinned upstream without copying its initial browsing URL', async () => {
+test('tracked capture defaults match pinned upstream, but for the capture rate, without copying its initial browsing URL', async () => {
   const defaults = await readFile('runtime/host-runtime.env', 'utf8');
   const upstream = await readFile('upstream/deploy/host-runtime.env', 'utf8');
   const assignments = (text: string) => new Map(text.split('\n').filter(line => /^[A-Z_]+=/.test(line))
     .map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
-  for (const [key, value] of assignments(defaults)) assert.equal(value, assignments(upstream).get(key), key);
+  // The bundle's one deliberate difference: the software video encoder grabs 30 pictures a second, not 60.
+  const differs = new Map([['BPANE_FPS', { bundle: '30', upstream: '60' }]]);
+  for (const [key, value] of assignments(defaults)) {
+    const known = differs.get(key);
+    assert.equal(value, known?.bundle ?? assignments(upstream).get(key), key);
+    if (known) assert.equal(assignments(upstream).get(key), known.upstream, `${key} upstream`);
+  }
   assert(!defaults.includes('BPANE_URL='));
   assert(!defaults.includes('RUST_LOG='));
 });

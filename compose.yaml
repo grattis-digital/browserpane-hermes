@@ -18,7 +18,6 @@ services:
       BPANE_URL: about:blank
       BPANE_DEVICE_SCALE: "1"
       BPANE_CHROMIUM_SANDBOX_MODE: strict
-      BPANE_CHROMIUM_EXTRA_FLAGS: --disable-setuid-sandbox
       BPANE_CHROMIUM_DEBUG_ADDRESS: 127.0.0.1
       BPANE_CDP_PROXY_ENABLE: "0"
       BPANE_MCP_MODE: ${BPANE_MCP_MODE:-compact}

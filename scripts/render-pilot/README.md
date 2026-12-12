@@ -503,7 +503,8 @@ side lacks as `null`), `perSecond`, the owner's resource deltas and a fixed
 end counted, not whether the host chose the video path. That is the host's
 and the display's decision and is in their logs; with `BPANE_VIDEO_STATS=1`
 the lines `video hint probe:`, `GPU video hints:` and `GPU video gate:` say
-why (see `docs/GPU_LIVE_TEST.md`, "Where video frames are lost"). In `cpu`
+why, and `page video:` and `viewer video:` hold what the page and this viewer
+counted (see `docs/GPU_LIVE_TEST.md`, "Where video frames are lost"). In `cpu`
 mode the region needs `BPANE_H264_MODE=video_tiles` (the bundle's value); in
 `gpu-tail` mode it needs the video layer (`compose.gpu-video.yaml`). Without either the
 video is carried as tiles and the viewer's video counters stay at zero.

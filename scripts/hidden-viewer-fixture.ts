@@ -52,12 +52,13 @@ export class HiddenViewerFixture {
     this.containerId = containerId; this.token = token;
   }
 
-  open(colour: Rgb): void {
+  /** `extra` is appended to the page: markup and script of a check that needs more than the colour. */
+  open(colour: Rgb, extra = ''): void {
     const html = `<!doctype html><title>hidden viewer fixture</title>
 <body style="margin:0;height:100vh;background:rgb(${colour.join(',')})">
 <div id=n style="position:fixed;left:16px;top:16px;font:32px sans-serif;background:#fff">0</div>
 <script>window.__hiddenFixtureToken=${JSON.stringify(this.token)};window.__clicks=0;let i=0;
-setInterval(()=>{n.textContent=String(++i)},250);addEventListener('mousedown',()=>window.__clicks++);</script>`;
+setInterval(()=>{n.textContent=String(++i)},250);addEventListener('mousedown',()=>window.__clicks++);</script>${extra}`;
     this.targetId = this.remote<string>('create', { url: 'data:text/html;base64,' + Buffer.from(html).toString('base64') });
   }
 
