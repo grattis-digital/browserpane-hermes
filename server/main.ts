@@ -8,6 +8,7 @@ import { GpuCaptureHealth } from './gpu-capture-health.ts';
 import { GpuFallback } from './gpu-fallback.ts';
 import { IdleSuspendClient } from './idle-suspend/client.ts';
 import { IdleSuspendProtocol } from './idle-suspend/protocol.ts';
+import { ViewerBootstrap } from './viewer-bootstrap.ts';
 
 const { base, origin, gatewayUrl } = RuntimeSettings.fromEnvironment(process.env);
 const admin = new GatewayAdmin({ gatewayUrl, certHashUrl: `${base}/cert-hash` });
@@ -17,6 +18,8 @@ const healthBody = GpuFallback.health(await GpuFallback.reason());
 const agentSocket = RuntimeSettings.agentSocket(process.env, RuntimeSettings.defaultAgentSocket); // as the gateway's
 // BPANE_IDLE_SUSPEND_AFTER_S: a viewer's bootstrap wakes a resting browser, and health asks the controller about it.
 const idleSuspend = RuntimeSettings.idleSuspendSeconds(process.env) > 0 ? new IdleSuspendClient() : undefined;
+// The GPU capture path serves one viewer (its acknowledgements pace the capture), and the gateway refuses a second.
+const singleViewer = process.env.BPANE_GPU_TAIL === '1';
 const files = new Map<string, readonly [path: string, type: string]>([
   ['/', ['/app/dist/index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['/app/dist/app.js', 'text/javascript; charset=utf-8']],
@@ -42,11 +45,12 @@ const server = createServer(async (request, response) => {
       response.writeHead(403).end(); return;
     }
     try {
-      // The viewer connects right after this reply: its first picture needs a running browser.
-      await idleSuspend?.wake('viewer');
-      const result = await admin.bootstrap();
+      const answer = await ViewerBootstrap.answer({
+        singleViewer, connectedViewers: () => admin.connectedViewers(), ticket: () => admin.bootstrap(),
+        ...(idleSuspend ? { wake: () => idleSuspend.wake('viewer') } : {}),
+      });
       response.setHeader('Content-Type', 'application/json');
-      response.end(JSON.stringify(result));
+      response.end(JSON.stringify(answer));
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       response.writeHead(503).end('Browser gateway is starting; please reconnect');

@@ -148,7 +148,10 @@ not billed-token counts or Pi hardware results. See [Pane MCP v1](docs/COMPACT_M
 `test-viewer.ts` owns a separate tmpfs-only container and fixed loopback ports
 18090/TCP and 24433/UDP. It refuses an existing `browserpane-pipeline-viewer`
 container. It checks complete settled RGBA against direct X11 capture, including
-scroll reversals, cache loss, decode faults and actual display geometry. Retained
+scroll reversals, cache loss, decode faults and actual display geometry. A
+checkpoint compares only while two X11 captures around the viewer's picture are
+equal; a reference that keeps changing is waited for, for at most eight seconds,
+and does not use up the four comparisons. Retained
 copy coverage requires nonempty GPU blits for WebGL or nonempty main-canvas
 Canvas2D copies for the auto-selected backend; the separate WebGL gate remains.
 The display check covers local density, fixed sizes, ownership, odd geometry and
@@ -167,6 +170,25 @@ without), and that the picture and a click are current soon after showing. It
 accepts only a running container labelled `browserpane.test=pipeline` with
 `BPANE_PIPELINE_TEST=1`, no mounts and loopback-only ports, opens one token-marked
 fixture tab in it and closes only that tab.
+
+The harness also sets `BPANE_VIDEO_STATS=1` and runs `check-video-report.ts`
+last (`npm run test:video-report -- <container>`). With the same container
+rules, it plays a synthetic canvas-stream video in a token-marked tab, watches
+it with a real viewer and requires the `viewer video:` line for an interval
+and for hiding the viewer, and the host's `page video:` line, each in its
+exact shape and with counts that fit together; it waits up to 80 s for the
+host's once-a-minute line. Against a container without the setting it
+requires that none of these lines appear. The viewer's decoded count is
+checked only where the test browser can decode H.264, and its drawn count only
+where that browser also gets animation frames (a headless browser on a machine
+whose display sleeps gets none; the report says which with `viewerAnimates`).
+
+`check-viewer-status.ts` runs after it (`npm run test:viewer-status -- <container>`),
+with the same container rules. It waits for a ready status line with answered
+pings, stops the display host inside the test container with `SIGSTOP` for four
+seconds and requires the line to say how far behind the picture is, then
+continues the host and requires the line to be ready again. It always
+continues the host before it ends.
 
 Scroll setup requires one genuine viewer click witnessed by the owned page, with
 content focus and no scroll displacement. Each wheel sequence then waits for its

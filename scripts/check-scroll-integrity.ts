@@ -220,10 +220,15 @@ function compare(expected: Buffer, actual: Buffer, width: number, height: number
   }
   return { pixels, tiles:[...tiles], bounds:pixels?{minX,minY,maxX,maxY}:null, examples, expectedHash:hash(expected),actualHash:hash(actual) };
 }
+// How long the X11 picture may keep changing before a checkpoint gives up. A loaded machine can still be painting what
+// a held scrollbar drag exposed; that is the page settling, not the pipeline, and must not use up the comparisons.
+const MOVING_REFERENCE_MS=8000;
 async function checkpoint(name: string): Promise<Checkpoint> {
   await delay(450);
   let last: PendingCheckpoint | undefined;
-  for(let attempt=0;attempt<4;attempt++) {
+  let movingReferences=0;
+  const movingDeadline=performance.now()+MOVING_REFERENCE_MS;
+  for(let attempt=0;attempt<4;) {
     const first=await viewerPixels();
     const displayBefore=x11Size();
     const reference=x11Pixels(first.width,first.height);
@@ -232,8 +237,12 @@ async function checkpoint(name: string): Promise<Checkpoint> {
     const displayAfter=x11Size();
     if(first.width!==second.width || first.height!==second.height || !reference.equals(referenceAfter)
       || displayBefore.width!==displayAfter.width || displayBefore.height!==displayAfter.height) {
-      await delay(200); continue; // Reject moving truth, never compare unrelated frames.
+      // Reject moving truth, never compare unrelated frames.
+      movingReferences++;
+      if(performance.now()>movingDeadline) break;
+      await delay(200); continue;
     }
+    attempt++;
     last={name,width:first.width,height:first.height,...compare(reference,Buffer.from(second.data,'base64'),first.width,first.height),
       physicalDisplay:displayAfter,geometryMatches:first.width===displayAfter.width&&first.height===displayAfter.height,
       cache:second.cache,grid:second.grid,blits:second.blits,canvasCopies:second.canvasCopies,render:second.render,
@@ -242,13 +251,13 @@ async function checkpoint(name: string): Promise<Checkpoint> {
     if(last.pixels===0&&last.geometryMatches) break;
     await delay(250);
   }
-  assert(last,'X11 reference did not settle at '+name);
+  assert(last,`X11 reference did not settle at ${name} (${movingReferences} changing captures in ${MOVING_REFERENCE_MS} ms)`);
   last.pipeline=pipelineMetrics.observe(last.metricsSnapshot!); // set by the literal that assigned `last`
   delete last.metricsSnapshot;
   last.document = remote('eval',()=>({x:scrollX,y:scrollY,scrollHeight:document.documentElement.scrollHeight,innerHeight,nestedY:document.querySelector('#nested')?.scrollTop??null,
     focused:document.hasFocus(),input:window.__pipelineInputWitness}));
   checkpoints.push(last as Checkpoint); // document was attached on the previous statement
-  console.log(JSON.stringify({stage:name,mismatchedPixels:last.pixels,tiles:last.tiles.length,geometryMatches:last.geometryMatches,scrollCopies:last.cache.scrollCopies,cacheHits:last.cache.hits,batches:last.cache.batchesQueued,
+  console.log(JSON.stringify({stage:name,movingReferences,mismatchedPixels:last.pixels,tiles:last.tiles.length,geometryMatches:last.geometryMatches,scrollCopies:last.cache.scrollCopies,cacheHits:last.cache.hits,batches:last.cache.batchesQueued,
     document:{x:last.document.x,y:last.document.y,nestedY:last.document.nestedY,wheelEvents:last.document.input?.wheelEvents}}));
   if(last.pixels) await page!.screenshot({path:outputDir+'/'+label+'-'+name+'.png'});
   return last as Checkpoint; // same completed object that was published above

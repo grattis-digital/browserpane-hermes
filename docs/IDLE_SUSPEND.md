@@ -75,12 +75,32 @@ BPANE_BROWSER_RESUMED reason=tool resumeMs=3 restedSeconds=412
 `resumeMs` is the time from the first signal until DevTools answered.
 `devtools=unanswered` is appended when DevTools did not answer within 10 seconds.
 
+When the idle time is over and the browser still does not rest, the controller
+says what it waits for:
+
+```text
+BPANE_BROWSER_AWAKE idleSeconds=300 waiting=not-ready; Chromium does not rest: DevTools or the MCP engine does not answer
+```
+
+`waiting` is one of:
+
+- `presence`: the gateway cannot tell whether a viewer is present;
+- `hold`: a tool call, a download or an MCP attach is in progress;
+- `not-ready`: DevTools on 9222 or the MCP engine on 8931 does not answer;
+- `no-browser`: the wrapper's PID file names no running Chromium.
+
+The line is written once per idle period and once more when the cause changes.
+A tool call, a viewer's bootstrap or the end of a hold starts a new idle
+period. A present viewer writes no line: it restarts the idle time, so the
+rest is never overdue while it is there. `/viewer-presence` on the gateway's
+loopback port shows that case.
+
 ### Wake paths
 
 | Path | Trigger | Wait |
 | --- | --- | --- |
 | MCP `tools/call` | The compact engine asks the controller before running the call, and holds the browser awake until the call settles | The call waits for the resume |
-| Viewer `POST /bootstrap` | The viewer server wakes the browser before it issues the connect ticket | The bootstrap waits for the resume |
+| Viewer `POST /bootstrap` | The viewer server wakes the browser before it issues the connect ticket, and adds the time the resume took to its answer (`wokeMs`, 0 when the browser was awake) | The bootstrap waits for the resume; the viewer's status line then reads "waking the browser…" until the first picture. In GPU mode a bootstrap that finds another viewer connected gets no ticket and wakes nothing |
 | Viewer reconnecting with an earlier ticket (tickets stay valid for about five minutes) | The controller sees the gateway's count go above zero; it looks every 2 s while the browser rests | Up to about 2 s, during which the viewer shows the last picture |
 | Download | Each download holds the browser awake until it is saved | None |
 | MCP engine attach (start or restart) | Holds the browser awake for the attach | None |

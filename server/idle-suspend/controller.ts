@@ -19,6 +19,14 @@ export type IdleSuspendPorts = {
 };
 export type Lease = { readonly resumedMs: number; release(): void };
 type ResumeReason = WakeReason | 'viewer-connected' | 'browser-exited' | 'shutdown';
+/** What can keep a browser awake whose idle time is over. A present viewer is not one: it restarts the idle time. */
+type Obstacle = 'presence' | 'hold' | 'not-ready' | 'no-browser';
+const OBSTACLES: Readonly<Record<Obstacle, string>> = {
+  presence: 'the gateway cannot tell whether a viewer is present',
+  hold: 'a tool call, a download or an MCP attach is in progress',
+  'not-ready': 'DevTools or the MCP engine does not answer',
+  'no-browser': 'no running Chromium was found',
+};
 type State =
   | { readonly kind: 'awake' }
   | { readonly kind: 'resting'; readonly tree: FrozenTree; readonly since: number }
@@ -42,6 +50,8 @@ export class IdleSuspend {
   /** Bumped by every activity; a rest decided before the latest one is abandoned. */
   #generation = 0;
   #ticking = false;
+  /** The obstacle already logged for this idle period. */
+  #obstacle: Obstacle | undefined;
 
   constructor(idleSeconds: number, ports: IdleSuspendPorts) {
     if (!Number.isSafeInteger(idleSeconds) || idleSeconds < 1) throw new RangeError('idleSeconds must be a positive integer');
@@ -94,6 +104,14 @@ export class IdleSuspend {
   #touch(): void {
     this.#lastActivity = this.#ports.now();
     this.#generation += 1;
+    this.#obstacle = undefined;
+  }
+
+  /** Says once per idle period, and once more when the cause changes, why a browser whose idle time is over stays awake. */
+  #stayAwake(obstacle: Obstacle): void {
+    if (this.#obstacle === obstacle) return;
+    this.#obstacle = obstacle;
+    this.#ports.log(`BPANE_BROWSER_AWAKE idleSeconds=${this.#idleMs / 1000} waiting=${obstacle}; Chromium does not rest: ${OBSTACLES[obstacle]}`);
   }
 
   async #watchRest(state: State & { readonly kind: 'resting' }): Promise<void> {
@@ -107,11 +125,16 @@ export class IdleSuspend {
   async #considerRest(): Promise<void> {
     const generation = this.#generation;
     const viewers = await this.#ports.viewers();
-    if (viewers === undefined) return;
     const now = this.#ports.now();
-    if (viewers > 0) { this.#lastActivity = now; return; }
-    if (this.#holds || now - this.#lastActivity < this.#idleMs || this.#ports.stopping()) return;
-    if (!await this.#ports.ready()) return;
+    const due = now - this.#lastActivity >= this.#idleMs;
+    if (viewers === undefined) { if (due && !this.#ports.stopping()) this.#stayAwake('presence'); return; }
+    if (viewers > 0) { this.#lastActivity = now; this.#obstacle = undefined; return; }
+    if (!due || this.#ports.stopping()) return;
+    if (this.#holds) { this.#stayAwake('hold'); return; }
+    if (!await this.#ports.ready()) {
+      if (generation === this.#generation && !this.#ports.stopping()) this.#stayAwake('not-ready');
+      return;
+    }
     // Synchronous from here on: nothing can arrive between this last check and the freeze.
     if (generation !== this.#generation || this.#holds || this.#state.kind !== 'awake' || this.#ports.stopping()) return;
     this.#rest();
@@ -120,7 +143,8 @@ export class IdleSuspend {
   #rest(): void {
     let tree: FrozenTree | undefined;
     try { tree = this.#ports.tree.freeze(); } catch { this.#ports.log('Idle suspend could not read the browser processes; it stays awake.'); return; }
-    if (!tree) return;
+    if (!tree) { this.#stayAwake('no-browser'); return; }
+    this.#obstacle = undefined;
     try { this.#ports.marker.write(tree); }
     catch { this.#ports.tree.thaw(tree); this.#ports.log('Idle suspend could not record the frozen browser; it stays awake.'); return; }
     this.#state = { kind: 'resting', tree, since: this.#ports.now() };

@@ -37,6 +37,28 @@ export class GatewayAdmin {
     Object.assign(this, { fetchFn, readToken, api, gatewayUrl, certHashUrl });
     this.queue = Promise.resolve();
   }
+  /**
+   * Viewers connected to the gateway right now, visible or hidden, from its loopback `/viewer-presence` (which takes no
+   * token); undefined when the gateway cannot tell. Where the gateway admits one viewer, any count above 0 means that
+   * the next one is refused. A viewer that reconnects closes its old connection a moment before it asks, and the
+   * gateway may still count it: a count above 0 is read again, twice at most, before it is believed.
+   */
+  async connectedViewers(recheckMs = 250): Promise<number | undefined> {
+    for (let attempt = 0; ; attempt++) {
+      const viewers = await this.viewerCount();
+      if (!viewers || attempt >= 2) return viewers;
+      await new Promise(resolve => setTimeout(resolve, recheckMs));
+    }
+  }
+  private async viewerCount(): Promise<number | undefined> {
+    try {
+      const response = await this.fetchFn(`${this.api}/viewer-presence`, { method: 'GET', headers: {}, signal: AbortSignal.timeout(2000) });
+      if (!response.ok) return undefined;
+      const reply = await response.json();
+      const viewers: unknown = reply !== null && typeof reply === 'object' && 'viewers' in reply ? reply.viewers : undefined;
+      return typeof viewers === 'number' && Number.isSafeInteger(viewers) && viewers >= 0 ? viewers : undefined;
+    } catch { return undefined; }
+  }
   bootstrap(): Promise<BootstrapTicket> {
     const operation = this.queue.then(() => this.issueTicket());
     this.queue = operation.catch(() => {});

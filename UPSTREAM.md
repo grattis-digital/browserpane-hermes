@@ -14,7 +14,8 @@ remains; this is not a replacement streaming implementation.
 Reused without edits: Xorg dummy configuration, CSS extension,
 managed policies and Playwright MCP resolver. The host startup script additionally
 gets the private-listener patch. Tracked `runtime/host-runtime.env` retains the
-upstream capture/audio/codec values; single-browser display, startup URL and logging
+upstream capture/audio/codec values except `BPANE_FPS` (30 instead of 60, the
+rate of the software video encoder); single-browser display, startup URL and logging
 are explicit Compose overrides.
 `scripts/build.ts` bundles the patched client with no transport substitution.
 The audio worklet is copied unchanged alongside the bundle.

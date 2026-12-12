@@ -336,7 +336,7 @@ class RenderOwner:
             "-e", "BPANE_EXPERIMENTAL_DAMAGE_ANALYSIS=" + str(int(self.features["damageAnalysis"])),
             "-e", "BPANE_DEVICE_SCALE=1", "-e", "BPANE_URL=about:blank", "-e", "RUST_LOG=warn",
             *CustomChromium.environment(self.custom_chromium),
-            "-e", "BPANE_CHROMIUM_SANDBOX_MODE=strict", "-e", "BPANE_CHROMIUM_EXTRA_FLAGS=" + " ".join(["--disable-setuid-sandbox", *self.lab["chromiumFlags"]])])
+            "-e", "BPANE_CHROMIUM_SANDBOX_MODE=strict", "-e", "BPANE_CHROMIUM_EXTRA_FLAGS=" + " ".join(self.lab["chromiumFlags"])])
         self.ready("browser")
         self.owned("browser")
         self.refuse_fallback()

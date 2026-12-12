@@ -23,6 +23,8 @@
     "test:scroll": "node scripts/check-scroll-integrity.ts",
     "test:display": "node scripts/check-display-controls.ts",
     "test:hidden": "node scripts/check-hidden-viewer.ts",
+    "test:video-report": "node scripts/check-video-report.ts",
+    "test:viewer-status": "node scripts/check-viewer-status.ts",
     "test:runtime": "node scripts/test-runtime.ts",
     "test:background-tabs": "node scripts/check-background-tabs.ts",
     "test:mcp": "node scripts/check-compact-engine.ts && node scripts/check-bounded-multitab.ts && node scripts/check-click-completion.ts",

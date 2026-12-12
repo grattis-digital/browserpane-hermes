@@ -189,6 +189,71 @@ and the one session getter, so it applies with or without the viewer's
 session, heartbeat and acknowledgement patches. Backport the new cases in
 `nal.test.ts` and `session-video-decoder-runtime.test.ts` with it.
 
+Patch `0059-viewer-reports-its-video-counters.patch` changes the protocol
+crate, the gateway and the viewer together; apply it after `0053` and `0058`,
+whose visibility message and drop counters it builds on. It adds one control
+message from the viewer, `ControlMessage::ViewerVideoReport` (tag `0x0E`): one
+byte that says whether the page was just hidden, then 24 little-endian `u32`
+counters in the order of `ViewerVideoReport::counters` (protocol `types.rs`)
+and `VIDEO_REPORT_FIELDS` (client `video-report.ts`). The two lists are the
+wire format; change them together, and for any change of meaning take a new
+tag, because the message has no version. The gateway reads the message in
+`transport/ingress.rs` and never forwards it, as for `0053`: the host does
+not know the tag. `transport/video_report.rs` turns it into a `viewer video:`
+line when the gateway's environment has `BPANE_VIDEO_STATS=1` (read directly,
+as the host does, not through `config/gateway.rs`) and drops it otherwise; at
+most twelve lines a minute per connection are written. The gateway's own
+fields come from `DatagramStats` (`transport/bitrate.rs`), which now also
+keeps totals that the bitrate task's `take_counts` does not reset, and from
+`Connection::quic_connection().stats()`, so the patch depends on the `quinn`
+feature of `wtransport` that `0045` enabled. `IngressTaskContext` gains
+`video_report`. In the viewer, `VideoReportRuntime` (`video-report.ts`) sends
+the increase of the existing counters every ten seconds in which one of them
+moved, and once from the `visibilitychange` event before the visibility
+message; `GapMeter` counts long times between two drawn pictures
+(`session-video-display-runtime.ts`) and between two arriving NAL units
+(`session/bpane-session.ts`), and `SessionVideoDecoderRuntime` measures the
+time from a chunk to its picture. `VideoPresentationStats` gains
+`commitGaps55` and `commitGaps105`; the session option `reportVideoStats:
+false` turns the report off. Nothing a viewer draws changes. Backport
+`video-report.test.ts`, the new cases in `session.test.ts`,
+`session-video-display-runtime.test.ts` and
+`session-video-decoder-runtime.test.ts`, `transport/video_report_tests.rs` and
+the new cases in the protocol's `frame/tests/control.rs` with it.
+
+Patch `0060-page-video-counters-in-the-probe.patch` is host-only, follows
+`0057` and changes no wire format or setting. The probe script already read
+the video element's playback quality and its presented-frame callback to tell
+a playing video from a still one; its answer now also carries, for the video
+it chose, an element number, the document's time origin and the element's
+`totalVideoFrames`, `droppedVideoFrames`, last `presentedFrames` and media
+time (`playback`). The
+numbers travel beside the hint and are parsed separately
+(`cdp_video/page_video.rs`), so `PageHintState`, what the probe publishes and
+every consumer of it are unchanged. With `BPANE_VIDEO_STATS=1`
+`ProbeStats` adds up their increase between consecutive answers for the same
+element of the same document and writes a `page video:` line after its own
+once a minute; a switch of the followed target starts anew.
+`evaluate_page_hint_with_retry` now evaluates through the new
+`evaluate_page_value`. Backport the tests in `page_video.rs` and
+`build_video_probe_js_returns_the_chosen_videos_counters` with it.
+
+Patch `0061-viewer-times-its-pings.patch` is frontend-only and changes no
+wire format. The session already sent a ping every five seconds and the host
+already answered each with a pong that repeats its payload; the viewer ignored
+the answers. `SessionControlRuntime` now hands a pong (`0x05`) to the session,
+and `LinkRoundTrip` (`link-round-trip.ts`) times it against the ping with the
+same twelve payload bytes, so another viewer's answers cannot match.
+`BpaneSession.getLinkStats()` returns the last round trip, how long the oldest
+unanswered ping has waited and the number answered; an answer also ends the
+wait for every older ping, because the stream is ordered. The pong stays on
+the main reliable stream with the tiles (`0046` moves only cursor and audio),
+which is why a late one means that the picture is behind. The new session
+option `pingIntervalMs` (default 5000, at least 1000) lets a page ask for more
+frequent pings; this bundle's viewer page asks for 1000. Backport
+`link-round-trip.test.ts` and the new cases in
+`session-control-runtime.test.ts` and `session.test.ts` with it.
+
 Patch `0046-urgent-stream-for-cursor-and-audio.patch` changes the gateway and
 the viewer together but no frame format. The gateway sent every reliable frame
 on the one bidirectional stream, so a cursor or audio frame waited behind all
@@ -530,6 +595,9 @@ Paths below are relative to upstream `code/`. Host means
 | 0054 host pauses capture while no viewer sees | Host `message_dispatch/mod.rs`, `session.rs`, `tile_loop/{mod,pause,run,h264_region}.rs`, `gpu_tail.rs` | CPU tile capture stops while the gateway reports no viewer that can see; in GPU mode the message becomes the worker's picture command |
 | 0057 video hint follows the active tab and the worker frame size | Host `cdp_video.rs`, `cdp_video/{probe_stats,target_selection_tests,hint_retry_tests}.rs`, `gpu_video.rs`, `gpu_video_tests.rs`, `gpu_output.rs`, `gpu_tail.rs` | The probe follows the visible active tab with or without focus and stops scanning at it; GPU hints name the worker's frame size; opt-in `BPANE_VIDEO_STATS` lines and `BPANE_CDP_HINT_HOLD_MS` |
 | 0058 viewer counts why video was dropped | Client `nal.ts`, `session-video-decoder-runtime.ts`, `session/bpane-session.ts` and their tests | `getVideoDropStats()`: NAL reassembly counts and dropped frames by reason |
+| 0059 viewer reports its video counters | Protocol `types.rs`, `frame/control.rs`; gateway `transport/{video_report,ingress,egress,bitrate,negotiation,session_task,link_bench}.rs`, `transport.rs`; client `video-report.ts`, `protocol.ts`, `bpane-types.ts`, `session/bpane-session.ts`, `session-surface-runtime.ts`, `session-video-{decoder,display}-runtime.ts`, `render/video-presentation-stats.ts` and their tests | The viewer sends its video counters on the control channel; with `BPANE_VIDEO_STATS=1` the gateway logs them beside what it queued and what QUIC wrote, as `viewer video:` |
+| 0060 page video counters in the probe | Host `cdp_video.rs`, `cdp_video/{page_video,probe_stats}.rs` | With `BPANE_VIDEO_STATS=1` a `page video:` line a minute: frames the page's video element counted, dropped and presented, against media time and clock time |
+| 0061 viewer times its pings | Client `link-round-trip.ts`, `session-control-runtime.ts`, `session-runtime-factory.ts`, `session/bpane-session.ts`, `bpane-types.ts`, `bpane.ts` and their tests | `getLinkStats()`: round trip of the session's pings and how long an answer is overdue; option `pingIntervalMs` |
 
 Patch names are descriptive; use the actual ordered filenames, not this table,
 as the application manifest. The bundle sets the 0015 gateway API bind to loopback

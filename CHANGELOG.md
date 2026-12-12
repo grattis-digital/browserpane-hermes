@@ -1,5 +1,133 @@
 # Changelog
 
+## Unreleased — arrow keys reach the browser in GPU mode
+
+- In GPU mode the arrow keys, Home, End, the page keys, Insert, Delete, the
+  keypad's Enter and divide, right Ctrl, AltGr and the Meta keys did not
+  arrive in the browser as themselves: Up arrived as Print, Left as AltGr,
+  Down as the right Meta key, Right and Delete as nothing. Letters, digits
+  and the left modifiers were not affected, and neither was CPU mode.
+- The browser side injects a key as its Linux evdev number plus 8. The GPU
+  display's X server has no input devices and does not look for any, and
+  such an Xorg starts with its older key numbering, in which those keys sit
+  on other numbers. CPU mode's X server looks for devices and therefore
+  starts with the evdev numbering.
+- `runtime/gpu-keymap.sh` now sets the evdev key map in the display container
+  and fails the start if it did not take. It runs once the display is ready
+  and before the instance marker the browser waits for. The fix is in the
+  display image (`Dockerfile.gpu-dummy`); the browser image is unchanged.
+- The hardware-free display check runs the step against a real Xorg and
+  compares eighteen keys; a unit test holds its place in the start script.
+
+## Unreleased — CI tells a wait for Raspberry Pi's Chromium apart from stale pins
+
+- The decode image refuses a base image whose Chromium release differs from
+  the pinned Raspberry Pi rebuild. After a Debian security update there is no
+  rebuild to pin for a while, and the arm64 job stopped at that step, skipping
+  its runtime, Hermes and viewer steps.
+- `scripts/check-gpu-decode-pin.ts` now runs first. While Raspberry Pi's
+  package index has no rebuild of the base image's release, the step warns,
+  builds no decode image and the job goes on. Once the rebuild is published
+  and the pins were not updated, the step fails and says so. The image's own
+  comparison is unchanged; no build with differing releases passes.
+- A unit test holds the pin file, `Dockerfile.gpu-decode` and the package
+  check to the same version.
+
+## Unreleased — a second viewer in GPU mode says that the browser is in use
+
+- GPU mode admits one viewer. A second one, for example while a tab is still
+  open in the background of another browser, used to show "Reconnecting…"
+  without end, each attempt refused by the gateway. Its status line now reads
+  "In use by another viewer · waiting…", with the reason on hover, and it
+  connects by itself within five seconds of the first viewer closing.
+- The viewer server asks the gateway's loopback `/viewer-presence` before it
+  issues a connect ticket in GPU mode. With a viewer connected it answers
+  `{"otherViewers": n}`: no ticket, and a resting browser is not woken, so a
+  waiting tab does not keep it awake. A count the gateway cannot give goes
+  ahead as before. CPU mode, which admits several viewers, is unchanged.
+- A connection that was cut without closing counts as a viewer until the
+  gateway drops it; the tab that lost it reads the same line until then.
+- Who gets the place is unchanged: the viewer that connected first keeps it.
+- Unit tests, and the viewer checks in CPU mode locally; the refusal itself
+  needs GPU mode and was not run on hardware.
+
+## Unreleased — CPU mode encodes a video region 30 times a second
+
+- `BPANE_FPS` in `runtime/host-runtime.env` is `30`; it was upstream's `60`.
+  The software encoder grabs and encodes a video region that often whether or
+  not the video showed a new picture, so at 60 every picture of a 24 or 30
+  frames-a-second video was encoded, sent and decoded at least twice.
+- What changes for a viewer in CPU mode: a video of 50 or 60 frames a second
+  is shown at 30; a keyframe comes every 8 pictures instead of every 15.
+  `BPANE_FPS=60` restores the earlier behaviour. GPU mode does not use the
+  setting.
+- Local synthetic runs: the viewer decoded 30.0 instead of 60.0 pictures a
+  second for videos of 24, 30 and 60 frames a second, with no dropped unit.
+  The encoder's processor time fell in the median, within a spread as large as
+  the difference. Nothing measured on a Raspberry Pi.
+- `docs/CONFIGURATION.md` said the encoder's default keyframe interval is two
+  seconds; it is a quarter of a second of pictures, at least eight.
+
+## Unreleased — the log says why the browser does not rest
+
+- With `BPANE_IDLE_SUSPEND_AFTER_S` set, a browser whose idle time is over and
+  that still does not rest writes one `BPANE_BROWSER_AWAKE waiting=…` line:
+  `presence` (the gateway cannot tell whether a viewer is there), `hold` (a
+  tool call, download or MCP attach in progress), `not-ready` (DevTools or the
+  MCP engine does not answer) or `no-browser`. Once per idle period, and again
+  when the cause changes. Nothing about when the browser rests has changed.
+- Unit tests only; not run on hardware.
+
+## Unreleased — the viewer says what it is waiting for
+
+- The viewer's status line no longer reads "Connected" while nothing reacts.
+  It says "receiving the picture…" until the first picture is there, "waking
+  the browser…" when the browser was resting, and "picture N s behind…", in
+  amber, while the browser's answers to the viewer's pings are overdue.
+- Viewer (patch 0061): `getLinkStats()` times the session's pings against the
+  host's answers, which travel behind the picture on the same stream; session
+  option `pingIntervalMs`. The viewer page pings once a second.
+- The bootstrap answer carries `wokeMs`, the time a resting browser took to
+  wake for this viewer.
+- New check `scripts/check-viewer-status.ts` in the viewer harness. Verified in
+  local runs only; nothing measured on hardware.
+
+## Unreleased — no sandbox flag on Chromium's command line
+
+- The bundle no longer starts Chromium with `--disable-setuid-sandbox`. The
+  flag only made Chromium show its "unsupported command-line flag" bar at
+  every start; the sandbox in use was and is the namespace sandbox. In a
+  local container every browser process had the same seccomp state and the
+  same own user, PID and network namespaces with and without the flag.
+- A site file that copies the browser service's environment should drop the
+  flag from `BPANE_CHROMIUM_EXTRA_FLAGS` too, then recreate the service.
+
+## Unreleased — the viewer and the page report their video counts
+
+Diagnostic only; nothing a viewer receives or draws changes. Verified in local
+runs only.
+
+- With `BPANE_VIDEO_STATS=1` the browser service's log now also holds what
+  the two ends of the video path counted, so that nobody has to read numbers
+  in the viewer's own browser:
+  - `viewer video:` (patch 0059), every ten seconds while a viewer receives
+    video and once when its page is hidden: what the gateway queued for that
+    viewer and what QUIC wrote, then the viewer's own counts of datagrams,
+    reassembled units, drops by reason, decoded and drawn pictures, and the
+    longest times between arrivals, between drawn pictures and in its decoder.
+  - `page video:` (patch 0060), once a minute: frames the front tab's video
+    element counted, dropped and presented, against media time and clock time.
+  `docs/GPU_LIVE_TEST.md` says how to read them together.
+- The viewer sends its counters as a new control message that the gateway
+  keeps to itself; a gateway without the setting drops it. Build the viewer
+  and the gateway from one checkout. Session option `reportVideoStats: false`
+  turns the report off.
+- `getVideoPresentationStats()` gains `commitGaps55` and `commitGaps105`.
+- New check `scripts/check-video-report.ts` in the viewer harness, which now
+  starts its container with `BPANE_VIDEO_STATS=1`.
+- Rebuild the browser image; in GPU mode the display image needs no change
+  for this.
+
 ## Unreleased — first hardware runs of the idle-cost round
 
 No runtime change. One Raspberry Pi 4, wired LAN, single runs.

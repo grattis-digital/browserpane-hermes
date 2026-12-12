@@ -103,7 +103,7 @@ test('a client that goes away while the browser wakes does not leave a hold behi
 
 test('wake and status are answered and closed', async t => {
   const { controller, client } = await served(t);
-  await client.wake('viewer');
+  assert.equal(await client.wake('viewer'), 9, 'The time the resume took comes back to the caller');
   assert.deepEqual(controller.requests, ['wake viewer']);
   assert.equal(await client.status(), 'awake');
   controller.resting = true;
@@ -131,7 +131,7 @@ test('without a controller, or with one that does not answer, the work goes ahea
   const logs: string[] = [];
   const absent = new IdleSuspendClient({ path: join(root, 'none.sock'), timeoutMs: 200, log: line => { logs.push(line); } });
   assert.equal(await absent.during('tool', async () => 'ran'), 'ran');
-  await absent.wake('viewer');
+  assert.equal(await absent.wake('viewer'), 0);
   assert.equal(await absent.status(), undefined);
   assert.deepEqual(logs, [], 'No controller during start-up is not worth a log line');
   const { controller, client, logs: slowLogs } = await served(t);

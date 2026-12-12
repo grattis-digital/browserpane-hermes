@@ -62,6 +62,35 @@ test('an idle browser without viewers rests once DevTools and the MCP engine ans
   assert.equal(h.controller.nextTickMs(), 2000);
 });
 
+const awake = (waiting: string, why: string): string => `BPANE_BROWSER_AWAKE idleSeconds=60 waiting=${waiting}; Chromium does not rest: ${why}`;
+
+test('what keeps an overdue browser awake is logged once per idle period and again when the cause changes', async () => {
+  const h = new Harness();
+  h.ready = false;
+  await h.idle(30);
+  assert.deepEqual(h.lines, [], 'Not before the idle time is over');
+  await h.idle(31);
+  await h.idle(15);
+  await h.idle(15);
+  assert.deepEqual(h.lines, [awake('not-ready', 'DevTools or the MCP engine does not answer')]);
+  h.viewers = undefined;
+  await h.idle(15);
+  await h.idle(15);
+  assert.equal(h.lines.length, 2, 'A new cause is said once');
+  assert.equal(h.lines[1], awake('presence', 'the gateway cannot tell whether a viewer is present'));
+  h.viewers = 0;
+  await h.controller.wake('tool'); // activity: a new idle period
+  await h.idle(30);
+  assert.equal(h.lines.length, 2);
+  await h.idle(31);
+  assert.equal(h.lines.length, 3, 'The same cause is said again in the next idle period');
+  assert.equal(h.lines[2], h.lines[0]);
+  h.ready = true;
+  await h.idle(1);
+  assert.equal(h.controller.status().kind, 'resting');
+  assert.match(h.lines.at(-1) ?? '', /^BPANE_BROWSER_SUSPENDED /);
+});
+
 test('a present viewer, an unknown presence, a hold, an unready engine or a stop keep the browser awake', async () => {
   const viewer = new Harness();
   viewer.viewers = 1;
@@ -69,22 +98,27 @@ test('a present viewer, an unknown presence, a hold, an unready engine or a stop
   viewer.viewers = 0;
   await viewer.idle(59);
   assert.deepEqual(viewer.events, [], 'A viewer restarts the idle time when it is seen');
+  assert.deepEqual(viewer.lines, [], 'A present viewer is no obstacle to report');
   const unknown = new Harness();
   unknown.viewers = undefined;
   await unknown.idle(600);
   assert.deepEqual(unknown.events, []);
+  assert.deepEqual(unknown.lines, [awake('presence', 'the gateway cannot tell whether a viewer is present')]);
   const unready = new Harness();
   unready.ready = false;
   await unready.idle();
   assert.deepEqual(unready.events, ['ready?']);
+  assert.deepEqual(unready.lines, [awake('not-ready', 'DevTools or the MCP engine does not answer')]);
   const stopping = new Harness();
   stopping.stopping = true;
   await stopping.idle();
   assert.deepEqual(stopping.events, []);
+  assert.deepEqual(stopping.lines, []);
   const held = new Harness();
   const lease = await held.controller.hold('download');
   await held.idle(600);
   assert.deepEqual(held.events, []);
+  assert.deepEqual(held.lines, [awake('hold', 'a tool call, a download or an MCP attach is in progress')]);
   lease.release(); lease.release(); // a second release is harmless and does not count twice
   await held.idle(59);
   assert.deepEqual(held.events, [], 'The idle time starts when the hold ends');
@@ -208,7 +242,7 @@ test('no browser to freeze, an unwritable marker or a resume DevTools never answ
   none.tree = undefined;
   await none.idle();
   assert.equal(none.controller.status().kind, 'awake');
-  assert.deepEqual(none.lines, []);
+  assert.deepEqual(none.lines, [awake('no-browser', 'no running Chromium was found')]);
   const marker = new Harness();
   marker.failMarker = true;
   await marker.idle();

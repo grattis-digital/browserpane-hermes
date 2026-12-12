@@ -188,6 +188,14 @@ jobs:
       - name: Pi decode package compatibility only (no GPU or browser launch)
         if: matrix.architecture == 'arm64'
         run: |
+          # The decode image pins Raspberry Pi's rebuild of the base image's Chromium release and refuses any
+          # other. After a Debian security update there is no such rebuild for a while: the image then cannot
+          # be built, which is not a defect of this checkout. Pins that could follow and did not fail here.
+          state=$(node scripts/check-gpu-decode-pin.ts browserpane-hermes:test)
+          if [ "$state" = waiting ]; then
+            echo "::warning title=Pi decode image not checked::Raspberry Pi has not published its build of the base image's Chromium release; the decode image cannot be built until it does"
+            exit 0
+          fi
           docker build -f Dockerfile.gpu-decode \
             --build-arg BPANE_GPU_DECODE_BASE=browserpane-hermes:test \
             -t browserpane-hermes:decode-package-check .

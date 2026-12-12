@@ -83,6 +83,23 @@ class DisplayCheck:
     def xrandr(self, *args):
         return self.docker("exec", self.container, "xrandr", *args)
 
+    # X key numbers as the browser side injects them (Linux evdev number plus 8) and the key each must be.
+    KEYS = {24: "q", 36: "Return", 104: "KP_Enter", 105: "Control_R", 106: "KP_Divide", 108: "Alt_R", 110: "Home",
+            111: "Up", 112: "Prior", 113: "Left", 114: "Right", 115: "End", 116: "Down", 117: "Next",
+            118: "Insert", 119: "Delete", 133: "Super_L", 134: "Super_R"}
+
+    def verify_keymap(self):
+        """The display's start-up step gives a device-less Xorg the key numbering the browser side sends."""
+        self.ready()
+        self.docker("exec", self.container, "bash", "/app/gpu-keymap.sh")
+        listing = self.docker("exec", self.container, "xmodmap", "-pke")
+        found = dict(re.findall(r"^keycode +(\d+) = (\S+)", listing, re.MULTILINE))
+        wrong = {code: found.get(str(code)) for code, key in self.KEYS.items() if found.get(str(code)) != key}
+        assert not wrong, wrong
+        # The step is run at every start: a second run on the same server changes nothing and passes.
+        self.docker("exec", self.container, "bash", "/app/gpu-keymap.sh")
+        assert self.docker("exec", self.container, "xmodmap", "-pke") == listing
+
     def verify_auto(self):
         """`auto`: every mode is the driver's copy, at 60 Hz up to 1280x720 pixels and 30 Hz above."""
         self.ready()
@@ -139,6 +156,7 @@ def main():
     software, pacing = args.software_image, "BPANE_GPU_PRESENT_PACING="
     runs = ((software, (), lambda check: print(check.verify())),
             (args.gpu_image, (), DisplayCheck.reject),
+            (software, (), DisplayCheck.verify_keymap),
             (software, ("BPANE_GPU_REFRESH_HZ=30",), lambda check: check.verify(refresh=30)),
             (software, ("BPANE_GPU_REFRESH_HZ=61",), lambda check: check.reject("BPANE_GPU_REFRESH_INVALID")),
             (software, ("BPANE_GPU_REFRESH_HZ=auto",), DisplayCheck.verify_auto),
@@ -158,6 +176,7 @@ def main():
     print(json.dumps({"passed": True, "realXorgSoftwareFixture": True, "hardwareMissingFailsClosed": True,
                       "advertisedRefreshOverride": True, "advertisedRefreshBySize": True,
                       "invalidRefreshFailsClosed": True,
+                      "evdevKeyMap": True,
                       "presentPacingWithoutConsumer": True, "invalidPresentPacingFailsClosed": True,
                       "scope": "No DRM, Pi, browser profile or hardware performance qualification"}))
 

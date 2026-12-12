@@ -83,7 +83,9 @@ agent's next tool call, resumes them. MCP discovery and pings do not.
 - Values: whole seconds from 10 to 86400. It needs compact MCP.
 - Health stays green while the browser rests, and `/healthz` adds `browser=resting`.
 - The log shows one `BPANE_BROWSER_SUSPENDED` line per rest and one
-  `BPANE_BROWSER_RESUMED reason=… resumeMs=…` line per wake.
+  `BPANE_BROWSER_RESUMED reason=… resumeMs=…` line per wake. When the idle
+  time is over and the browser still does not rest, one
+  `BPANE_BROWSER_AWAKE waiting=…` line names what it waits for.
 - Pages do not run while they rest, and their memory is not returned.
 
 Read [idle suspend](IDLE_SUSPEND.md) for the trade-offs before you enable it,
@@ -323,20 +325,56 @@ falls back to `video_tiles` with a warning in the browser log; it previously
 selected `always`.
 
 When the viewer loses video data it keeps the last good picture and resumes at
-the encoder's next keyframe (`BPANE_H264_GOP`, by default two seconds of
-frames) instead of showing corrupted frames. A larger keyframe interval
-lengthens that pause.
+the encoder's next keyframe instead of showing corrupted frames. In CPU mode
+the software encoder writes a keyframe every quarter of a second of pictures
+and at least every eighth picture (`BPANE_H264_GOP` sets another count). A
+larger keyframe interval lengthens that pause.
+
+In CPU mode the software encoder grabs the video region `BPANE_FPS` times a
+second (`runtime/host-runtime.env`, 1 to 240) on its own clock, whether or not
+the video showed a new picture, and encodes every grab. The bundle sets `30`;
+upstream's file sets `60`, at which a video of 24 or 30 frames a second is
+encoded, sent and decoded 60 times a second. At `30`:
+
+- a video of up to 30 frames a second keeps its rate, and the device encodes
+  and the viewer decodes half as many pictures;
+- a video of 50 or 60 frames a second is shown at 30;
+- a keyframe comes every 8 pictures (about 0.27 s) instead of every 15
+  (0.25 s);
+- the grab and the video run on separate clocks, so now and then one picture
+  of a 30 frames-a-second video is grabbed twice and its neighbour not at all.
+  In a local run that was about one picture in forty.
+
+Set `BPANE_FPS=60` there and recreate the browser container for the earlier
+behaviour. GPU mode does not use it: its hardware encoder takes at most 30
+pictures a second. The figures are in
+[GPU_LIVE_TEST.md](GPU_LIVE_TEST.md#where-video-frames-are-lost); they come
+from local synthetic runs, not from a Raspberry Pi.
 
 The video region follows the tab the browser window shows. Two settings, both
 in `.env` and both off by default, help when video does not arrive:
 
 - `BPANE_VIDEO_STATS=1` (browser and, in GPU mode, display service; default
-  `0`) logs once a minute what the video hint probe did, and in GPU mode what
-  the host did with each hint and where the capture worker stopped a region
-  short of the encoder, plus one line of each at the end of a session. The
-  lines hold counts and sizes only. Any value other than `1` leaves them off.
+  `0`) logs once a minute what the video hint probe did and what the page's
+  own video element counted, and in GPU mode what the host did with each hint
+  and where the capture worker stopped a region short of the encoder, plus one
+  line of each at the end of a session. It also logs what each viewer says it
+  received, decoded and drew, beside what the gateway sent it: one line every
+  ten seconds while video arrives and one when the viewer's page is hidden.
+  The lines hold counts, sizes and milliseconds only. Any value other than `1`
+  leaves them off.
   [GPU_LIVE_TEST.md](GPU_LIVE_TEST.md#where-video-frames-are-lost) explains
   each field and how to read them in order.
+
+  The viewer sends its report whether or not the setting is on (about a
+  hundred bytes every ten seconds, only while video arrives); a gateway
+  without the setting drops it. An embedding page can switch it off with the
+  session option `reportVideoStats: false`. Build the viewer and the gateway
+  from one checkout: a gateway without patch `0059` does not know the report.
+  For the bundle's viewer it passes each one to the host, which logs
+  `failed to decode message` at `warn` and ignores it; for a viewer that
+  negotiated the protocol it ends the connection, as for any frame it does
+  not know.
 - `BPANE_CDP_HINT_HOLD_MS` (browser service, `0` to `3000`, default `0`): when
   the front tab is too busy to answer the probe twice in a row, its last video
   region is kept for up to this many milliseconds after its last answer
